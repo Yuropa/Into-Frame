@@ -432,7 +432,9 @@ def main() -> int:
                 # bundle's x and z), as render-scene packs them in COLOR_0 for water.glsl.
                 c0 = np.asarray(ip.color_0, dtype=np.float32)
                 extra = {"_SHORE": water.accessor(c0[:, 0] * 400.0, "SCALAR"),
-                         "_CURRENT": water.accessor(np.ascontiguousarray((c0[:, 1:3] - 0.5) * 4.0), "VEC2")}
+                         "_CURRENT": water.accessor(np.ascontiguousarray((c0[:, 1:3] - 0.5) * 4.0), "VEC2"),
+                         # The swell: a front's arrival time from open water (s), the surf zone (0..1).
+                         "_SWELL": water.accessor(np.ascontiguousarray(np.asarray(ip.texcoord_1, dtype=np.float32)), "VEC2")}
             water.node(water.mesh(_attrs(water, ip, extra=extra, normals=False), ip.indices,
                                   water.material(_mat_desc(prim.material, max_size=args.env_texture)), "water"),
                        "water", pose, {"role": "water", "kind": wk})
@@ -524,7 +526,7 @@ def main() -> int:
     # Sky.
     sky = context.input_panorama(scene.get("skybox") or "panorama_sky")
     if sky is not None:
-        im = sky.image.convert("RGB")
+        im = rs.sky_with_sea(context, scene, sky.image).convert("RGB")
         if im.width > args.env_texture:
             im = im.resize((args.env_texture, args.env_texture // 2), PILImage.LANCZOS)
         im.save(out / "sky.jpg", "JPEG", quality=88, optimize=True)
@@ -533,6 +535,29 @@ def main() -> int:
     right = R[:, 0][[0, 2]]
     sd = math.radians(float(sky_m.get("directionDeg", 0.0)))
     drift = float(sky_m.get("angularSpeedDegS", 0.0)) * float(np.sign(np.dot([math.sin(sd), math.cos(sd)], right / max(np.linalg.norm(right), 1e-9))))
+
+    # The grass field, tuft by tuft as render-scene grows it (its blades are drawn by the
+    # viewer from one template per tuft size): roots in the bundle's frame, nearest the
+    # capture point first so a viewer can draw the nearest n.
+    grass = None
+    tufts = builder._grass_tufts() if terrain is not None else None
+    if tufts is not None and len(tufts["x"]):
+        to = env_objects["terrain"]
+        gp = rs._MIRROR @ rs.transform(rs.vec(to.get("position")), rs.vec(to.get("rotation")), rs.vec(to.get("scale"), (1, 1, 1))) @ rs._MIRROR
+        p4 = np.c_[-tufts["x"], tufts["y"], tufts["z"], np.ones(len(tufts["x"]))] @ gp.T
+        near = np.hypot(tufts["x"], tufts["z"]) <= 10.0
+        order = np.argsort(np.hypot(p4[:, 0] - pos[0] * -1.0, p4[:, 2] - pos[2]), kind="stable")
+        f32 = np.c_[p4[:, :3], tufts["h"]].astype(np.float32)[order]
+        u8 = np.c_[np.clip(np.rint(np.asarray(tufts["colour"]) * 255.0), 0, 255), near * 255].astype(np.uint8)[order]
+        (out / "grass.bin").write_bytes(f32.tobytes() + u8.tobytes())
+        total += (out / "grass.bin").stat().st_size
+        fld = tufts["field"]
+        grass = {"file": "grass.bin", "count": int(len(f32)), "bladesNear": int(fld.get("bladesPerTuft", 7)),
+                 "bladesFar": int(min(3, int(fld.get("bladesPerTuft", 7)))), "bladeWidthM": float(fld.get("bladeWidthMeters", 0.012)),
+                 "segments": 4, "sway": "grass_field" if "grass_field" in vegetation else None}
+        log(f"grass: {len(f32)} tufts ({int(near.sum())} within 10 m)")
+    elif (out / "grass.bin").exists():
+        (out / "grass.bin").unlink()
 
     inst = {"static": static, "movers": movers}
     (out / "instances.json").write_text(json.dumps(inst, separators=(",", ":")))
@@ -571,6 +596,7 @@ def main() -> int:
         "water": "water.glb" if water is not None else None,
         "models": models,
         "instances": "instances.json",
+        "grass": grass,
         "motion": {
             "wind": {"dir": [round(-math.sin(wd), 6), round(math.cos(wd), 6)], "speedMs": max(float(wind.get("speedMs", 2.0)), 0.5),
                      "gustiness": float(wind.get("gustiness", 0.4))},

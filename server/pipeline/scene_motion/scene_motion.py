@@ -8,7 +8,9 @@ the client and the offline renderer.
   holding the angle they make with it (so a boat photographed stern-on stays stern-on
   to its course) and the lane; every boat bobs at its size.
 - Plants: one sway per kind (stiffness class, bend amplitude, rate), driven by a
-  shared wind field so neighbours move together.
+  shared wind field so neighbours move together; where the generated video shows
+  its plants sway above its own noise (motion_priors/plant_motion.py), that sway,
+  weighted by its confidence.
 - Sky: the cloud layer drifts with the wind aloft.
 
 What moves which way, and how fast, comes from the video's measurements
@@ -25,6 +27,7 @@ from __future__ import annotations
 
 import math
 import re
+from pathlib import Path
 from logging import Logger
 from typing import Any, Optional
 
@@ -323,6 +326,7 @@ class SceneMotionStage(PipelineStage):
 
         # ── plants ──────────────────────────────────────────────────────────
         said_p = {str(p.get("id")): p for p in (reading.get("plants") or []) if isinstance(p, dict)}
+        plant_video = self._plant_video(context) if plant_kinds else None
         veg = {}
         for k, p in plant_kinds.items():
             r = said_p.get(k, {})
@@ -339,6 +343,21 @@ class SceneMotionStage(PipelineStage):
                       "amplitudeDeg": round(_clamp(amp * gain, *rng["amplitude"], amp), 2),
                       "frequencyHz": round(_clamp(r.get("frequency_hz"), *rng["frequency"], rng["default"][1]), 3),
                       "heightM": round(p["height_m"], 2)}
+            # The video's own sway, where it shows one above its noise
+            # (motion_priors/plant_motion.py), weighted by its confidence.
+            from pipeline.motion_priors.plant_motion import plant_prior
+            pr = plant_prior(plant_video, stiff, p["height_m"])
+            if pr:
+                c = pr["confidence"]
+                for out_key, pr_key, lim in (("amplitudeDeg", "amplitude_deg", rng["amplitude"]),
+                                             ("frequencyHz", "frequency_hz", rng["frequency"])):
+                    if pr.get(pr_key):
+                        v = math.exp(c * math.log(_clamp(pr[pr_key], *lim, veg[k][out_key]))
+                                     + (1.0 - c) * math.log(veg[k][out_key]))
+                        veg[k][out_key] = round(v, 3)
+                veg[k]["prior"] = {"from": f"video ({pr['cover']})", "confidence": round(c, 2)}
+                self.log_info(f"  {k}: sway from the video's {pr['cover']} (confidence {c:.2f}): "
+                              f"{veg[k]['amplitudeDeg']} deg at {veg[k]['frequencyHz']} Hz")
         if getattr(scene, "grass_field", None):
             # The grass field (one merged field of blades, no kind of its own): grass's class.
             rng = _STIFFNESS["grass"]
@@ -356,6 +375,30 @@ class SceneMotionStage(PipelineStage):
                       f"wind toward {motion['wind']['directionDeg']:.0f} deg at {wind_speed:.1f} m/s, "
                       f"clouds {motion['sky']['angularSpeedDegS']:.3f} deg/s")
         return context
+
+    def _plant_video(self, context: PipelineContext) -> Optional[dict]:
+        """The plants' sway as the generated video shows it (plant_motion.measure_run),
+        kept beside this stage's output; None when it cannot be read."""
+        run_dir = getattr(context, "loaded_from", None) or (self.output.parent if self.output is not None else None)
+        if run_dir is None:
+            return None
+        try:
+            import json
+            from pipeline.motion_priors.plant_motion import measure_run
+            m = measure_run(Path(run_dir))
+            if self.output is not None:
+                (self.output / "plant_motion.json").write_text(json.dumps(m, indent=1))
+        except Exception as exc:
+            self.log_warning(f"Plant motion from the video not measured ({type(exc).__name__}: {exc})")
+            return None
+        if m.get("skipped"):
+            self.log_info(f"Plant motion from the video: none ({m['skipped']}; {m.get('stopped', '')})")
+        for name, c in (m.get("covers") or {}).items():
+            self.log_info(f"Plant motion from the video, {name}: {c.get('moving_share'):.2f} of {c['patches']} patches move "
+                          f"(static {c.get('null_share'):.2f}), SNR {c.get('snr')}, {c.get('rms_px')} px RMS at "
+                          f"{c.get('peak_hz')} Hz, stability {c.get('stability')}: confidence {c.get('confidence')}"
+                          + ("" if float(c.get("confidence") or 0) >= 0.5 else " -- the wind model sways it"))
+        return m
 
     @staticmethod
     def _berth(o, mesh, flow: FlowField, bank: np.ndarray, water_y: Optional[float]) -> str:

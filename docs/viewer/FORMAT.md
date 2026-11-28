@@ -24,6 +24,8 @@ Units are metres and seconds.
   "water": "water.glb",                       // or null
   "models": {"<key>": "models/<key>.glb"},
   "instances": "instances.json",
+  "grass": {"file": "grass.bin", "count": 60000, "bladesNear": 14, "bladesFar": 3,   // or null
+            "bladeWidthM": 0.007, "segments": 4, "sway": "grass_field"},
   "motion": {
     "wind": {"dir": [x, z], "speedMs": 2.4, "gustiness": 0.4},           // unit vector, GL frame
     "water": {"kind": "river", "flowPeriodS": 2.0, "waveSpeedMs": 3.0, "swellPeriodS": 10.0},  // or null
@@ -94,11 +96,16 @@ The water sheet (one node, `extras: {"role": "water", "kind": "river" | "sea"}`)
 texture the photographed water. Attributes beyond POSITION / NORMAL / TEXCOORD_0:
 
 - `_CURRENT` (VEC2 float): the current in m/s (x, z of the bundle's frame); at sea the swell's
-  direction toward the shore at a slow drift (0.15 of the field's unit speed).
+  heading at a slow drift (0.15 m/s): the way its fronts travel, in from open water.
 - `_SHORE` (SCALAR float): metres from the vertex to the nearest dry ground.
+- `_SWELL` (VEC2 float): at sea, the time (s) a front takes to reach the vertex from open water
+  (fronts run at the shallow-water speed over a depth growing with the distance to the coast,
+  so they slow and turn toward the shore and wrap round headlands), and the surf zone, 0..1
+  (1 within about 0.8 wavelengths of the coast, 0 offshore: the swell breaks only there).
+  Zero for a river or lake.
 
 A viewer animating it runs `docs/viewer/water.glsl`, the same code render-scene's shader runs:
-it defines `water_colour(uv, worldPos, cameraPos, current, shore, isSea, t, wind, surf, boatA,
+it defines `water_colour(uv, worldPos, cameraPos, current, shore, swell, isSea, t, wind, surf, boatA,
 boatB, sunDir, sunColour)` given a host function `vec3 water_tex(vec2 uv, float mipBias)` that
 samples the water's texture in linear RGB. `wind` = (dir.x, dir.z, speedMs, 25); `surf` =
 (`motion.water.waveSpeedMs`, `swellPeriodS`); `boatA` / `boatB` are mat4s whose column i is
@@ -107,9 +114,9 @@ the i-th boat underway (up to four): (x, z, heading x, heading z) and (`lengthM`
 it (current-borne ripples, wind waves, the swell and surf at sea, the boats' wakes and bow
 waves). The texture has the photographed wakes of the boats underway already painted out.
 
-Both attributes are absent when the scene has no flow field (bundles before round 4 carried
+`_CURRENT` and `_SHORE` are absent when the scene has no flow field (bundles before round 4 carried
 `_FLOW`, the flow in uv per second, instead of `_CURRENT`; a viewer treats a missing `_CURRENT`
-as still water).
+as still water; a missing `_SWELL` as zeros).
 
 ## models/<key>.glb
 
@@ -161,6 +168,25 @@ Euler order `'YXZ'`), all in the GL frame (the server's yaw and roll are negated
 - The bob `B = {"heaveM", "rollDeg", "pitchDeg", "periodS", "phase"}` with `w = 2 pi / periodS`:
   `y += heaveM sin(w t + phase)`, `rotation.z += rollDeg sin(w t + phase + 1.3)`,
   `rotation.x += pitchDeg sin(0.8 w t + phase + 0.4)`.
+
+## grass.bin
+
+The grass field (only when `manifest.grass` is set), tuft by tuft as render-scene grows it
+(`_grass_tufts`: jittered lattice kept by the field's density, thinned as 10 / r past 10 m,
+capped at `RENDER_GRASS_MAX`), sorted nearest the capture point first. Little-endian:
+`count` x 4 float32 (root x, y, z in the GL frame, tuft height m), then `count` x 4 uint8
+(colour sRGB r, g, b; 255 if the tuft is within 10 m of the terrain's centre, 0 if not).
+
+A tuft within 10 m has `bladesNear` blades, one further out `bladesFar`, each a strip of
+`segments` quads grown as render-scene grows it, for a tuft of height h: blade angle a (random),
+facing f = (cos a, 0, sin a), side (-f.z, 0, f.x); root = tuft root + f * U(0, 0.08) h;
+lean = U(0.1, 0.45) h; height bh = U(0.6, 1.0) h; width w = bladeWidthM h / 0.4 * U(0.7, 1.3);
+at t = k / segments the centre is root + (0, t bh, 0) + f lean t^2, half-width 0.5 w (1 - 0.85 t),
+colour = tuft colour * U(0.85, 1.15) * (0.6 + 0.7 t), normal up, lit (roughness 0.9). The blades
+bend by `manifest.motion.vegetation[sway]` as the plants do (instances.json), each about its own
+root with h = the vertex's height above it and heightM = the blade's height. The viewer draws them
+from one template per blade count, turned and scaled per tuft, the nearest tufts first up to a
+triangle budget.
 
 ## What the viewer reads, and asks for
 

@@ -141,7 +141,7 @@ async function loadScene(slug) {
   const bump = (key) => (n) => { done.set(key, n); let s = 0; for (const v of done.values()) s += v; progress(`Loading ${manifest.name || SCENES[slug]}…`, 0.05 + 0.9 * s / total); };
 
   const s = new THREE.Scene();
-  const st = { slug, manifest, base, sky: null, swayMaterials: [], movers: [], terrain: [], start: null };
+  const st = { slug, manifest, base, sky: null, swayMaterials: [], movers: [], terrain: [], start: null, grass: null };
   try {
     // Sky first: it is what most of the screen shows.
     st.sky = await buildSky(base + (manifest.sky?.image || 'sky.jpg'), manifest.sky || {});
@@ -165,6 +165,10 @@ async function loadScene(slug) {
     if (token !== loadToken) return;
     placeStatic(s, models, instances.static || {}, st);
     placeMovers(s, models, instances.movers || [], st);
+    if (manifest.grass && manifest.grass.file) {
+      try { await addGrass(s, st, base, manifest.grass); } catch (e) { console.warn(`grass: ${e.message}`); }
+      if (token !== loadToken) return;
+    }
     addLights(s, manifest);
   } catch (e) {
     if (token === loadToken) fail(e.message, e);
@@ -190,6 +194,11 @@ async function loadScene(slug) {
     const w = params.get('walk');     // test: hold these keys for 3 s (e.g. walk=KeyW)
     if (w) { for (const k of w.split(',')) keys.add(k); for (let i = 0; i < 180; i++) walk(1 / 60); keys.clear();
              console.log(`walked to ${camera.position.toArray().map((v) => v.toFixed(2))}, ${Math.hypot(camera.position.x - state.start.pos.x, camera.position.z - state.start.pos.z).toFixed(2)} m out`); }
+    const hide = new Set((params.get('hide') || '').split(',').filter(Boolean));   // test: hide roles (or 'models')
+    if (hide.size) scene.traverse((o) => { if (o.isMesh && o !== state.sky && hide.has(roleOf(o).role || 'models')) o.visible = false; });
+    const lk = params.get('look');    // test: turn by yaw,pitch degrees from the photo view
+    if (lk) { const [dy, dp] = lk.split(',').map(Number); look.yaw += THREE.MathUtils.degToRad(dy || 0);
+              look.pitch += THREE.MathUtils.degToRad(dp || 0); applyLook(); }
     for (let i = 0; i < 3; i++) { simTime = Number(params.get('t') ?? 2.5); renderOnce(); }
     const img = new Image();
     img.onload = () => setTimeout(release, 50);
@@ -278,7 +287,8 @@ function prepareEnv(root, st) {
 // ── water ───────────────────────────────────────────────────────────────────
 // water.glsl over the photographed water: the photograph stays put and a moving surface is
 // laid over it (current-borne ripples, wind waves, the swell and its surf at sea, the boats'
-// wakes); _CURRENT is the current (m/s, x z), _SHORE the distance to dry ground (m).
+// wakes); _CURRENT is the current (m/s, x z), _SHORE the distance to dry ground (m), _SWELL
+// the swell (a front's arrival time from open water, s; the surf zone, 0..1).
 function prepareWater(root, st, glsl) {
   root.traverse((o) => {
     if (!o.isMesh) return;
@@ -289,20 +299,21 @@ function prepareWater(root, st, glsl) {
     const n = geo.attributes.position.count;
     if (!geo.attributes._shore) geo.setAttribute('_shore', new THREE.BufferAttribute(new Float32Array(n).fill(400), 1));
     if (!geo.attributes._current) geo.setAttribute('_current', new THREE.BufferAttribute(new Float32Array(2 * n), 2));
+    if (!geo.attributes._swell) geo.setAttribute('_swell', new THREE.BufferAttribute(new Float32Array(2 * n), 2));
     m.onBeforeCompile = (sh) => {
       for (const k of ['animTime', 'wind', 'surf', 'boatA', 'boatB', 'sunL', 'sunC']) sh.uniforms[k] = U[k];
       sh.uniforms.isSea = { value: kind === 'sea' ? 1 : 0 };
       sh.vertexShader = sh.vertexShader
-        .replace('#include <common>', '#include <common>\nattribute vec2 _current; attribute float _shore; varying vec2 vCurrent; varying float vShore; varying vec3 vWPos;')
-        .replace('#include <begin_vertex>', '#include <begin_vertex>\nvCurrent = _current; vShore = _shore; vWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;');
+        .replace('#include <common>', '#include <common>\nattribute vec2 _current; attribute float _shore; attribute vec2 _swell; varying vec2 vCurrent; varying float vShore; varying vec2 vSwell; varying vec3 vWPos;')
+        .replace('#include <begin_vertex>', '#include <begin_vertex>\nvCurrent = _current; vShore = _shore; vSwell = _swell; vWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;');
       sh.fragmentShader = sh.fragmentShader
         .replace('#include <common>', '#include <common>\nuniform float animTime; uniform vec4 wind; uniform vec2 surf; uniform mat4 boatA; uniform mat4 boatB;\n'
-                 + 'uniform vec3 sunL; uniform vec3 sunC; uniform float isSea; varying vec2 vCurrent; varying float vShore; varying vec3 vWPos;')
+                 + 'uniform vec3 sunL; uniform vec3 sunC; uniform float isSea; varying vec2 vCurrent; varying float vShore; varying vec2 vSwell; varying vec3 vWPos;')
         .replace('#include <map_pars_fragment>', '#include <map_pars_fragment>\n'
                  + 'vec3 water_tex(vec2 uv, float bias) { return texture(map, uv, bias).rgb; }\n' + glsl)
         .replace('#include <map_fragment>', `
           #ifdef USE_MAP
-            diffuseColor.rgb *= water_colour(vMapUv, vWPos, cameraPosition, vCurrent, vShore, isSea, animTime,
+            diffuseColor.rgb *= water_colour(vMapUv, vWPos, cameraPosition, vCurrent, vShore, vSwell, isSea, animTime,
                                              wind, surf, boatA, boatB, normalize(sunL), sunC);
           #endif`);
     };
@@ -318,13 +329,12 @@ function fixObjectMaterial(m) {
   if (m.emissiveMap) m.emissiveMap.colorSpace = THREE.SRGBColorSpace;
   const cutout = m.alphaTest > 0 || m.transparent || (m.userData && m.userData.card);
   if (cutout) {
-    // Alpha to coverage with a lower cut: a fir's fine sprays average away in the far mips
-    // and fell under 0.5 there, leaving the distant trees as bare trunks.
-    m.alphaTest = m.alphaTest > 0 ? Math.min(m.alphaTest, 0.3) : 0.3; m.alphaToCoverage = true; m.transparent = false; m.side = THREE.DoubleSide;
-    // And no mips: a spray atlas is a few percent opaque, and every mip level below the
-    // first is mostly transparent whatever the cut (the renderer without multisampling
-    // drew the distant firs as bare poles).
-    if (m.map) { m.map.generateMipmaps = false; m.map.minFilter = THREE.LinearFilter; m.map.needsUpdate = true; }
+    // As render-scene draws cutouts: mipmapped, opaque wherever the filtered alpha is over
+    // the bundle's cut (0.02), discarded under it. A far leaf or fir spray, its alpha
+    // averaged down in the small mips, stays as full as it is near (at 0.5, or blended by
+    // alpha to coverage, the distant firs were bare poles and the meadow's leaves thinned
+    // out until the ground showed through them).
+    m.alphaTest = m.alphaTest > 0 ? m.alphaTest : 0.02; m.alphaToCoverage = false; m.transparent = false; m.side = THREE.DoubleSide;
   }
   return m;
 }
@@ -405,6 +415,153 @@ function placeStatic(s, models, statics, st) {
       s.add(im);
       if (sway) st.swayMaterials.push(material);
     }
+  }
+}
+
+// ── grass ───────────────────────────────────────────────────────────────────
+// The grass field (FORMAT.md, "grass.bin"): each tuft's root, height and colour as render-scene
+// grows them; its blades drawn from one template per tuft size (a tuft within 10 m of the
+// capture point has the field's full count of blades, one further out three, as render-scene),
+// turned and scaled per tuft. Blades are coloured darker at the root (x0.6) to brighter at the
+// tip (x1.3), lit as render-scene lights them, and bend in the wind as its sway shader bends
+// them. The nearest tufts are drawn up to a triangle budget, the last ones shrinking into the
+// ground so the edge of the drawn field does not show; in a headset the budget is lower and
+// the near tufts have the far ones' three blades.
+const GRASS_TRIS = { screen: /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent) ? 600000 : 3000000, xr: 500000 };
+
+function grassTemplate(blades, seg, width, seed) {
+  let r = seed >>> 0;
+  const rnd = () => { r = (r * 1664525 + 1013904223) >>> 0; return r / 4294967296; };
+  const P = [], C = [], B = [], N = [], I = [];
+  for (let b = 0; b < blades; b++) {
+    const a = rnd() * 2 * Math.PI;
+    const fx = Math.cos(a), fz = Math.sin(a), sx = -fz, sz = fx;
+    const rr = rnd() * 0.08;
+    const rx = fx * rr, rz = fz * rr;
+    const lean = 0.1 + 0.35 * rnd(), bh = 0.6 + 0.4 * rnd();
+    const w = width / 0.4 * (0.7 + 0.6 * rnd());
+    const b0 = P.length / 3;
+    for (let k = 0; k <= seg; k++) {
+      const t = k / seg;
+      const cx = rx + fx * lean * t * t, cy = t * bh, cz = rz + fz * lean * t * t;
+      const hw = 0.5 * w * (1 - 0.85 * t);
+      const g = Math.pow(0.6 + 0.7 * t, 2.2);
+      P.push(cx - sx * hw, cy, cz - sz * hw, cx + sx * hw, cy, cz + sz * hw);
+      for (let j = 0; j < 2; j++) { C.push(g, g, g); B.push(rx, rz, t * bh, bh); N.push(0, 1, 0); }
+    }
+    for (let k = 0; k < seg; k++) {
+      const i0 = b0 + 2 * k;
+      I.push(i0, i0 + 2, i0 + 1, i0 + 1, i0 + 2, i0 + 3);
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(P, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(N, 3));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(C, 3));
+  geo.setAttribute('blade', new THREE.Float32BufferAttribute(B, 4));
+  geo.setIndex(I);
+  return geo;
+}
+
+function grassMaterial(sway, fade) {
+  const m = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9, metalness: 0, side: THREE.DoubleSide });
+  m.onBeforeCompile = (sh) => {
+    sh.uniforms.animTime = U.animTime; sh.uniforms.wind = U.wind;
+    sh.uniforms.sway = { value: new THREE.Vector4(sway ? sway.amplitudeRad || 0.18 : 0, sway ? sway.frequencyHz || 1.4 : 0, 0, sway ? sway.gustiness ?? 0.4 : 0) };
+    sh.uniforms.grassFade = fade;
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', '#include <common>\nuniform float animTime; uniform vec4 wind; uniform vec4 sway; uniform vec4 grassFade; attribute vec4 blade;')
+      .replace('#include <project_vertex>', `
+        float gs = length(instanceMatrix[1].xyz);
+        vec4 gRoot = modelMatrix * instanceMatrix * vec4(blade.x, 0.0, blade.y, 1.0);
+        // The last tufts drawn shrink into the ground.
+        float gFade = smoothstep(grassFade.w, grassFade.w * 0.8, distance(gRoot.xz, grassFade.xz));
+        vec4 gWorld = modelMatrix * instanceMatrix * vec4(transformed, 1.0);
+        gWorld.xyz = gRoot.xyz + (gWorld.xyz - gRoot.xyz) * gFade;
+        {
+          // render-scene.py's sway for a merged field of blades (sway_on 2): each blade
+          // bends about its own root by its height above it over the blade's height.
+          float h = blade.z * gs * gFade;
+          float tall = max(blade.w * gs * gFade, 0.03);
+          float f = clamp(h / tall, 0.0, 1.5);
+          float s = dot(gRoot.xz, wind.xy);
+          float gust = 1.0 - sway.w + sway.w * (0.5 + 0.5 * sin(6.2831853 * (s - wind.z * animTime) / max(wind.w, 1.0)));
+          float ph = fract(sin(dot(gRoot.xz, vec2(12.9898, 78.233))) * 43758.5453) * 6.2831853;
+          float osc = sin(6.2831853 * sway.y * animTime + ph);
+          float bend = sway.x * gust * (0.45 + 0.55 * osc);
+          vec2 off = wind.xy * bend * f * f * tall;
+          float lp = fract(sin(dot(position.xz + position.yy, vec2(41.3, 289.1))) * 9871.0) * 6.2831853;
+          float fl = sin(6.2831853 * sway.y * 3.1 * animTime + lp) * (0.6 + 0.4 * sin(6.2831853 * sway.y * 0.7 * animTime + lp * 1.7));
+          off += vec2(-wind.y, wind.x) * sway.x * 0.22 * fl * gust * f * f * tall;
+          gWorld.xz += off;
+          gWorld.y -= 0.5 * dot(off, off) / max(h, 0.1);
+        }
+        vec4 mvPosition = viewMatrix * gWorld;
+        gl_Position = projectionMatrix * mvPosition;`);
+  };
+  m.customProgramCacheKey = () => 'grass';
+  return m;
+}
+
+async function addGrass(s, st, base, g) {
+  const r = await fetch(base + g.file);
+  if (!r.ok) throw new Error(`${g.file}: ${r.status}`);
+  const buf = await r.arrayBuffer();
+  const n = g.count | 0;
+  const f = new Float32Array(buf, 0, 4 * n), c = new Uint8Array(buf, 16 * n, 4 * n);
+  const veg = st.manifest.motion?.vegetation || {};
+  const sway = g.sway && veg[g.sway] ? { ...veg[g.sway], gustiness: st.manifest.motion?.wind?.gustiness ?? 0.4 } : null;
+  const cam = st.manifest.camera?.position || [0, 0, 0];
+  const seg = g.segments || 4;
+  const groups = [{ near: true, blades: g.bladesNear || 7 }, { near: false, blades: g.bladesFar || 3 }];
+  const m4 = new THREE.Matrix4(), q = new THREE.Quaternion(), up = new THREE.Vector3(0, 1, 0), col = new THREE.Color();
+  st.grass = [];
+  for (const grp of groups) {
+    const idx = [];
+    for (let i = 0; i < n; i++) if ((c[4 * i + 3] > 127) === grp.near) idx.push(i);
+    if (!idx.length) continue;
+    const fade = { value: new THREE.Vector4(cam[0], 0, cam[2], 1e6) };
+    const geo = grassTemplate(grp.blades, seg, g.bladeWidthM || 0.012, grp.near ? 7 : 11);
+    const low = grp.near ? grassTemplate(g.bladesFar || 3, seg, g.bladeWidthM || 0.012, 11) : geo;
+    const im = new THREE.InstancedMesh(geo, grassMaterial(sway, fade), idx.length);
+    const dist = new Float32Array(idx.length);
+    idx.forEach((i, k) => {
+      const x = f[4 * i], y = f[4 * i + 1], z = f[4 * i + 2], h = Math.max(f[4 * i + 3], 0.04);
+      q.setFromAxisAngle(up, ((Math.sin(i * 12.9898) * 43758.5453) % 1) * 2 * Math.PI);
+      m4.compose(new THREE.Vector3(x, y, z), q, new THREE.Vector3(h, h, h));
+      im.setMatrixAt(k, m4);
+      // render-scene's tuft colour times its jitter (0.85..1.15), linear.
+      const j = 0.85 + 0.3 * (((Math.sin(i * 78.233) * 43758.5453) % 1 + 1) % 1);
+      im.setColorAt(k, col.setRGB(c[4 * i] / 255 * j, c[4 * i + 1] / 255 * j, c[4 * i + 2] / 255 * j, THREE.SRGBColorSpace));
+      dist[k] = Math.hypot(x - cam[0], z - cam[2]);
+    });
+    im.instanceMatrix.needsUpdate = true;
+    if (im.instanceColor) im.instanceColor.needsUpdate = true;
+    im.computeBoundingSphere();
+    im.frustumCulled = true;
+    im.name = grp.near ? 'grass-near' : 'grass-far';
+    s.add(im);
+    st.grass.push({ im, dist, geo, low, tris: grp.blades * seg * 2, trisLow: (grp.near ? g.bladesFar || 3 : grp.blades) * seg * 2, fade, total: idx.length });
+  }
+  st.grassXR = null;
+  grassBudget(st);
+}
+
+function grassBudget(st) {
+  // The nearest tufts up to the budget, near ones first.
+  const xrOn = renderer.xr.isPresenting;
+  if (!st.grass || st.grassXR === xrOn) return;
+  st.grassXR = xrOn;
+  let left = xrOn ? GRASS_TRIS.xr : GRASS_TRIS.screen;
+  for (const gm of st.grass) {
+    gm.im.geometry = xrOn ? gm.low : gm.geo;
+    const tris = xrOn ? gm.trisLow : gm.tris;
+    const k = Math.max(0, Math.min(gm.total, Math.floor(left / tris)));
+    left -= k * tris;
+    gm.im.count = k;
+    gm.im.visible = k > 0;
+    // dist is sorted (the bundle's order); fade over the last fifth of the drawn radius.
+    gm.fade.value.w = k >= gm.total ? 1e6 : Math.max(gm.dist[Math.max(k - 1, 0)], 1.0);
   }
 }
 
@@ -812,6 +969,7 @@ function renderOnce() {
   if (!scene || !camera) return;
   U.animTime.value = motionOn ? simTime : 0;
   if (state.movers.length) poseMovers(U.animTime.value);
+  if (state.grass) grassBudget(state);
   renderer.render(scene, camera);
 }
 

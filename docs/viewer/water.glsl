@@ -2,6 +2,9 @@
 // The host defines   vec3 water_tex(vec2 uv, float bias)   (the photographed water, linear
 // RGB; bias is a mip bias, so a large one is the photograph's low frequencies) and calls
 // water_colour(). Everything is in the renderer's world frame (metres; y up).
+// Host interface (render-scene, the viewer and Unity's generated copy all keep to it): the one
+// entry point water_colour(...) below, its per-vertex inputs current (vec2), shore (float) and
+// swell (vec2), and its uniforms passed as arguments (time, wind, surf, the boats' mat4s, sun).
 //
 // The photograph's broad shapes stay where they are -- its reflections, its foam and its
 // colour belong to places in the world -- while its fine ripples are carried along the
@@ -11,7 +14,7 @@
 //    field half a cycle apart, each spot on its own clock so nothing resets at once, blended
 //    so the contrast stays constant),
 //  * wind waves (directional, deep-water dispersion, Doppler-shifted by the current),
-//  * the swell toward the shore at sea,
+//  * the swell at sea, its fronts arriving from open water and slowing toward the shore,
 // which tilt the surface: the photograph is shifted a little by the slope (it refracts and
 // reflects), brightened or darkened as the tilt turns it toward a darker or paler part of
 // the sky, and glints where a facet catches the sun and the photograph is already bright.
@@ -116,10 +119,12 @@ void wa_wakes(vec2 p, float t, mat4 A, mat4 B, inout vec2 slope, inout float foa
 float wa_lum(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 
 // The water's colour (linear RGB) at world position wpos, seen from campos.
-// vel: the current (m/s, world xz); shore: metres to the nearest dry ground; sea: 0/1;
-// wind = (dir x, dir z, speed m/s, -); surf = (front speed m/s, period s);
+// vel: the current (m/s, world xz; at sea the swell's heading at a slow drift);
+// shore: metres to the nearest dry ground; swell = (the time a front takes to get here from
+// open water (s), how much the swell breaks here: 1 in the coast's surf zone, 0 offshore);
+// sea: 0/1; wind = (dir x, dir z, speed m/s, -); surf = (front speed m/s, period s);
 // sun_l: toward the sun; sun_c: its colour.
-vec3 water_colour(vec2 uv, vec3 wpos, vec3 campos, vec2 vel, float shore, float sea, float t,
+vec3 water_colour(vec2 uv, vec3 wpos, vec3 campos, vec2 vel, float shore, vec2 swell, float sea, float t,
                   vec4 wind, vec2 surf, mat4 boatA, mat4 boatB, vec3 sun_l, vec3 sun_c) {
     vec2 p = wpos.xz;
     vec3 v = normalize(campos - wpos);
@@ -138,24 +143,28 @@ vec3 water_colour(vec2 uv, vec3 wpos, vec3 campos, vec2 vel, float shore, float 
     if (sea > 0.5) {
         // Where the photograph shows white water: brighter than the water around it.
         float pf = smoothstep(0.03, 0.14, wa_lum(water_tex(uv, 3.0)) - wa_lum(water_tex(uv, 6.5)));
-        float lam = max(surf.x * surf.y, 4.0);
-        // Each stretch of shore on its own phase, so the fronts arrive in sets, not as one ring.
-        float ph = 6.2831853 * (shore / lam + t / max(surf.y, 0.5) + 0.45 * wa_noise(p * 0.015));
-        float zone = smoothstep(45.0, 6.0, shore);
+        float period = max(surf.y, 0.5);
+        float lam = max(surf.x * period, 4.0);
+        // The fronts come in from open water: their phase is the time since one arrived here
+        // (they slow and bunch up toward the shore), a little uneven along the front.
+        float ph = 6.2831853 * ((t - swell.x) / period + 0.12 * wa_noise(p * 0.02));
+        float zone = swell.y;
         slope += -dir * (6.2831853 / lam) * 0.35 * cos(ph) * (0.4 + 0.6 * zone);
         float crest = pow(0.5 + 0.5 * sin(ph), 5.0);
         float fn = wa_noise(p * 0.3 - dir * t * surf.x * 0.3) * 0.55 + wa_noise(p * 1.2 + dir * t * 0.5) * 0.45;
-        // Broken water runs in with each front where the photograph has surf (and in the
-        // last few metres anywhere); elsewhere the swell only lifts the surface.
-        float breaks = max(pf, smoothstep(14.0, 3.0, shore));
-        float broken = smoothstep(0.6, 0.92, crest * 0.85 + fn * 0.45) * smoothstep(28.0, 5.0, shore) * breaks;
+        // Broken water runs in with each front in the coast's surf zone, where the photograph
+        // has surf or in the last few metres; offshore (and in a bright reflection out
+        // there) the swell only lifts the surface.
+        float breaks = zone * max(pf, smoothstep(14.0, 3.0, shore));
+        float broken = smoothstep(0.6, 0.92, crest * 0.85 + fn * 0.45) * breaks;
         // The swash: a foam sheet at the waterline whose seaward edge runs out as each
-        // front arrives and drains back.
+        // front reaches the waterline and drains back.
         float run = 0.5 + 0.5 * sin(ph - 6.2831853 * shore / lam - 0.9);
         float edge = mix(1.5, 7.0, run);
         float swash = smoothstep(edge, edge - 2.5, shore) * (0.45 + 0.55 * fn) * (0.5 + 0.5 * run) * (0.5 + 0.5 * breaks);
         foam = max(broken * 0.8, swash * 0.75);
-        // The photographed surf is re-timed: it shows as a front passes and fades between.
+        // The photographed surf is re-timed in the surf zone: it shows as a front passes
+        // and fades between.
         hp_keep = mix(0.7, 0.3 + 1.0 * crest, zone * pf);
         retime = 1.0 + 0.35 * pf * zone * (crest - 0.35);
     }

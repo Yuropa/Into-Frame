@@ -102,6 +102,67 @@ class FlowField:
                          (self.vz * k).astype(np.float32), self.kind, abs(speed_m_s), ends)
 
 
+    def sea_fronts(self, wave_speed_m_s: float = 3.0, period_s: float = 10.0) -> dict:
+        """The swell at sea, arriving from open water: per cell the time (s) a front takes
+        to get there from where the water leaves the grid, its heading (unit x, z) and how
+        much it breaks there (0..1). Fronts move at the shallow-water speed sqrt(g h) over a
+        depth that grows with the distance to the coast, calibrated so they run at
+        `wave_speed_m_s` 10 m out (what the video measured), so they slow and turn to meet
+        the shore and wrap round a headland; a rock standing in the water casts a lee, not a
+        ring of fronts round itself. They break within a surf zone along the coast (land
+        bigger than a sea stack). Cached; computed once per field."""
+        key = (round(float(wave_speed_m_s), 3), round(float(period_s), 3))
+        cache = self.__dict__.setdefault("_fronts", {})
+        if key in cache:
+            return cache[key]
+        from scipy import ndimage
+        from skimage.graph import MCP_Geometric
+        w = self.water
+        land = ~w
+        lab, n = ndimage.label(land)
+        sizes = ndimage.sum(land, lab, range(1, n + 1)) * self.cell_m ** 2 if n else np.zeros(0)
+        coast = np.isin(lab, 1 + np.flatnonzero(sizes >= 400.0)) if n else land
+        if not coast.any():
+            coast = land
+        dc = ndimage.distance_transform_edt(~coast) * self.cell_m if coast.any() else np.full(w.shape, 400.0)
+        g = 9.81
+        slope = (max(float(wave_speed_m_s), 0.5) ** 2 / g) / 10.0
+        c = np.sqrt(g * np.clip(dc * slope, 0.05, 30.0))
+        cost = np.where(w, self.cell_m / c, np.inf)
+        margin = max(2, int(round(6.0 / self.cell_m)))
+        runs = _open_ends(w, margin)
+        starts = np.concatenate(runs) if runs else np.argwhere(w & (dc >= np.percentile(dc[w], 95)))
+        T = np.full(w.shape, np.nan)
+        if len(starts):
+            mcp = MCP_Geometric(cost, fully_connected=True)
+            arr, _ = mcp.find_costs([tuple(map(int, rc)) for rc in starts])
+            T = np.where(np.isfinite(arr) & w, arr, np.nan)
+        if np.isnan(T[w]).all():
+            T = np.where(w, -dc / c, np.nan)
+        # Water no front reaches (a pool cut off from the sea): the nearest reached value.
+        miss = np.isnan(T)
+        if miss.any():
+            idx = ndimage.distance_transform_edt(miss, return_distances=False, return_indices=True)
+            T = T[tuple(idx)]
+        Ts = ndimage.gaussian_filter(T, 2.0 / self.cell_m)
+        gz, gx = np.gradient(Ts)
+        nrm = np.hypot(gx, gz) + 1e-9
+        hx, hz = np.where(w, gx / nrm, 0.0), np.where(w, gz / nrm, 0.0)
+        width = max(0.8 * float(wave_speed_m_s) * float(period_s), 8.0)
+        t = np.clip((width - dc) / (0.75 * width), 0.0, 1.0)
+        brk = np.where(w, t * t * (3.0 - 2.0 * t), 0.0)
+        out = {"arrival_s": T.astype(np.float32), "hx": hx.astype(np.float32), "hz": hz.astype(np.float32),
+               "breaks": brk.astype(np.float32), "coast_m": dc.astype(np.float32)}
+        cache[key] = out
+        return out
+
+    def sample_grid(self, grid: np.ndarray, x, z, order: int = 1) -> np.ndarray:
+        """Bilinear samples of a per-cell grid at world points (edge values beyond it)."""
+        from scipy.ndimage import map_coordinates
+        r, c = self._cell(x, z)
+        return map_coordinates(grid, np.vstack([np.atleast_1d(r), np.atleast_1d(c)]), order=order, mode="nearest")
+
+
 # ── building ────────────────────────────────────────────────────────────────
 
 def rasterise_water(vertices: np.ndarray, faces: np.ndarray, half_extent_m: float, cell_m: float,

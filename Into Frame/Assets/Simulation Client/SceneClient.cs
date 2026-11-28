@@ -20,6 +20,8 @@ public class SceneClient : MonoBehaviour
     public SceneParamManager paramManager;
     public ProgressController progressController;
     public TerrainMaterialManager terrainMaterialManager;
+    [Tooltip("Optional: draws a scene bundle (docs/viewer/FORMAT.md) when the server sends SCENE_BUNDLE.")]
+    public BundleSceneLoader bundleLoader;
 
     private WebSocket _ws;
     private bool _reconnecting = false;
@@ -33,6 +35,7 @@ public class SceneClient : MonoBehaviour
         if (paramManager          == null) paramManager          = FindObjectOfType<SceneParamManager>();
         if (progressController    == null) progressController    = FindObjectOfType<ProgressController>();
         if (terrainMaterialManager == null) terrainMaterialManager = FindObjectOfType<TerrainMaterialManager>();
+        if (bundleLoader          == null) bundleLoader          = FindObjectOfType<BundleSceneLoader>();
         ConnectAsync();
     }
 
@@ -135,9 +138,23 @@ public class SceneClient : MonoBehaviour
                 }
 
                 _lastSceneId = init.scene_id;
+                bundleLoader?.Unload();     // a streamed scene replaces a bundle on show
                 objectManager.ApplySceneInit(init);
                 paramManager.ApplyParams(init.scene);
                 terrainMaterialManager?.Apply(init.terrain_material);
+                break;
+
+            // The scene as a bundle (docs/viewer/FORMAT.md) -- the same files the web viewer
+            // draws -- instead of streamed objects: { "url": "<folder or URL of the bundle>" }.
+            case "SCENE_BUNDLE":
+                var bundle = JsonUtility.FromJson<SceneBundlePayload>(ExtractPayload(fullJson));
+                if (bundleLoader == null)
+                    Debug.LogWarning("[SceneClient] SCENE_BUNDLE received but no BundleSceneLoader in the scene");
+                else if (!string.IsNullOrEmpty(bundle.url))
+                {
+                    _lastSceneId = null;
+                    bundleLoader.Load(bundle.url);
+                }
                 break;
 
             case "OBJECT_SPAWN":
@@ -238,6 +255,7 @@ public class SceneClient : MonoBehaviour
 [Serializable] public class ServerMessage   { public string type; public string payload; }
 [Serializable] public class SceneParamPayload { public string key; public string value; }
 [Serializable] public class ObjectDestroyPayload { public string id; }
+[Serializable] public class SceneBundlePayload { public string url; }
 
 [Serializable] public class SceneProgressPayload { public string step; public string detail; public float percent; }
 [Serializable] public class PipelineErrorPayload { public string message; public bool retryable; }

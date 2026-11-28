@@ -126,7 +126,8 @@ def cutout_shader_dir() -> str:
     # ripples, wind waves, the swell and its surf at sea, the boats' wakes). Flagged by an
     # emissive blue a hair over 1 (material_for's unlit factor is 1): 1.0004 a river or
     # lake, 1.0009 the sea. Its COLOR_0 carries data, not a tint: r the distance to the
-    # shore / 400 m, g and b the current in m/s (world x, z) / 4 + 0.5.
+    # shore / 400 m, g and b the current in m/s (world x, z) / 4 + 0.5; its TEXCOORD_1 the
+    # swell (the time a front takes to arrive from open water, s; the surf zone, 0..1).
     emis = "    emissive *= srgb_to_linear(texture(material.emissive_texture, uv_0)).rgb;"
     if emis in text and "void main()" in text:
         text = text.replace("uniform vec3 ambient_light;", "uniform vec3 ambient_light;\nuniform float anim_time;\nuniform float flow_period;\n"
@@ -141,8 +142,12 @@ def cutout_shader_dir() -> str:
                             "        vec3 sun_l = vec3(0.0, 1.0, 0.0);\n"
                             "        vec3 sun_c = vec3(1.0);\n"
                             "        if (n_directional_lights > 0) { sun_l = normalize(-directional_lights[0].direction); sun_c = directional_lights[0].color; }\n"
+                            "        vec2 swell = vec2(0.0);\n"
+                            "#ifdef TEXCOORD_1_LOC\n"
+                            "        swell = uv_1;\n"
+                            "#endif\n"
                             "        emissive *= water_colour(uv_0, frag_position, cam_pos, (color_multiplier.gb - 0.5) * 4.0,\n"
-                            "                                 color_multiplier.r * 400.0, material.emissive_factor.b > 1.0006 ? 1.0 : 0.0,\n"
+                            "                                 color_multiplier.r * 400.0, swell, material.emissive_factor.b > 1.0006 ? 1.0 : 0.0,\n"
                             "                                 anim_time, wind, surf, boat_a, boat_b, sun_l, sun_c);\n"
                             "    } else {\n" + emis + "\n    }\n#else\n" + emis + "\n#endif")
     else:
@@ -558,10 +563,23 @@ def bake_terrain_texture(splat, height_map: np.ndarray, half: float, size: int,
         # No-macro layers (the near-ground plate) are drawn in their own overlay
         # pass at their own texel size, like the panorama; leave them out here.
         base = [i for i, l in enumerate(layers) if not l.equirect and getattr(l, "macro", True)]
-        tiled_total = sum(biased[i] for i in base) + 1e-4
+        raw = sum(biased[i] for i in base) if base else np.zeros((size, size), dtype=np.float32)
+        tiled_total = raw + 1e-4
         albedo = np.zeros((size, size, 3), dtype=np.float32)
         for i in base:
             albedo += texs[i][..., :3] * macro_mod * (biased[i] / tiled_total)[..., None]
+        # Where no tiled layer has weight (the panorama's or the plate's alone) the
+        # renormalised sum is black, and the overlays drawn over it are not opaque
+        # everywhere (their weights fall off, their vertex alpha is interpolated):
+        # Shark Fin's ground showed black seams and holes through them. Those texels
+        # take the nearest supported texel's colour.
+        support = raw > 0.02
+        if support.any() and not support.all():
+            from scipy.ndimage import distance_transform_edt, gaussian_filter
+            _, (ri, ci) = distance_transform_edt(~support, return_indices=True)
+            fill = gaussian_filter(albedo[ri, ci], (6.0, 6.0, 0.0))
+            k = np.clip(raw / 0.02, 0.0, 1.0)[..., None]
+            albedo = albedo * k + fill * (1.0 - k)
         return PILImage.fromarray((albedo.clip(0, 1) * 255).astype(np.uint8), "RGB")
     albedo = albedo_eq + albedo_plain + albedo_tiled * macro_mod
     return PILImage.fromarray((albedo.clip(0, 1) * 255).astype(np.uint8), "RGB")
@@ -736,10 +754,46 @@ class SceneBuilder:
     def trimesh_for(self, key: str) -> trimesh.Trimesh | None:
         if key not in self._trimesh_cache:
             m = self.context.input_mesh(key)
+            if m is not None and m.is_cell_atlas():
+                m = self._chart_atlas(key, m)
             self._trimesh_cache[key] = m.mesh if m is not None else None
             if m is None:
                 self.log(f"  missing mesh {key}")
         return self._trimesh_cache[key]
+
+    def _chart_atlas(self, key: str, m):
+        """A reconstructed mesh from before 2026-11, textured one triangle per atlas
+        cell, laid out again in charts (Mesh.chart_atlas) with its unseen surface
+        lifted toward its crop's darker quantiles (Mesh.lift_dark_tail) -- what Panorama
+        Asset Generation now writes. The mips of a per-cell atlas average unrelated
+        triangles: dark seams along Paris's hulls, black stripes on Shark Fin's rock.
+        Cached under cache/chart-atlas by the asset's content."""
+        import hashlib
+        from scene.mesh import Mesh
+        tm = m.mesh
+        h = hashlib.sha1(b"chart-atlas-1")
+        h.update(np.ascontiguousarray(tm.vertices, dtype=np.float64).tobytes())
+        h.update(np.ascontiguousarray(tm.visual.uv, dtype=np.float64).tobytes())
+        h.update(tm.visual.material.baseColorTexture.tobytes())
+        path = ROOT / "cache" / "chart-atlas" / f"{key}-{h.hexdigest()[:16]}.glb"
+        if path.is_file():
+            try:
+                return Mesh.load(path)
+            except Exception as exc:
+                self.log(f"  {key}: cached chart atlas unreadable ({exc}), rebuilt")
+        try:
+            out = m.chart_atlas()
+            base = re.sub(r"_(physics|v\d+|lod\d+)$", "", key)
+            crop = Path(self.args.run_dir) / "Panorama Asset Generation" / "build" / base / "output.png"
+            lifted = out.lift_dark_tail(PILImage.open(crop)) if crop.is_file() else None
+            path.parent.mkdir(parents=True, exist_ok=True)
+            out.save(path)
+            self.log(f"  {key}: per-cell atlas laid out in charts"
+                     + (f", darker quarter lifted {lifted[0]:.0f} -> {lifted[1]:.0f}" if lifted else ""))
+            return Mesh.load(path)
+        except Exception as exc:
+            self.log(f"  {key}: chart atlas failed ({type(exc).__name__}: {exc}), per-cell atlas kept")
+            return m
 
     def _water_photo(self, key: str, tm: trimesh.Trimesh, colour, pose: np.ndarray | None = None) -> tuple | None:
         """The water sheet wearing the photographed water (server:
@@ -761,7 +815,7 @@ class SceneBuilder:
             tex = getattr(m, "preview_image", None) if getattr(m, "preview_overlay", False) else None
             if tex is None:
                 tex = self.image_for("water_photo_texture")
-            self._water_photo_tex = tex.convert("RGB") if tex is not None else None
+            self._water_photo_tex = self._harmonise_cone_edge(self._fill_hidden_water(tex)) if tex is not None else None
             if self._water_photo_tex is not None and pose is not None and getattr(self.args, "animate", 0):
                 self._water_photo_tex = self._erase_photographed_wakes(self._water_photo_tex, tm, np.asarray(uv), pose)
         if self._water_photo_tex is None:
@@ -769,6 +823,142 @@ class SceneBuilder:
         out = trimesh.Trimesh(vertices=np.asarray(tm.vertices), faces=np.asarray(tm.faces), process=False)
         out.visual = trimesh.visual.TextureVisuals(uv=np.asarray(uv, dtype=np.float64))
         return out, material_for(out, image=self._water_photo_tex, unlit=True, roughness=1.0)
+
+    def _backdrop_off_the_sea(self, tm: trimesh.Trimesh) -> trimesh.Trimesh:
+        """At sea, the far-field backdrop without its faces that look at open water. The
+        shell stands the far sea up as a strip at the horizon (far, not sky), at its own
+        radius and height: it met neither the water sheet nor the sky's horizon and showed
+        as a grey band right of Shark Fin's fin. The sea there is the water sheet, the
+        water apron and the sky dome's sea under the horizon (sky_with_sea). A face goes
+        when the panorama pixel it shows (its texture column, its elevation from the
+        capture point) is typed water."""
+        if (((self.scene.get("motion") or {}).get("water") or {}).get("kind")) != "sea":
+            return tm
+        try:
+            from pipeline.pipeline_context import ContextKey
+            from pipeline.panorama_segmentation.panorama_region_result import RegionType
+        except Exception:                            # noqa: BLE001
+            return tm
+        tmap = self.context.input_depth(ContextKey.PANORAMA_REGION_TYPE_MAP_TERRAIN) or self.context.input_depth(ContextKey.PANORAMA_REGION_TYPE_MAP)
+        uv = getattr(tm.visual, "uv", None)
+        if tmap is None or uv is None or len(uv) != len(tm.vertices):
+            return tm
+        t = np.rint(np.asarray(tmap.depth)).astype(np.int64)
+        Ht, Wt = t.shape
+        f = np.asarray(tm.faces)
+        v = np.asarray(tm.vertices, dtype=np.float64)
+        lat = np.arctan2(v[:, 1], np.hypot(v[:, 0], v[:, 2]))
+        col = np.clip((np.mod(np.asarray(uv, dtype=np.float64)[:, 0], 1.0) * Wt).astype(np.int64), 0, Wt - 1)
+        row = np.clip(((0.5 - lat / np.pi) * Ht).astype(np.int64), 0, Ht - 1)
+        # A face with any corner on open water goes (by its centre alone, a saw-tooth of
+        # half-faces was left along the sea's edge).
+        sea = (t[row, col] == int(RegionType.WATER))[f].any(axis=1)
+        if not sea.any() or sea.all():
+            return tm
+        out = trimesh.Trimesh(vertices=v, faces=f[~sea], process=False)
+        out.visual = tm.visual.copy()
+        if hasattr(tm, "vertex_normals"):
+            out.vertex_normals = tm.vertex_normals
+        self.log(f"  backdrop: {int(sea.sum())} of {len(f)} faces over open water dropped")
+        return out
+
+    def _fill_hidden_water(self, tex: PILImage.Image) -> PILImage.Image:
+        """The water texture where the photograph shows no water of its own -- a bank,
+        a rock, a removed object (alpha under 0.5, or under the foreground masks): the
+        sheet runs on there and shows wherever the 3D object is smaller than what was
+        removed or the view moves. The pipeline fills it with the nearby water's carried
+        colour and ripple, which beside Shark Fin's fin was a pale slab (the mean of the
+        splash, the rocks and the inpainting's fill) with the fin's ghost in it. Here each
+        such texel takes open water from its own panorama row, mirrored across the
+        nearest edge (water_photo's mirror fill), from texels that look like the row's
+        water: not surf, not rock (within the row's usual spread of the median). The
+        result keeps the RGBA texture's alpha."""
+        rgba = np.asarray(tex.convert("RGBA"), dtype=np.float32)
+        rgb, alpha = rgba[..., :3].copy(), rgba[..., 3] / 255.0
+        H, W = alpha.shape
+        try:
+            from pipeline.pipeline_context import ContextKey
+            from pipeline.terrain.water_photo import _mask, _mirror_fill
+        except Exception as exc:                     # noqa: BLE001
+            self.log(f"  water: hidden water kept ({exc})")
+            return tex
+        import cv2
+        bad = alpha < 0.5
+        near = np.zeros_like(bad)
+        for k in (ContextKey.PANORAMA_FOREGROUND_OCCLUDER_MASK, ContextKey.PANORAMA_FOREGROUND_MASK):
+            fg = _mask(self.context.input_image(k), W, H)
+            if fg is not None:
+                bad |= cv2.dilate(fg.astype(np.uint8), np.ones((2 * max(2, W // 512) + 1,) * 2, np.uint8)) > 0
+                near = cv2.dilate(fg.astype(np.uint8), np.ones((2 * max(8, W // 64) + 1,) * 2, np.uint8)) > 0
+                break
+        good = ~bad
+        lum = rgb @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+        like = np.zeros_like(good)
+        for r in np.flatnonzero(good.sum(axis=1) >= 24):
+            g = good[r]
+            med = np.median(rgb[r, g], axis=0)
+            dev = np.abs(rgb[r] - med).max(axis=1)
+            spread = np.median(dev[g]) * 2.5 + 6.0
+            like[r] = g & (dev < spread) & (np.abs(lum[r] - np.median(lum[r, g])) < spread)
+        # Around a removed object, what does not look like the row's water is the
+        # inpainting's fill (the pale ghost of Shark Fin's fin on the horizon beside it).
+        bad |= near & ~like
+        like &= ~bad
+        if like.sum() < 500 or not bad.any():
+            return tex
+        filled, have, _near, _far = _mirror_fill(rgb, like)
+        take = bad & have
+        wgt = cv2.GaussianBlur(take.astype(np.float32), (0, 0), max(1.5, W / 1400.0))
+        wgt = np.maximum(wgt, cv2.erode(take.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(np.float32))[..., None]
+        out = rgb * (1.0 - wgt) + filled * wgt
+        self.log(f"  water: {int(take.sum())} texels the photograph shows no water on filled from their rows' open water")
+        return PILImage.fromarray(np.dstack([np.clip(out, 0, 255), alpha * 255.0]).astype(np.uint8), "RGBA")
+
+    def _harmonise_cone_edge(self, tex: PILImage.Image) -> PILImage.Image:
+        """The water texture with no edge where the photograph ends. Inside the
+        photographed cone it is the photograph; outside, the outpainting, whose ripple
+        is finer and fainter: the cone's edges showed on the water as straight seams,
+        a rectangle round the photographed river (Paris, left of the tour boat). Past
+        each edge the photograph's own ripple (the high frequencies, mirrored across
+        the edge, where the mirror lands on water) takes the outpainting's place,
+        fading out over ~2 degrees, so the ripple runs on from the photograph and changes
+        gradually. The low frequencies are the pipeline's (already blended there)."""
+        rgba = np.asarray(tex.convert("RGBA"), dtype=np.float32)
+        rgb, alpha = rgba[..., :3], rgba[..., 3] / 255.0
+        H, W = alpha.shape
+        try:
+            from util.captured_cone import captured_cone_from_context
+            cone = captured_cone_from_context(self.context, W, H)
+        except Exception as exc:                     # noqa: BLE001
+            self.log(f"  water: cone edge kept ({exc})")
+            cone = None
+        if cone is None:
+            return tex.convert("RGB")
+        import cv2
+        (u0, u1), (v0, v1) = cone.u_range, cone.v_range
+        u0, u1 = max(int(round(u0)), 0), min(int(round(u1)), W - 1)
+        v0, v1 = max(int(round(v0)), 0), min(int(round(v1)), H - 1)
+        if u1 - u0 < 16 or v1 - v0 < 16:
+            return tex.convert("RGB")
+        sig = max(1.5, W / 1400.0)
+        low = cv2.GaussianBlur(rgb, (0, 0), sig)
+        high = rgb - low
+        u = np.arange(W, dtype=np.float64); v = np.arange(H, dtype=np.float64)
+        # Mirror of each column / row into the cone (reflect at the edge, then clamp).
+        mu = np.where(u < u0, 2 * u0 - u, np.where(u > u1, 2 * u1 - u, u)).clip(u0, u1).astype(np.int64)
+        mv = np.where(v < v0, 2 * v0 - v, np.where(v > v1, 2 * v1 - v, v)).clip(v0, v1).astype(np.int64)
+        du = np.maximum(np.maximum(u0 - u, u - u1), 0.0)
+        dv = np.maximum(np.maximum(v0 - v, v - v1), 0.0)
+        d = np.hypot(dv[:, None], du[None, :])
+        fade = W / 180.0                              # ~2 degrees
+        w = np.exp(-d / fade) * (d > 0)
+        mirrored = high[mv[:, None], mu[None, :]]
+        src_ok = alpha[mv[:, None], mu[None, :]] > 0.5
+        w = (w * src_ok * (alpha > 0.5)).astype(np.float32)
+        # The outpainting's ripple is held to the photograph's strength near the edge.
+        out = low + high * (1.0 - w[..., None]) + mirrored * w[..., None]
+        self.log(f"  water: photographed ripple carried past the cone's edge ({int((w > 0.05).sum())} texels)")
+        return PILImage.fromarray(np.clip(out, 0, 255).astype(np.uint8), "RGB")
 
     def _erase_photographed_wakes(self, tex: PILImage.Image, tm: trimesh.Trimesh, uv: np.ndarray, pose: np.ndarray) -> PILImage.Image:
         """--animate: a boat underway leaves its photographed wake behind as it moves
@@ -838,22 +1028,30 @@ class SceneBuilder:
         if foam.sum() == 0:
             return tex
         # Filled with the water beside it on the same row (the same distance from the
-        # camera, so the same scale of ripple), the nearest shift whose texels are clean;
-        # what no shift reaches is inpainted. The seams are feathered.
-        fill = arr.astype(np.float32).copy()
+        # camera, so the same scale of ripple and the same tone), each patch from the one
+        # shift whose texels are cleanest for the whole patch (a shift a texel made a
+        # patchwork of blocks on the river), what that shift does not reach from the
+        # next; what no shift reaches is inpainted. The seams are feathered.
+        a32 = arr.astype(np.float32)
+        fill = a32.copy()
         todo = foam > 0
-        for shift in (90, -90, 180, -180, 270, -270, 360, -360):
-            src_bad = np.roll(foam, -shift, axis=1) > 0
-            take = todo & ~src_bad
-            if take.any():
-                fill[take] = np.roll(arr, -shift, axis=1)[take]
-                todo &= ~take
-            if not todo.any():
-                break
+        shifts = (90, -90, 180, -180, 270, -270, 360, -360, 450, -450)
+        ncomp, comp = cv2.connectedComponents(foam, connectivity=8)
+        for k in range(1, ncomp):
+            m = comp == k
+            order = sorted(shifts, key=lambda sh: (np.roll(foam, -sh, axis=1)[m] > 0).mean())
+            for shift in order:
+                take = m & todo & (np.roll(foam, -shift, axis=1) == 0)
+                if take.any():
+                    fill[take] = np.roll(a32, -shift, axis=1)[take]
+                    todo &= ~take
+                if not (m & todo).any():
+                    break
         if todo.any():
             fill = np.where(todo[..., None], cv2.inpaint(np.ascontiguousarray(arr), todo.astype(np.uint8), 9, cv2.INPAINT_TELEA), fill)
-        wgt = cv2.GaussianBlur(foam.astype(np.float32), (0, 0), 2.0)[..., None]
-        wgt = np.maximum(wgt, foam[..., None].astype(np.float32))
+        # Feathered wide: a copy's edge on the river was a straight seam.
+        wgt = cv2.GaussianBlur(foam.astype(np.float32), (0, 0), 6.0)[..., None]
+        wgt = np.maximum(wgt, cv2.erode(foam, np.ones((9, 9), np.uint8))[..., None].astype(np.float32))
         out = np.clip(arr.astype(np.float32) * (1.0 - wgt) + fill * wgt, 0, 255).astype(np.uint8)
         self.log(f"  animate: photographed wake of {len(under)} boat(s) underway painted over ({int(foam.sum())} texels)")
         return PILImage.fromarray(out, "RGB")
@@ -862,8 +1060,8 @@ class SceneBuilder:
         """The water's flow (Scene Motion's flow field) as a velocity in the photo layer's
         UV per second at each vertex: the flow in world metres per second through the
         local Jacobian of UV over world (x, z), area-weighted over the vertex's faces.
-        At sea the field is the swell's direction at unit speed; the surface drifts with
-        it at a fraction of that. None without a flow field."""
+        At sea the swell's heading (in from open water); the surface drifts with it at
+        0.15 m/s. None without a flow field."""
         wm = (self.scene.get("motion") or {}).get("water")
         ff = getattr(self, "_flow_field", None)
         if not wm or ff is None:
@@ -886,7 +1084,7 @@ class SceneBuilder:
         Jv /= np.maximum(wv, 1e-12)[:, None, None]
         flow = ff.sample(v[:, 0], v[:, 1])
         if wm.get("kind") == "sea":
-            flow = flow * 0.15
+            flow = self._water_current(tm, pose)      # the swell's heading at its drift
         return np.einsum("nij,nj->ni", Jv, flow)
 
     def _water_current(self, tm: trimesh.Trimesh, pose: np.ndarray) -> np.ndarray:
@@ -899,8 +1097,28 @@ class SceneBuilder:
         v = (np.c_[np.asarray(tm.vertices), np.ones(len(tm.vertices))] @ pose.T)[:, [0, 2]]
         flow = np.asarray(ff.sample(v[:, 0], v[:, 1]), dtype=np.float64)
         if ((self.scene.get("motion") or {}).get("water") or {}).get("kind") == "sea":
-            flow = flow * 0.15
+            fr = self._sea_fronts()
+            h = np.stack([ff.sample_grid(fr["hx"], v[:, 0], v[:, 1]), ff.sample_grid(fr["hz"], v[:, 0], v[:, 1])], axis=-1)
+            flow = h / np.maximum(np.linalg.norm(h, axis=1, keepdims=True), 1e-9) * 0.15
         return np.clip(flow, -1.99, 1.99)
+
+    def _sea_fronts(self) -> dict:
+        wm = (self.scene.get("motion") or {}).get("water") or {}
+        return self._flow_field.sea_fronts(float(wm.get("waveSpeedMs") or 3.0), float(wm.get("swellPeriodS") or 10.0))
+
+    def _water_swell(self, tm: trimesh.Trimesh, pose: np.ndarray) -> np.ndarray:
+        """Per water vertex (water.glsl's swell): the time (s) a front takes to get there from
+        open water, and how much the swell breaks there (1 in the coast's surf zone, 0
+        offshore). Zeros away from the sea."""
+        ff = getattr(self, "_flow_field", None)
+        out = np.zeros((len(tm.vertices), 2))
+        if ff is None or ((self.scene.get("motion") or {}).get("water") or {}).get("kind") != "sea":
+            return out
+        v = (np.c_[np.asarray(tm.vertices), np.ones(len(tm.vertices))] @ pose.T)[:, [0, 2]]
+        fr = self._sea_fronts()
+        out[:, 0] = ff.sample_grid(fr["arrival_s"], v[:, 0], v[:, 1])
+        out[:, 1] = np.clip(ff.sample_grid(fr["breaks"], v[:, 0], v[:, 1]), 0.0, 1.0)
+        return out
 
     def _shore_distance(self, tm: trimesh.Trimesh, pose: np.ndarray) -> np.ndarray:
         """Metres from each water vertex to the nearest dry cell of the flow field's grid
@@ -1163,7 +1381,7 @@ class SceneBuilder:
                             positions=np.asarray(g.vertices, dtype=np.float32),
                             normals=np.asarray(g.vertex_normals, dtype=np.float32),
                             texcoord_0=np.asarray(tm.visual.uv, dtype=np.float32),
-                            texcoord_1=flowing.astype(np.float32),
+                            texcoord_1=self._water_swell(tm, pose).astype(np.float32),
                             color_0=np.stack([shore / 400.0, -cur[:, 0] / 4.0 + 0.5, cur[:, 1] / 4.0 + 0.5, np.ones_like(shore)], axis=-1).astype(np.float32),
                             indices=np.asarray(g.faces, dtype=np.uint32), material=mat)]),
                             pose=_MIRROR @ pose @ _MIRROR)
@@ -1174,6 +1392,8 @@ class SceneBuilder:
                 else:
                     mat = material_for(tm, blend=True, color=colour, roughness=0.1)
             elif name in ("treeline", "backdrop"):
+                if name == "backdrop":
+                    tm = self._backdrop_off_the_sea(tm)
                 # Lit unless the scene object says it carries its photographed
                 # light (SceneObject.unlit); RENDER_UNLIT_ENV=1 for older scenes.
                 mat = material_for(tm, unlit=bool(o.get("unlit")) or os.environ.get("RENDER_UNLIT_ENV") == "1")
@@ -1241,14 +1461,12 @@ class SceneBuilder:
         self._add_sun(ps)
         return ps, stats
 
-    def _grass_field_mesh(self):
+    def _grass_tufts(self) -> dict | None:
         """The scene's grass field (server/pipeline/grass_cover/grass_field.py) grown
         the way GrassField.cs grows it -- jittered lattice, kept by density and
-        thinned past near_radius -- as one merged mesh of blade tufts in the terrain's
-        own frame, heights from the height map. Cached across views."""
-        if hasattr(self, "_grass_cache"):
-            return self._grass_cache
-        self._grass_cache = None
+        thinned past near_radius: the tufts' roots (x, y, z in the terrain's own frame,
+        y from the height map), heights and colours (sRGB 0..1), and the generator that
+        grew them (the blades are drawn from it next). None without a field."""
         field = self.scene.get("grassField") or {}
         if not field.get("density"):
             return None
@@ -1284,12 +1502,24 @@ class SceneBuilder:
         hc = np.clip(((x + grid / 2) / cell).astype(int), 0, hm.shape[1] - 1)
         y = hm[hr, hc]
         heights = float(field["maxHeightMeters"]) * d[pr, pc, 1] * (0.8 + 0.4 * rng.random(len(x)))
+        return {"x": x, "y": y, "z": z, "h": heights, "colour": c[pr, pc], "rng": rng, "field": field}
+
+    def _grass_field_mesh(self):
+        """The grass field's tufts (_grass_tufts) as one merged mesh of blades in the
+        terrain's own frame. Cached across views."""
+        if hasattr(self, "_grass_cache"):
+            return self._grass_cache
+        self._grass_cache = None
+        tufts = self._grass_tufts()
+        if tufts is None:
+            return None
+        x, y, z, heights, rng, field = tufts["x"], tufts["y"], tufts["z"], tufts["h"], tufts["rng"], tufts["field"]
         blades = int(field.get("bladesPerTuft", 7)); width = float(field.get("bladeWidthMeters", 0.012))
         V, F, C, R = [], [], [], []      # R: each vertex's blade root (x, z), height above it, blade height
         seg = 4
         for k in range(len(x)):
             h = max(float(heights[k]), 0.04)
-            base_col = c[pr[k], pc[k]] * (0.85 + 0.3 * rng.random())
+            base_col = tufts["colour"][k] * (0.85 + 0.3 * rng.random())
             for _ in range(blades if np.hypot(x[k], z[k]) <= 10.0 else min(3, blades)):
                 a = rng.random() * 2 * math.pi
                 face = np.array([math.cos(a), 0.0, math.sin(a)]); side = np.array([-face[2], 0.0, face[0]])
@@ -1631,6 +1861,41 @@ def gl_camera_pose(Rv: np.ndarray, pos: np.ndarray) -> np.ndarray:
     return pose
 
 
+def sky_with_sea(context, scene: dict, img: PILImage.Image) -> PILImage.Image:
+    """The skybox with the sea under its horizon, for a scene at sea. The water sheet
+    ends a few hundred metres out, a fraction of a degree under the horizon, and past
+    it the sky dome's own rows under the horizon showed: the skybox inpainting's smeared
+    sky colours, a pale band between the far sea and the sky (Shark Fin, right of the
+    fin). Each row under the horizon takes the photographed water's median colour on
+    that row of the panorama (the water texture, sea texels only), the same at every
+    longitude (the dome drifts with the clouds; an even band does not show it). The
+    horizon's own row is feathered over a few pixels. Unchanged off the sea."""
+    if (((scene.get("motion") or {}).get("water") or {}).get("kind")) != "sea":
+        return img
+    wt = context.input_image("water_photo_texture")
+    wt = getattr(wt, "image", wt)
+    if wt is None:
+        return img
+    sky = np.asarray(img.convert("RGB"), dtype=np.float32)
+    H, W = sky.shape[:2]
+    w = np.asarray(wt.convert("RGBA").resize((W, H), PILImage.BILINEAR), dtype=np.float32)
+    sea = w[..., 3] > 200
+    rows = np.full((H, 3), np.nan, dtype=np.float32)
+    for r in range(H // 2, H):
+        if sea[r].sum() >= 24:
+            rows[r] = np.median(w[r, sea[r], :3], axis=0)
+    ok = np.flatnonzero(~np.isnan(rows[:, 0]))
+    if ok.size < 4:
+        return img
+    from scipy.ndimage import gaussian_filter1d
+    for c in range(3):
+        rows[:, c] = gaussian_filter1d(np.interp(np.arange(H), ok, rows[ok, c]), max(1.0, H / 512.0), mode="nearest")
+    v = (np.arange(H) + 0.5) / H
+    wgt = np.clip((v - 0.5) * H / 3.0 + 0.5, 0.0, 1.0)[:, None, None]      # ~3 rows of feather at the horizon
+    out = sky * (1.0 - wgt) + rows[:, None, :] * wgt
+    return PILImage.fromarray(np.clip(out, 0, 255).astype(np.uint8), "RGB")
+
+
 def render_sky(sky_img: PILImage.Image, yaw_deg: float, Rv: np.ndarray, width: int, height: int,
                fx: float, fy: float, cx: float, cy: float) -> np.ndarray:
     arr = np.asarray(sky_img.convert("RGB"), dtype=np.float32)
@@ -1780,6 +2045,8 @@ def main() -> int:
 
     R, t = camera_basis(scene)
     sky = context.input_panorama(scene.get("skybox") or "panorama_sky")
+    if sky is not None:
+        sky.image = sky_with_sea(context, scene, sky.image)
     yaw = float(scene.get("skyboxRotation") or 0.0)
 
     _patch_shadow_pass()

@@ -1,0 +1,592 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.IO;
+using UnityEngine;
+using UnityEngine.Networking;
+using UnityEngine.Rendering;
+
+/// <summary>
+/// Loads a scene bundle -- the one scene description the web viewer (docs/viewer/viewer.js)
+/// and render-scene.py also draw (docs/viewer/FORMAT.md) -- and plays its motion the way the
+/// viewer does: the sky, env.glb by role, the animated water, the placed models (instanced,
+/// swaying in the wind), the boats on their courses with their wakes, the light.
+///
+/// The shading is shared, not re-made: Shaders/Bundle/BundleCommon.hlsl holds FORMAT's
+/// formulas (sky lookup, lighting, sway) and WaterCommon.hlsl is docs/viewer/water.glsl
+/// translated by scripts/sync-unity-shaders.py. This component only sets them up.
+///
+/// A bundle is a folder or URL: a published one
+/// (https://yuropa.github.io/Into-Frame/viewer/scenes/paris/), docs/viewer/scenes/&lt;slug&gt;
+/// in the repo, or one the server hands over (SceneClient's SCENE_BUNDLE message).
+/// </summary>
+public class BundleSceneLoader : MonoBehaviour
+{
+    [Header("Bundle")]
+    [Tooltip("Folder path or URL of the bundle (the directory holding manifest.json).")]
+    public string bundleUrl = "https://yuropa.github.io/Into-Frame/viewer/scenes/paris/";
+    public bool loadOnStart = false;
+
+    [Header("Shaders (assign, or add them to Always Included Shaders for a build)")]
+    public Shader surfaceShader;
+    public Shader waterShader;
+    public Shader skyShader;
+
+    [Header("Placement")]
+    [Tooltip("Where the capture point should land: this transform's position when the bundle loads " +
+             "(e.g. the XR camera). Empty: (0, standingEyeHeight, 0).")]
+    public Transform viewer;
+    public float standingEyeHeight = 1.6f;
+    [Tooltip("Hidden while a bundle is shown (e.g. the websocket scene's root), shown again on Unload.")]
+    public GameObject[] hideWhileLoaded;
+
+    [Header("Motion")]
+    public bool animate = true;
+    public float timeScale = 1f;
+
+    [Header("Look")]
+    [Tooltip("FORMAT.md and render-scene light the terrain overlays (they are not marked unlit); the web " +
+             "viewer draws them unlit. Tick to match the viewer.")]
+    public bool overlaysUnlit = false;
+
+    public bool Loaded => _root != null;
+    public event Action<string> OnLoaded;
+    public event Action<string> OnFailed;
+
+    // ── state ──────────────────────────────────────────────────────────────────
+    class Batch { public Mesh mesh; public Material material; public Matrix4x4[][] chunks; public Bounds bounds; }
+    class Mover
+    {
+        public Transform holder;
+        public Vector3 basePos;       // GL frame
+        public Vector3 baseRotRad;    // GL frame, three's 'YXZ' order
+        public object motion;
+        public List<Vector2> path;    // GL x, z
+        public List<float> cum;
+    }
+
+    GameObject _root;
+    readonly List<Batch> _batches = new();
+    readonly List<Mover> _movers = new();
+    readonly HashSet<UnityEngine.Object> _owned = new();
+    Material _previousSkybox;
+    bool _hidden;
+    float _time;
+    int _loadToken;
+
+    static readonly int IdTime = Shader.PropertyToID("_IF_Time"), IdWind = Shader.PropertyToID("_IF_Wind"),
+        IdRoot = Shader.PropertyToID("_IF_RootOffset"), IdSunDir = Shader.PropertyToID("_IF_SunDir"),
+        IdSunRad = Shader.PropertyToID("_IF_SunRadiance"), IdAmbient = Shader.PropertyToID("_IF_Ambient"),
+        IdExposure = Shader.PropertyToID("_IF_Exposure"), IdSunDirGL = Shader.PropertyToID("_IF_SunDirGL"),
+        IdSunRaw = Shader.PropertyToID("_IF_SunColourRaw"), IdSurf = Shader.PropertyToID("_IF_Surf"),
+        IdBoatA = Shader.PropertyToID("_IF_BoatA"), IdBoatB = Shader.PropertyToID("_IF_BoatB");
+
+    void Start()
+    {
+        if (loadOnStart && !string.IsNullOrEmpty(bundleUrl)) Load(bundleUrl);
+    }
+
+    void OnDestroy() => Unload();
+
+    // ── public API ─────────────────────────────────────────────────────────────
+    public void Load(string url)
+    {
+        bundleUrl = url;
+        StartCoroutine(LoadRoutine(url, ++_loadToken));
+    }
+
+    public void Unload()
+    {
+        _loadToken++;
+        if (_root != null) Destroy(_root);
+        _root = null;
+        foreach (var o in _owned) if (o != null) Destroy(o);
+        _owned.Clear();
+        _batches.Clear();
+        _movers.Clear();
+        if (_previousSkybox != null) RenderSettings.skybox = _previousSkybox;
+        _previousSkybox = null;
+        if (_hidden && hideWhileLoaded != null) foreach (var g in hideWhileLoaded) if (g != null) g.SetActive(true);
+        _hidden = false;
+    }
+
+    // ── loading ────────────────────────────────────────────────────────────────
+    static string Join(string baseUrl, string rel)
+    {
+        if (rel.Contains("://")) return rel;
+        return baseUrl.EndsWith("/") ? baseUrl + rel : baseUrl + "/" + rel;
+    }
+
+    static string AsUrl(string pathOrUrl)
+    {
+        if (pathOrUrl.Contains("://")) return pathOrUrl;
+        return new Uri(Path.GetFullPath(pathOrUrl)).AbsoluteUri;   // file:///...
+    }
+
+    IEnumerator Fetch(string url, Action<byte[]> done)
+    {
+        using var req = UnityWebRequest.Get(url);
+        yield return req.SendWebRequest();
+        if (req.result != UnityWebRequest.Result.Success) throw new IOException($"{url}: {req.error}");
+        done(req.downloadHandler.data);
+    }
+
+    // Runs Steps with its nested coroutines flattened onto one stack, so an exception anywhere
+    // in them (a failed download, a bad file) is caught here, reported once, and nothing
+    // half-built stays.
+    IEnumerator LoadRoutine(string url, int token)
+    {
+        string baseUrl = AsUrl(url);
+        if (!baseUrl.EndsWith("/")) baseUrl += "/";
+        var stack = new Stack<IEnumerator>();
+        stack.Push(Steps(baseUrl, token));
+        while (stack.Count > 0)
+        {
+            object cur = null;
+            bool moved;
+            try
+            {
+                moved = stack.Peek().MoveNext();
+                if (moved) cur = stack.Peek().Current;
+            }
+            catch (Exception e)
+            {
+                Debug.LogError($"[BundleSceneLoader] {baseUrl}: {e.Message}\n{e.StackTrace}");
+                if (token == _loadToken) Unload();
+                OnFailed?.Invoke(e.Message);
+                yield break;
+            }
+            if (!moved) { stack.Pop(); continue; }
+            if (cur is IEnumerator nested) { stack.Push(nested); continue; }
+            yield return cur;
+        }
+    }
+
+    IEnumerator Steps(string baseUrl, int token)
+    {
+        byte[] bytes = null;
+        yield return Fetch(baseUrl + "manifest.json", b => bytes = b);
+        var manifest = BundleJson.Parse(System.Text.Encoding.UTF8.GetString(bytes));
+        if (token != _loadToken) yield break;
+
+        Unload();
+        _loadToken = token;   // Unload bumped it; this load is still the current one
+        _root = new GameObject($"Bundle {BundleJson.S(manifest, "name", "scene")}");
+        _time = 0f;
+        if (hideWhileLoaded != null) foreach (var g in hideWhileLoaded) if (g != null) g.SetActive(false);
+        _hidden = true;
+
+        var surface = surfaceShader != null ? surfaceShader : Shader.Find("IntoFrame/Bundle/Surface");
+        var water = waterShader != null ? waterShader : Shader.Find("IntoFrame/Bundle/Water");
+        var skyS = skyShader != null ? skyShader : Shader.Find("IntoFrame/Bundle/Sky");
+        if (surface == null || water == null || skyS == null)
+            throw new InvalidOperationException("the IntoFrame/Bundle shaders are missing (assign them on the loader or add them to Always Included Shaders)");
+
+        PlaceRoot(BundleJson.Obj(manifest, "camera"));
+        SetLightAndMotion(manifest);
+
+        // Sky first: most of the view.
+        var skyInfo = BundleJson.Obj(manifest, "sky");
+        yield return Fetch(baseUrl + BundleJson.S(skyInfo, "image", "sky.jpg"), b => bytes = b);
+        if (token != _loadToken) yield break;   // a newer Load took over
+        var skyTex = new Texture2D(2, 2, TextureFormat.RGBA32, false, false) { name = "sky" };
+        skyTex.LoadImage(bytes, true);
+        skyTex.wrapModeU = TextureWrapMode.Repeat;
+        skyTex.wrapModeV = TextureWrapMode.Clamp;
+        skyTex.filterMode = FilterMode.Bilinear;
+        var skyMat = new Material(skyS) { name = "Bundle Sky" };
+        skyMat.SetTexture("_MainTex", skyTex);
+        skyMat.SetFloat("_YawRad", BundleJson.F(skyInfo, "yawDeg", 0f) * Mathf.Deg2Rad);
+        skyMat.SetFloat("_DriftRadS", BundleJson.F(skyInfo, "driftDegS", 0f) * Mathf.Deg2Rad);
+        _owned.Add(skyTex); _owned.Add(skyMat);
+        _previousSkybox = RenderSettings.skybox;
+        RenderSettings.skybox = skyMat;
+
+        var cam = Camera.main;
+        if (cam != null) cam.farClipPlane = Mathf.Max(cam.farClipPlane, BundleJson.F(BundleJson.Obj(manifest, "camera"), "far", 6000f));
+
+        // The environment, by role.
+        yield return Fetch(baseUrl + BundleJson.S(manifest, "env", "env.glb"), b => bytes = b);
+        if (token != _loadToken) yield break;   // a newer Load took over
+        BuildEnv(BundleGlb.Parse(bytes, "env.glb"), surface);
+        yield return null;
+
+        // The water.
+        string waterRel = BundleJson.S(manifest, "water");
+        if (!string.IsNullOrEmpty(waterRel))
+        {
+            yield return Fetch(baseUrl + waterRel, b => bytes = b);
+            if (token != _loadToken) yield break;   // a newer Load took over
+            BuildWater(BundleGlb.Parse(bytes, waterRel), water, BundleJson.S(BundleJson.Obj(BundleJson.Obj(manifest, "motion"), "water"), "kind", "river"));
+            yield return null;
+        }
+
+        // Models and their placements.
+        yield return Fetch(baseUrl + BundleJson.S(manifest, "instances", "instances.json"), b => bytes = b);
+        if (token != _loadToken) yield break;   // a newer Load took over
+        var instances = BundleJson.Parse(System.Text.Encoding.UTF8.GetString(bytes));
+        var statics = BundleJson.Obj(instances, "static") ?? new Dictionary<string, object>();
+        var movers = BundleJson.Arr(instances, "movers") ?? new List<object>();
+        var keys = new HashSet<string>(statics.Keys);
+        foreach (var mv in movers) keys.Add(BundleJson.S(mv, "key"));
+        var modelPaths = BundleJson.Obj(manifest, "models") ?? new Dictionary<string, object>();
+        var models = new Dictionary<string, BundleGlb>();
+        foreach (var key in keys)
+        {
+            if (key == null || !(modelPaths.TryGetValue(key, out var rel) && rel is string relPath))
+            {
+                Debug.LogWarning($"[BundleSceneLoader] model {key} missing from the manifest");
+                continue;
+            }
+            byte[] mb = null;
+            bool ok = true;
+            var fetch = Fetch(baseUrl + relPath, b => mb = b);
+            while (true)
+            {
+                object c;
+                try { if (!fetch.MoveNext()) break; c = fetch.Current; }
+                catch (Exception e) { Debug.LogWarning($"[BundleSceneLoader] {e.Message}"); ok = false; break; }
+                yield return c;
+            }
+            if (!ok || mb == null) continue;
+            models[key] = BundleGlb.Parse(mb, relPath);
+            if (token != _loadToken) yield break;
+        }
+        var veg = BundleJson.Obj(BundleJson.Obj(manifest, "motion"), "vegetation") ?? new Dictionary<string, object>();
+        float gust = BundleJson.F(BundleJson.Obj(BundleJson.Obj(manifest, "motion"), "wind"), "gustiness", 0.4f);
+        PlaceStatic(models, statics, veg, gust, surface);
+        PlaceMovers(models, movers, surface);
+
+        Debug.Log($"[BundleSceneLoader] loaded {BundleJson.S(manifest, "name")} (round {BundleJson.S(manifest, "round")}): " +
+                  $"{_batches.Count} instanced batches, {_movers.Count} movers");
+        OnLoaded?.Invoke(BundleJson.S(manifest, "name"));
+    }
+
+    void PlaceRoot(Dictionary<string, object> camera)
+    {
+        var p = BundleJson.Floats(camera, "position") ?? new float[] { 0f, 1.7f, 0f };
+        var capU = BundleGlb.ToUnity(new Vector3(p[0], p[1], p[2]));
+        Vector3 target = viewer != null ? viewer.position : new Vector3(0f, standingEyeHeight, 0f);
+        _root.transform.position = target - capU;
+        _root.transform.rotation = Quaternion.identity;   // the shaders assume a translated root
+    }
+
+    // ── light and motion globals (FORMAT "light", "motion"; as viewer.js setupMotion/addLights) ──
+    void SetLightAndMotion(object manifest)
+    {
+        var L = BundleJson.Obj(manifest, "light");
+        var sd = BundleJson.Floats(L, "sunDir") ?? new float[] { 0.4f, 0.8f, 0.3f };
+        var sunGL = new Vector3(sd[0], sd[1], sd[2]).normalized;
+        var sc = BundleJson.Floats(L, "sunColor") ?? new float[] { 1f, 0.97f, 0.92f };
+        float si = BundleJson.F(L, "sunIntensity", 2.2f);
+        var amb = BundleJson.Floats(L, "ambient") ?? new float[] { 0.3f, 0.32f, 0.36f };
+        float exposure = BundleJson.F(L, "exposure", 1f);
+        if (exposure <= 0f) exposure = 1f;
+        var sunU = BundleGlb.ToUnity(sunGL);
+        Shader.SetGlobalVector(IdSunDir, sunU);
+        Shader.SetGlobalVector(IdSunDirGL, sunGL);
+        Shader.SetGlobalVector(IdSunRad, new Vector4(Mathf.GammaToLinearSpace(sc[0]) * si, Mathf.GammaToLinearSpace(sc[1]) * si, Mathf.GammaToLinearSpace(sc[2]) * si, 0f));
+        Shader.SetGlobalVector(IdSunRaw, new Vector4(sc[0], sc[1], sc[2], 0f));
+        Shader.SetGlobalVector(IdAmbient, new Vector4(amb[0], amb[1], amb[2], 0f));
+        Shader.SetGlobalFloat(IdExposure, exposure);
+
+        var motion = BundleJson.Obj(manifest, "motion");
+        var w = BundleJson.Obj(motion, "wind");
+        var wd = BundleJson.Floats(w, "dir") ?? new float[] { 0f, 1f };
+        var dir = new Vector2(wd[0], wd[1]);
+        if (dir.sqrMagnitude < 1e-9f) dir = new Vector2(0f, 1f);
+        dir.Normalize();
+        float speed = BundleJson.F(w, "speedMs", 0f);
+        Shader.SetGlobalVector(IdWind, new Vector4(dir.x, dir.y, Mathf.Max(speed > 0f ? speed : 2f, 0.5f), 25f));
+        var wa = BundleJson.Obj(motion, "water");
+        float ws = BundleJson.F(wa, "waveSpeedMs", 0f), sp = BundleJson.F(wa, "swellPeriodS", 0f);
+        Shader.SetGlobalVector(IdSurf, new Vector4(ws > 0f ? ws : 3f, sp > 0f ? sp : 10f, 0f, 0f));
+        Shader.SetGlobalMatrix(IdBoatA, Matrix4x4.zero);
+        Shader.SetGlobalMatrix(IdBoatB, Matrix4x4.zero);
+        Shader.SetGlobalFloat(IdTime, 0f);
+        Shader.SetGlobalVector(IdRoot, _root.transform.position);
+    }
+
+    // ── materials (as viewer.js prepareEnv / fixObjectMaterial) ─────────────────
+    Material NewSurface(Shader shader, BundleGlb glb, BundleGlb.MaterialSpec spec, bool mips, string name)
+    {
+        var m = new Material(shader) { name = name, enableInstancing = true };
+        var tex = glb.Texture(spec.textureIndex, mips);
+        if (tex != null) { m.SetTexture("_BaseMap", tex); _owned.Add(tex); }
+        // glTF's factor is linear; Unity converts a Color property from sRGB in a linear project.
+        m.SetColor("_BaseColor", spec.baseColorFactor.gamma);
+        _owned.Add(m);
+        return m;
+    }
+
+    static void SetCutoff(Material m, float cutoff)
+    {
+        m.SetFloat("_Cutoff", cutoff);
+        if (cutoff > 0f) m.EnableKeyword("_ALPHATEST_ON"); else m.DisableKeyword("_ALPHATEST_ON");
+    }
+
+    static void SetCull(Material m, bool doubleSided) =>
+        m.SetFloat("_Cull", (float)(doubleSided ? CullMode.Off : CullMode.Back));
+
+    void BuildEnv(BundleGlb glb, Shader shader)
+    {
+        var parent = new GameObject("env").transform;
+        parent.SetParent(_root.transform, false);
+        foreach (var p in glb.pieces)
+        {
+            string role = BundleJson.S(p.extras, "role", "formation");
+            bool unlit = BundleJson.B(p.extras, "unlit") || p.material.unlit;
+            var m = NewSurface(shader, glb, p.material, true, $"{role} {p.name}");
+            if (role == "terrainOverlay")
+            {
+                // Drawn after the terrain it duplicates, blended by COLOR_0's alpha, no depth
+                // write, pulled forward by a polygon offset (FORMAT "env.glb").
+                int order = Mathf.Max(1, BundleJson.I(p.extras, "overlayOrder", 1));
+                m.SetFloat("_SrcBlend", (float)BlendMode.SrcAlpha);
+                m.SetFloat("_DstBlend", (float)BlendMode.OneMinusSrcAlpha);
+                m.SetFloat("_ZWrite", 0f);
+                m.SetFloat("_OffsetFactor", -1f);
+                m.SetFloat("_OffsetUnits", -4f * order);
+                m.EnableKeyword("_IF_VERTEX_COLOR");
+                SetCull(m, true);
+                if (unlit || overlaysUnlit) m.EnableKeyword("_IF_UNLIT");
+                m.renderQueue = (int)RenderQueue.GeometryLast - 40 + order;   // after the opaque ground
+            }
+            else if (unlit || role == "backdrop" || role == "treeline" || role == "waterApron")
+            {
+                // Photographed light; the bundle's cutoff keeps a backdrop's soft lower edge.
+                m.EnableKeyword("_IF_UNLIT");
+                SetCutoff(m, role == "waterApron" ? 0f : (p.material.alphaCutoff > 0f && p.material.alphaMode == "MASK" ? p.material.alphaCutoff : 0.5f));
+                SetCull(m, true);
+            }
+            else
+            {
+                // terrain, wall, formation: lit, front faces (the viewer draws them FrontSide).
+                if (p.material.alphaMode == "MASK") SetCutoff(m, p.material.alphaCutoff);
+                if (p.material.foliage) { m.EnableKeyword("_IF_FOLIAGE"); SetCull(m, true); }
+                else SetCull(m, false);
+            }
+            Spawn(parent, p.name, p.mesh, m, role);
+        }
+    }
+
+    GameObject Spawn(Transform parent, string name, Mesh mesh, Material m, string tag = null)
+    {
+        var go = new GameObject(name);
+        go.transform.SetParent(parent, false);
+        go.AddComponent<MeshFilter>().sharedMesh = mesh;
+        var r = go.AddComponent<MeshRenderer>();
+        r.sharedMaterial = m;
+        r.shadowCastingMode = ShadowCastingMode.Off;
+        r.receiveShadows = false;
+        _owned.Add(mesh);
+        if (tag == "terrain") go.AddComponent<MeshCollider>().sharedMesh = mesh;   // to stand and teleport on
+        return go;
+    }
+
+    void BuildWater(BundleGlb glb, Shader shader, string kind)
+    {
+        var parent = new GameObject("water").transform;
+        parent.SetParent(_root.transform, false);
+        foreach (var p in glb.pieces)
+        {
+            var m = new Material(shader) { name = $"water {p.name}" };
+            var tex = glb.Texture(p.material.textureIndex, true);
+            if (tex != null) { m.SetTexture("_BaseMap", tex); _owned.Add(tex); }
+            string k = BundleJson.S(p.extras, "kind", kind);
+            m.SetFloat("_IsSea", k == "sea" ? 1f : 0f);
+            _owned.Add(m);
+            Spawn(parent, p.name, p.mesh, m);
+        }
+    }
+
+    // The viewer's object materials: a cutout (MASK, or a card) is double-sided with no mips
+    // and a cut of at most 0.3 (the bundle gives 0.02); the rest keep their glTF sidedness.
+    Material ObjectMaterial(Shader shader, BundleGlb glb, BundleGlb.MaterialSpec spec, string name)
+    {
+        bool cutout = spec.alphaMode == "MASK" || spec.alphaMode == "BLEND" || BundleJson.B(spec.extras, "card");
+        var m = NewSurface(shader, glb, spec, !cutout, name);
+        if (spec.unlit) m.EnableKeyword("_IF_UNLIT");
+        if (spec.foliage) m.EnableKeyword("_IF_FOLIAGE");
+        if (cutout)
+        {
+            SetCutoff(m, spec.alphaMode == "MASK" && spec.alphaCutoff > 0f ? Mathf.Min(spec.alphaCutoff, 0.3f) : 0.3f);
+            SetCull(m, true);
+        }
+        else SetCull(m, spec.doubleSided);
+        return m;
+    }
+
+    void PlaceStatic(Dictionary<string, BundleGlb> models, Dictionary<string, object> statics,
+                     Dictionary<string, object> veg, float gust, Shader shader)
+    {
+        var rootM = _root.transform.localToWorldMatrix;
+        foreach (var kv in statics)
+        {
+            if (!models.TryGetValue(kv.Key, out var glb)) continue;
+            var mats = BundleJson.Arr(kv.Value, "matrices");
+            if (mats == null || mats.Count == 0) continue;
+            var world = new Matrix4x4[mats.Count];
+            for (int i = 0; i < mats.Count; i++) world[i] = rootM * BundleGlb.ToUnity(BundleJson.Floats(mats[i], null));
+            string swayKey = BundleJson.S(kv.Value, "sway");
+            var sway = swayKey != null ? BundleJson.Obj(veg, swayKey) : null;
+            foreach (var p in glb.pieces)
+            {
+                var m = ObjectMaterial(shader, glb, p.material, $"{kv.Key} {p.name}");
+                if (sway != null)
+                {
+                    m.EnableKeyword("_IF_SWAY");
+                    m.SetVector("_Sway", new Vector4(BundleJson.F(sway, "amplitudeRad", 0.05f), BundleJson.F(sway, "frequencyHz", 0.5f),
+                                                     Mathf.Max(BundleJson.F(sway, "heightM", 1f), 0.05f), gust));
+                }
+                _owned.Add(p.mesh);
+                AddBatch(p.mesh, m, world, BundleJson.F(sway, "amplitudeRad", 0f) * Mathf.Max(BundleJson.F(sway, "heightM", 1f), 1f));
+            }
+        }
+    }
+
+    void AddBatch(Mesh mesh, Material m, Matrix4x4[] world, float swayMargin)
+    {
+        var b = new Bounds(world[0].MultiplyPoint3x4(mesh.bounds.center), Vector3.zero);
+        foreach (var w in world)
+        {
+            var mb = mesh.bounds;
+            for (int c = 0; c < 8; c++)
+                b.Encapsulate(w.MultiplyPoint3x4(mb.center + Vector3.Scale(mb.extents, new Vector3((c & 1) == 0 ? -1 : 1, (c & 2) == 0 ? -1 : 1, (c & 4) == 0 ? -1 : 1))));
+        }
+        b.Expand(2f * swayMargin + 1f);
+        const int N = 1023;   // Graphics.RenderMeshInstanced's limit per call for a plain matrix array
+        var chunks = new List<Matrix4x4[]>();
+        for (int s = 0; s < world.Length; s += N)
+        {
+            var c = new Matrix4x4[Mathf.Min(N, world.Length - s)];
+            Array.Copy(world, s, c, 0, c.Length);
+            chunks.Add(c);
+        }
+        _batches.Add(new Batch { mesh = mesh, material = m, chunks = chunks.ToArray(), bounds = b });
+    }
+
+    void PlaceMovers(Dictionary<string, BundleGlb> models, List<object> movers, Shader shader)
+    {
+        var parent = new GameObject("movers").transform;
+        parent.SetParent(_root.transform, false);
+        var cache = new Dictionary<string, Material[]>();
+        foreach (var mv in movers)
+        {
+            string key = BundleJson.S(mv, "key");
+            if (key == null || !models.TryGetValue(key, out var glb)) continue;
+            if (!cache.TryGetValue(key, out var mats))
+            {
+                mats = new Material[glb.pieces.Count];
+                for (int i = 0; i < mats.Length; i++) mats[i] = ObjectMaterial(shader, glb, glb.pieces[i].material, $"{key} {glb.pieces[i].name}");
+                cache[key] = mats;
+            }
+            var holder = new GameObject(key).transform;
+            holder.SetParent(parent, false);
+            for (int i = 0; i < glb.pieces.Count; i++) Spawn(holder, glb.pieces[i].name, glb.pieces[i].mesh, mats[i]);
+            var b = BundleJson.Obj(mv, "base");
+            var pos = BundleJson.Floats(b, "position") ?? new float[3];
+            var rot = BundleJson.Floats(b, "rotationDeg") ?? new float[3];
+            var scl = BundleJson.Floats(b, "scale") ?? new float[] { 1f, 1f, 1f };
+            holder.localScale = new Vector3(scl[0], scl[1], scl[2]);   // a mirror leaves a scale as it is
+            var motion = BundleJson.Obj(mv, "motion") ?? new Dictionary<string, object>();
+            var m = new Mover
+            {
+                holder = holder,
+                basePos = new Vector3(pos[0], pos[1], pos[2]),
+                baseRotRad = new Vector3(rot[0], rot[1], rot[2]) * Mathf.Deg2Rad,
+                motion = motion,
+            };
+            var path = BundleJson.Arr(motion, "path");
+            if (BundleJson.S(motion, "type") == "floating_underway" && path != null && path.Count >= 2)
+            {
+                m.path = new List<Vector2>();
+                m.cum = new List<float> { 0f };
+                foreach (var q in path)
+                {
+                    var xz = BundleJson.Floats(q, null);
+                    m.path.Add(new Vector2(xz[0], xz[1]));
+                }
+                for (int i = 1; i < m.path.Count; i++) m.cum.Add(m.cum[i - 1] + Vector2.Distance(m.path[i], m.path[i - 1]));
+            }
+            _movers.Add(m);
+        }
+        PoseMovers(0f);
+    }
+
+    // ── per frame ──────────────────────────────────────────────────────────────
+    void Update()
+    {
+        if (_root == null) return;
+        if (animate) _time += Time.deltaTime * timeScale;
+        float t = animate ? _time : 0f;
+        Shader.SetGlobalFloat(IdTime, t);
+        Shader.SetGlobalVector(IdRoot, _root.transform.position);
+        PoseMovers(t);
+        foreach (var b in _batches)
+        {
+            var rp = new RenderParams(b.material)
+            {
+                worldBounds = b.bounds,
+                shadowCastingMode = ShadowCastingMode.Off,
+                receiveShadows = false,
+                layer = _root.layer,
+            };
+            foreach (var c in b.chunks) Graphics.RenderMeshInstanced(rp, b.mesh, 0, c);
+        }
+    }
+
+    // FORMAT "Movers" / viewer.js poseMovers: the course sailed once, then again after a 20 s
+    // pause; the bob; up to four boats underway feed the water's wakes (row i = boat i).
+    void PoseMovers(float t)
+    {
+        var A = Matrix4x4.zero;
+        var B = Matrix4x4.zero;
+        int wakes = 0;
+        foreach (var mv in _movers)
+        {
+            float x = mv.basePos.x, z = mv.basePos.z, yaw = mv.baseRotRad.y;
+            bool visible = true;
+            if (mv.path != null)
+            {
+                float L = mv.cum[mv.cum.Count - 1];
+                float spd = BundleJson.F(mv.motion, "speedMs", 0f);
+                if (spd <= 0f) spd = 2f;
+                float lap = L / spd + 20f;
+                float d = Mathf.Min(spd * Mathf.Repeat(t, lap), L);
+                visible = d < L;
+                int i = 0;
+                while (i < mv.cum.Count - 2 && mv.cum[i + 1] < d) i++;
+                float seg = Mathf.Max(mv.cum[i + 1] - mv.cum[i], 1e-6f);
+                float f = (d - mv.cum[i]) / seg;
+                Vector2 a = mv.path[i], c = mv.path[i + 1];
+                x = a.x + f * (c.x - a.x);
+                z = a.y + f * (c.y - a.y);
+                yaw = Mathf.Atan2(c.x - a.x, c.y - a.y) + BundleJson.F(mv.motion, "yawOffsetDeg", 0f) * Mathf.Deg2Rad;
+                if (visible && wakes < 4)
+                {
+                    float hl = Vector2.Distance(a, c);
+                    if (hl <= 0f) hl = 1f;
+                    float len = BundleJson.F(mv.motion, "lengthM", 0f), beam = BundleJson.F(mv.motion, "beamM", 0f);
+                    A.SetRow(wakes, new Vector4(x, z, (c.x - a.x) / hl, (c.y - a.y) / hl));
+                    B.SetRow(wakes, new Vector4(len > 0f ? len : 10f, beam > 0f ? beam : 3f, spd, 1f));
+                    wakes++;
+                }
+            }
+            var bob = BundleJson.Obj(mv.motion, "bob");
+            float period = BundleJson.F(bob, "periodS", 0f);
+            float w = 2f * Mathf.PI / Mathf.Max(period > 0f ? period : 3f, 0.5f);
+            float ph = BundleJson.F(bob, "phase", 0f);
+            float y = mv.basePos.y + BundleJson.F(bob, "heaveM", 0f) * Mathf.Sin(w * t + ph);
+            float rx = mv.baseRotRad.x + BundleJson.F(bob, "pitchDeg", 0f) * Mathf.Deg2Rad * Mathf.Sin(0.8f * w * t + ph + 0.4f);
+            float rz = mv.baseRotRad.z + BundleJson.F(bob, "rollDeg", 0f) * Mathf.Deg2Rad * Mathf.Sin(w * t + ph + 1.3f);
+            // GL pose T * Ry * Rx * Rz mirrored: S Ry(a) S = Ry(-a), S Rx(b) S = Rx(b), S Rz(c) S = Rz(-c);
+            // Unity's Euler applies z, x, y -- the same Ry * Rx * Rz.
+            mv.holder.localPosition = BundleGlb.ToUnity(new Vector3(x, y, z));
+            mv.holder.localRotation = Quaternion.Euler(rx * Mathf.Rad2Deg, -yaw * Mathf.Rad2Deg, -rz * Mathf.Rad2Deg);
+            if (mv.holder.gameObject.activeSelf != visible) mv.holder.gameObject.SetActive(visible);
+        }
+        Shader.SetGlobalMatrix(IdBoatA, A);
+        Shader.SetGlobalMatrix(IdBoatB, B);
+    }
+}
