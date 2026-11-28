@@ -26,7 +26,7 @@ Into Frame is built around a two-part architecture: a Python server that runs th
 - Python 3.12
 - Conda (Miniconda or Anaconda)
 - CUDA 13.0 + CUDA Toolkit *(recommended — see note below)*
-- **For the Unity client:** Unity 2022.3 LTS or later
+- **For the Unity client:** Unity 6 (6000.4) or later
 
 > **Note on CUDA:** The pipeline can run without a CUDA-compatible GPU, but output quality and performance may vary. macOS MPS is supported automatically where available.
 

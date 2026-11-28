@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
 
   <title>Into Frame — Generative AI 3D Environments</title>
-  <meta name="description" content="Into Frame turns a single photograph into an inhabitable, physically grounded 3D environment: generative panorama outpainting, two-domain terrain reconstruction, per-object assets with motion, and estimated lighting, rendered in Unity at VR frame rates." />
+  <meta name="description" content="Into Frame turns a single photograph into an inhabitable, physically grounded 3D environment: generative panorama outpainting, two-domain terrain reconstruction, per-object assets with motion, and estimated lighting, in the browser, in VR and in Unity." />
 
   <meta property="og:title"       content="Into Frame" />
   <meta property="og:description" content="One photograph in, an inhabitable 3D environment out: terrain, objects, ground cover, water, sky and motion, each reconstructed by a method suited to its role." />
@@ -19,6 +19,7 @@
   <link rel="stylesheet" href="css/style.css" />
 </head>
 <body>
+  <a class="skip" href="#main">Skip to the content</a>
 
   <header class="navbar">
     <div class="navbar__inner">
@@ -26,9 +27,10 @@
       <button class="navbar__toggle" type="button" aria-label="Menu" aria-expanded="false" aria-controls="navbar-links">Menu</button>
       <ul class="navbar__links" id="navbar-links" role="list">
         <li><a href="viewer/">Viewer</a></li>
+        <li><a href="#scenes">Scenes</a></li>
         <li><a href="#method">Method</a></li>
         <li><a href="#pipeline">Pipeline</a></li>
-        <li><a href="#docs">Design docs</a></li>
+        <li><a href="#run">Run it</a></li>
         <li><a href="report.pdf">Paper</a></li>
         <li><a href="https://github.com/Yuropa/Into-Frame">GitHub</a></li>
       </ul>
@@ -40,40 +42,43 @@
       <p class="sidebar__title">On this page</p>
       <ul>
           <li><a href="#about">About</a></li>
+          <li><a href="#scenes">Scenes</a></li>
           <li><a href="#method">Method</a></li>
           <li><a href="#pipeline">Pipeline</a></li>
           <li><a href="#viewer">Viewer</a></li>
-          <li><a href="#plates">Plates</a></li>
+          <li><a href="#run">Run it</a></li>
           <li><a href="#architecture">Architecture</a></li>
+          <li><a href="#plates">Plates</a></li>
           <li><a href="#docs">Design docs</a></li>
           <li><a href="#team">Team</a></li>
           <li><a href="#paper">Paper</a></li>
       </ul>
     </nav>
 
-    <main class="content">
+    <main class="content" id="main" tabindex="-1">
       <h1>Into Frame</h1>
       <p class="subtitle">Step inside any image.</p>
       <p class="lead">
         Into Frame takes a single photograph and produces an inhabitable 3D
         environment: terrain you can walk on, objects that exist as individual
-        simulated assets, ground cover that moves in the wind, and lighting
-        estimated from the photo, running in Unity at VR frame rates.
+        assets, water, plants and clouds that move, and lighting estimated from
+        the photo. You can walk around the result in a browser, in a VR headset,
+        or in the Unity client.
       </p>
       <p class="meta">Research project · École Polytechnique · 2026</p>
       <div class="actions">
         <a href="viewer/" class="btn btn--primary">Open the viewer</a>
+        <a href="#scenes" class="btn">See the scenes</a>
         <a href="report.pdf" class="btn">Read the report</a>
-        <a href="#method" class="btn">How it works</a>
         <a href="https://github.com/Yuropa/Into-Frame" class="btn">Code on GitHub</a>
       </div>
 
       <div class="fig-row" style="margin-top:2rem">
-        <figure><img src="images/input.jpg" alt="Input photograph of Mount Rainier" /><figcaption>In: one photograph.</figcaption></figure>
-        <figure><img src="images/panorama.jpg" alt="360° panorama outpainted around the photograph" /><figcaption>Out: the sphere around it, then terrain, objects, light and motion.</figcaption></figure>
+        <figure><img src="images/input.jpg" width="1600" height="1076" alt="Input photograph: Mount Rainier above a meadow of red paintbrush, lupine and beargrass" /><figcaption>In: one photograph.</figcaption></figure>
+        <figure><img src="images/panorama.jpg" width="1600" height="800" alt="The full 360° panorama generated around that photograph" /><figcaption>Out: the sphere around it, then terrain, objects, light and motion.</figcaption></figure>
       </div>
 
-      <section>
+      <section aria-labelledby="about">
       <h2 id="about">About<a class="headerlink" href="#about" aria-label="Link to this section">#</a></h2>
       <p class="lead">
         Into Frame explores how generative AI can turn a single photograph into a
@@ -84,99 +89,261 @@
         The central design commitment is to reconstruct each part of the scene by a method
         suited to its physical role rather than extracting everything from one representation.
         Given one image, the system estimates <strong>metric depth</strong> with Depth Anything&nbsp;3
-        and outpaints a 360° panorama around the photograph with WorldGen. Objects are detected
-        on the photograph itself and labelled by a grounding model; the ground is projected into
-        a top-down <strong>height map</strong>, reconstructed with erosion where nothing was
-        observed, and textured from the photo's own material. Everything the depth models
-        cannot measure, such as the mountain that is really kilometres away, becomes a separate
-        far-field backdrop. Lighting is estimated from the photograph, and a generated video of
-        the scene drives motion classification and the skeletons that make vegetation sway.
+        and outpaints a 360° panorama around the photograph. Objects are detected on the
+        photograph itself and labelled by a grounding model; the ground is projected into a
+        top-down <strong>height map</strong>, reconstructed where nothing was observed, and
+        textured from the photo's own material. Everything the depth models cannot measure,
+        such as the mountain that is really kilometres away, becomes a separate far-field
+        backdrop. Lighting is fitted to the photograph, and a generated video of the scene
+        gives the motion: how the water flows, how the plants sway, where the boats go.
       </p>
       <p>
-        The pipeline is 38 stages, fully <strong>YAML-configurable</strong>: each stage can be enabled or
-        disabled independently, every model parameter is a top-level option, outputs are cached
-        per stage, and any stage can be replayed against a cached run on its own.
+        The pipeline is one <strong>YAML-configured</strong> list of stages (49 run by default):
+        each stage can be turned off on its own, outputs are cached per stage, and any stage
+        can be replayed against a cached run.
       </p>
       </section>
 
-      <section>
+      <section aria-labelledby="scenes">
+      <h2 id="scenes">Scenes<a class="headerlink" href="#scenes" aria-label="Link to this section">#</a></h2>
+      <p>Three photographs and what the pipeline built from each, from the latest round. Drag the slider to compare the photograph with the rebuilt scene seen from the same spot; every pixel on the right is rendered geometry. The video is ten seconds of the scene's own motion.</p>
+
+      <article class="scene" aria-labelledby="scene-paris">
+        <h3 id="scene-paris">Paris<a class="headerlink" href="#scene-paris" aria-label="Link to this scene">#</a></h3>
+        <p>The Seine below the Eiffel Tower. The river is traced as one channel with stone quay walls, the tour boats sail upstream with wakes that follow them, and the ripples move with the current.</p>
+        <div class="scene__media">
+          <figure class="compare" style="--pos: 50%">
+            <div class="compare__frame">
+              <img src="media/paris/render.jpg" width="960" height="640" alt="The rebuilt Paris scene rendered from the photograph's viewpoint" loading="lazy" />
+              <img class="compare__top" src="media/paris/photo.jpg" width="960" height="640" alt="The original photograph of the Seine and the Eiffel Tower" loading="lazy" />
+              <span class="compare__tag compare__tag--l" aria-hidden="true">Photo</span><span class="compare__tag compare__tag--r" aria-hidden="true">Rebuilt</span>
+            </div>
+            <input class="compare__range" type="range" min="0" max="100" value="50" aria-label="Paris: how much of the photograph to show" />
+            <figcaption>Photograph | rebuilt scene</figcaption>
+          </figure>
+          <figure>
+            <video class="clip" src="media/paris/anim.mp4" poster="media/paris/render.jpg" width="960" height="640" muted loop playsinline controls preload="none" aria-label="Ten seconds of the Paris scene in motion"></video>
+            <figcaption>The scene's motion: river flow, boats and wakes, trees, clouds.</figcaption>
+          </figure>
+        </div>
+        <p class="scene__links"><a class="btn btn--primary" href="viewer/#paris">Walk around Paris</a></p>
+      </article>
+
+      <article class="scene" aria-labelledby="scene-shark-fin">
+        <h3 id="scene-shark-fin">Shark Fin<a class="headerlink" href="#scene-shark-fin" aria-label="Link to this scene">#</a></h3>
+        <p>A sea stack in a cove at dusk. Wave fronts come in from the open sea, and the surf runs up the sand and back. The cliffs and the stack are reconstructed geometry; the far horizon is a backdrop.</p>
+        <div class="scene__media">
+          <figure class="compare" style="--pos: 50%">
+            <div class="compare__frame">
+              <img src="media/shark-fin/render.jpg" width="960" height="640" alt="The rebuilt Shark Fin cove rendered from the photograph's viewpoint" loading="lazy" />
+              <img class="compare__top" src="media/shark-fin/photo.jpg" width="960" height="640" alt="The original photograph of the sea stack in the cove at dusk" loading="lazy" />
+              <span class="compare__tag compare__tag--l" aria-hidden="true">Photo</span><span class="compare__tag compare__tag--r" aria-hidden="true">Rebuilt</span>
+            </div>
+            <input class="compare__range" type="range" min="0" max="100" value="50" aria-label="Shark Fin: how much of the photograph to show" />
+            <figcaption>Photograph | rebuilt scene</figcaption>
+          </figure>
+          <figure>
+            <video class="clip" src="media/shark-fin/anim.mp4" poster="media/shark-fin/render.jpg" width="960" height="640" muted loop playsinline controls preload="none" aria-label="Ten seconds of the Shark Fin scene in motion"></video>
+            <figcaption>The scene's motion: swell, surf and swash, drifting clouds.</figcaption>
+          </figure>
+        </div>
+        <p class="scene__links"><a class="btn btn--primary" href="viewer/#shark-fin">Walk around Shark Fin</a></p>
+      </article>
+
+      <article class="scene" aria-labelledby="scene-mount-rainier">
+        <h3 id="scene-mount-rainier">Mount Rainier<a class="headerlink" href="#scene-mount-rainier" aria-label="Link to this scene">#</a></h3>
+        <p>A wildflower meadow below the mountain. The flowers are procedural plants coloured from the photograph, the firs stand at their measured depth, and the mountain, kilometres away, is a far-field backdrop. The flowers and grass sway with the wind.</p>
+        <div class="scene__media">
+          <figure class="compare" style="--pos: 50%">
+            <div class="compare__frame">
+              <img src="media/mount-rainier/render.jpg" width="960" height="640" alt="The rebuilt Mount Rainier meadow rendered from the photograph's viewpoint" loading="lazy" />
+              <img class="compare__top" src="media/mount-rainier/photo.jpg" width="960" height="640" alt="The original photograph of Mount Rainier above a wildflower meadow" loading="lazy" />
+              <span class="compare__tag compare__tag--l" aria-hidden="true">Photo</span><span class="compare__tag compare__tag--r" aria-hidden="true">Rebuilt</span>
+            </div>
+            <input class="compare__range" type="range" min="0" max="100" value="50" aria-label="Mount Rainier: how much of the photograph to show" />
+            <figcaption>Photograph | rebuilt scene</figcaption>
+          </figure>
+          <figure>
+            <video class="clip" src="media/mount-rainier/anim.mp4" poster="media/mount-rainier/render.jpg" width="960" height="640" muted loop playsinline controls preload="none" aria-label="Ten seconds of the Mount Rainier scene in motion"></video>
+            <figcaption>The scene's motion: flowers, grass and firs in the wind, the lake, clouds.</figcaption>
+          </figure>
+        </div>
+        <p class="scene__links"><a class="btn btn--primary" href="viewer/#mount-rainier">Walk around Mount Rainier</a></p>
+      </article>
+      </section>
+
+      <section aria-labelledby="method">
       <h2 id="method">Method<a class="headerlink" href="#method" aria-label="Link to this section">#</a></h2>
-      <p class="lead">Five phases, 38 stages, from a flat photograph to an interactive 3D scene.</p>
+      <p class="lead">Five phases, from a flat photograph to an interactive 3D scene.</p>
       <div class="phase">
         <div>
           <p class="phase__no">Phase 1</p>
           <h3>Scene understanding</h3>
-          <p>A vision-language model captions the photograph, <strong>Depth Anything&nbsp;3</strong> estimates metric depth and camera intrinsics, and RAM++ tags what the scene contains. The tags become the vocabulary every later detector is prompted with, so a meadow is never asked whether it contains a bus.</p>
+          <p>A vision-language model captions the photograph and writes a <strong>scene plan</strong>: the vantage, the scale, the sun, the water, the species and landmarks, each claim marked as seen, inferred or invented. <strong>Depth Anything&nbsp;3</strong> estimates metric depth and camera intrinsics, and RAM++ tags what the scene contains, so a meadow is never asked whether it contains a bus.</p>
         </div>
-        <figure><img src="images/input.jpg" alt="Input photograph of Mount Rainier" loading="lazy" /><figcaption>Fig. 1. Input photograph</figcaption></figure>
+        <figure><img src="images/input.jpg" width="1600" height="1076" alt="Input photograph of Mount Rainier" loading="lazy" /><figcaption>Fig. 1. Input photograph</figcaption></figure>
       </div>
       <div class="phase">
         <div>
           <p class="phase__no">Phase 2</p>
           <h3>360° panorama</h3>
-          <p>The photograph is embedded at its true field of view and the rest of the sphere is outpainted by <strong>WorldGen</strong>. Objects that would stand in the terrain are removed from a copy of the panorama, the sky is completed with the sun placed where the estimated key light is, and a second depth model (Depth Any Panorama) is calibrated against the photo's metric depth.</p>
+          <p>The photograph is embedded at its true field of view and the rest of the sphere is outpainted. Objects that would stand in the terrain are removed from a copy of the panorama, the sky is regenerated with its sun where the estimated key light is, and a panorama depth model is calibrated against the photo's metric depth.</p>
         </div>
-        <figure><img src="images/panorama.jpg" alt="Outpainted 360° panorama" loading="lazy" /><figcaption>Fig. 2. Outpainted panorama</figcaption></figure>
+        <figure><img src="images/panorama.jpg" width="1600" height="800" alt="Outpainted 360° panorama" loading="lazy" /><figcaption>Fig. 2. Outpainted panorama</figcaption></figure>
       </div>
       <div class="phase">
         <div>
           <p class="phase__no">Phase 3</p>
           <h3>Objects</h3>
-          <p>SAM2 segments the photograph at twice its resolution; <strong>Grounding DINO</strong>, prompted with the scene tags, labels each blob by containment. Blobs are clustered into visual variants, their spatial pattern is learned as a pair-correlation function and painted across the matching ground, grass is laid as cards, and each variant is reconstructed with SAM3D from a delit, super-resolved crop.</p>
+          <p>SAM2 segments the photograph; <strong>Grounding DINO</strong>, prompted with the scene tags, labels each blob by containment, and a vision model reviews the inventory against the plan. Blobs are clustered into visual variants, their spatial pattern is learned and painted across the matching ground, and each variant becomes a 3D asset: a reconstruction from a completed crop, or a procedural plant coloured from the photograph.</p>
         </div>
-        <figure><img src="images/detections.jpg" alt="Detected and labelled objects" loading="lazy" /><figcaption>Fig. 3. Detections</figcaption></figure>
+        <figure><img src="images/detections.jpg" width="1600" height="800" alt="Detected and labelled objects" loading="lazy" /><figcaption>Fig. 3. Detections</figcaption></figure>
       </div>
       <div class="phase">
         <div>
           <p class="phase__no">Phase 4</p>
           <h3>Terrain in two domains</h3>
-          <p>Ground pixels become a top-down height map that keeps each cell's observed panorama pixel; the unobserved remainder is reconstructed by a harmonic solve with fluvial erosion. The mesh is textured with the photo near the viewer, with real material tiles modulated by the photo's large-scale colour further out. Everything past the depth models' saturation, the distant mountain, is stood up as a separate <strong>far-field backdrop</strong> shell behind the grid.</p>
+          <p>Ground pixels become a top-down height map and region map; the unobserved remainder is reconstructed by a harmonic solve with erosion, and rivers are traced as one channel with measured banks. The mesh is textured with the photo near the viewer and with tiling materials further out. The forest band and everything past the depth models' range, the distant mountain, stand up as separate <strong>backdrops</strong> behind the grid.</p>
         </div>
-        <figure><img src="images/heightmap-reconstructed.jpg" alt="Reconstructed terrain height map" loading="lazy" /><figcaption>Fig. 4. Reconstructed height map</figcaption></figure>
+        <figure><img src="images/heightmap-reconstructed.jpg" width="1600" height="1600" alt="Reconstructed terrain height map" loading="lazy" /><figcaption>Fig. 4. Reconstructed height map</figcaption></figure>
       </div>
       <div class="phase">
         <div>
           <p class="phase__no">Phase 5</p>
           <h3>Scene, light and motion</h3>
-          <p>Every instance carries its reconstruction, a crossed card and a billboard as runtime LODs. Lighting is estimated from the photograph with LuxDiT and the skybox lights the scene. An <strong>LTX-2</strong> video generated from the panorama is tracked per object to classify motion, rig sway skeletons into the vegetation and hand moving objects to Unity's physics.</p>
+          <p>The scene is assembled, its sun and ambient light are fitted so the render matches the photograph's exposure, and every asset gets PBR material maps. An <strong>LTX-2</strong> video generated from the photograph is tracked per object; it supplies the motion priors for the river's flow, the boats' courses, the swell and the sway of the vegetation.</p>
         </div>
-        <figure><img src="images/rainier-scene.jpg" alt="The finished scene in Unity" loading="lazy" /><figcaption>Fig. 5. The scene in Unity</figcaption></figure>
+        <figure><img src="images/rainier-scene.jpg" width="1600" height="975" alt="The finished scene in Unity" loading="lazy" /><figcaption>Fig. 5. The scene in Unity</figcaption></figure>
       </div>
       </section>
 
-      <section>
+      <section aria-labelledby="pipeline">
       <h2 id="pipeline">Pipeline<a class="headerlink" href="#pipeline" aria-label="Link to this section">#</a></h2>
-      <p>Every stage, in order, with the data each one hands to the next. The pipeline is configured in one <code>config.yaml</code>; any stage can be turned off or replayed against a cached run.</p>
+      <p>The stages that run by default, in order, as listed in <a href="https://github.com/Yuropa/Into-Frame/blob/main/server/config.yaml"><code>server/config.yaml</code></a>. Each one reads what earlier stages left in the run's context and caches its own output; <code>scripts/replay-stage.py</code> reruns any one of them on a cached run.</p>
+      <div class="stages">
+        <details open>
+          <summary>Understanding <span>7 stages</span></summary>
+          <ol>
+            <li><b>Captioning</b> a vision-language caption of the photograph</li>
+            <li><b>Scene Plan</b> one vision-model reading: vantage, scale, sun, water, species, landmarks</li>
+            <li><b>Depth Generation</b> metric depth and intrinsics (Depth Anything 3)</li>
+            <li><b>Object Recognition</b> scene tags (RAM++)</li>
+            <li><b>Object Segmentation</b> object masks (SAM2)</li>
+            <li><b>Object Labeling</b> one label per mask by box containment (Grounding DINO)</li>
+            <li><b>Inventory Review</b> a vision model checks the labels against the photograph</li>
+          </ol>
+        </details>
+        <details>
+          <summary>Panorama <span>11 stages</span></summary>
+          <ol>
+            <li><b>Panorama</b> the 360° outpainting around the photograph</li>
+            <li><b>Panorama Supersampling</b> super-resolution (Swin2SR)</li>
+            <li><b>Panorama Object Depth</b> panorama depth with the objects in place</li>
+            <li><b>Panorama Foreground Inpainting</b> near occluders removed for a clean ground plate</li>
+            <li><b>Panorama LoRA Correction</b> the filled region re-touched to equirectangular projection</li>
+            <li><b>Panorama Regions</b> and <b>Panorama Regions (Terrain)</b> sky, water, ground, vegetation, built</li>
+            <li><b>Panorama Lighting</b> an HDR environment from the panorama (LuxDiT)</li>
+            <li><b>Skybox Inpainting</b> a generated sky with its sun at the key light</li>
+            <li><b>Panorama Depth</b> equirectangular depth (Depth Any Panorama)</li>
+            <li><b>Panorama Depth Calibration</b> that depth fitted to the photo's metric depth</li>
+          </ol>
+        </details>
+        <details>
+          <summary>Terrain <span>9 stages</span></summary>
+          <ol>
+            <li><b>Height Map</b> ground points projected into a top-down height grid</li>
+            <li><b>Region Map</b> the region labels projected the same way, smoothed outside the photo</li>
+            <li><b>Terrain Reconstruction</b> the unobserved ground by a harmonic solve, rivers as one channel</li>
+            <li><b>Terrain Noise Refinement</b> meso-scale relief and hillslope diffusion</li>
+            <li><b>Region Map Refinement</b> regions corrected against the final heights</li>
+            <li><b>Terrain Mesh</b> a variable-density mesh of the height map</li>
+            <li><b>Terrain Texture Generation</b> the photo near the viewer, tiling materials beyond</li>
+            <li><b>Treeline Backdrop</b> the photographed forest band at its measured depth</li>
+            <li><b>Far Field Backdrop</b> what lies past the depth range, such as the distant mountain</li>
+          </ol>
+        </details>
+        <details>
+          <summary>Objects <span>10 stages</span></summary>
+          <ol>
+            <li><b>Object Instance Refinement</b> splits, merges and drops among the detections</li>
+            <li><b>Object Correlation</b> detections grouped by label</li>
+            <li><b>Object Category Clustering</b> visual variants within a label (DINOv2)</li>
+            <li><b>Object Distribution</b> each variant's spatial pattern per region</li>
+            <li><b>Distribution Synthesis</b> that pattern painted across all the matching ground</li>
+            <li><b>Grass Cover</b> grassland from the panorama's own pixels</li>
+            <li><b>Object Completion</b> a complete, canonical picture of each object</li>
+            <li><b>Panorama Asset Generation</b> a 3D asset per variant</li>
+            <li><b>Species Assets</b> procedural plants for the near field, coloured from the photo</li>
+            <li><b>Population Fit</b> a statistical population model per class</li>
+          </ol>
+        </details>
+        <details>
+          <summary>Scene, light and motion <span>12 stages</span></summary>
+          <ol>
+            <li><b>Scene Generation</b> every asset placed in world space with the terrain</li>
+            <li><b>Structure Placeholders</b> far structures the plan names, such as bridges</li>
+            <li><b>Material Maps</b> PBR textures for every placed mesh</li>
+            <li><b>Exposure Fit</b> the sun and ambient fitted to the photograph</li>
+            <li><b>Scene Edits</b> accepted agent edits replayed on the scene</li>
+            <li><b>Video Generation</b> a short video animated from the photograph (LTX-2)</li>
+            <li><b>Video Object Extraction</b> each object tracked through the video (SAM2)</li>
+            <li><b>Object Motion Classification</b> stationary sway or moving</li>
+            <li><b>Category Mesh Rigging</b> sway skeletons baked into the vegetation</li>
+            <li><b>Scene Animation</b> animation and physics data on each object</li>
+            <li><b>Scene Motion</b> water flow, boat courses, wind and vegetation for the renderers</li>
+            <li><b>Scene Graph</b> the run as one explorable page</li>
+          </ol>
+        </details>
+      </div>
       <figure class="fig--diagram">
-        <a href="pipeline-diagram.svg"><img src="pipeline-diagram.svg" alt="Into Frame pipeline overview: 38 stages in five phases" loading="lazy" /></a>
-        <figcaption>The full stage graph (opens the SVG).</figcaption>
+        <a href="pipeline-diagram.svg"><img src="pipeline-diagram.svg" width="1700" height="1000" alt="Diagram of the pipeline's stages in five phases, from an October 2026 revision with 38 stages" loading="lazy" /></a>
+        <figcaption>The stage graph as of October 2026 (opens the SVG). Stages added since are listed above.</figcaption>
       </figure>
       </section>
 
-      <section>
+      <section aria-labelledby="viewer">
       <h2 id="viewer">Viewer<a class="headerlink" href="#viewer" aria-label="Link to this section">#</a></h2>
-      <p>Step into the scenes the pipeline built. Each opens where the photograph was taken; drag to look around, walk a few metres with <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd>, and watch the wind, the water and the boats move. With a VR headset, choose <em>Enter VR</em>.</p>
+      <p>Each scene opens where the photograph was taken. Drag to look around, walk a few metres with <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> or the arrow keys (the pad at the bottom left on a phone), and watch the wind, the water and the boats move. <kbd>Space</kbd> pauses, <kbd>R</kbd> returns to the photograph's view. With a VR headset, choose <em>Enter VR</em>: the left stick walks, the right stick turns.</p>
       <div class="cards">
-        <a class="card" href="viewer/#paris"><img src="images/viewer-paris.jpg" alt="Paris in the viewer" loading="lazy" /><div class="card__body"><p class="card__title">Paris</p><p class="card__text">The Seine below the Eiffel Tower</p></div></a>
-        <a class="card" href="viewer/#shark-fin"><img src="images/viewer-shark-fin.jpg" alt="Shark Fin in the viewer" loading="lazy" /><div class="card__body"><p class="card__title">Shark Fin</p><p class="card__text">A sea stack at dusk</p></div></a>
-        <a class="card" href="viewer/#mount-rainier"><img src="images/viewer-mount-rainier.jpg" alt="Mount Rainier in the viewer" loading="lazy" /><div class="card__body"><p class="card__title">Mount Rainier</p><p class="card__text">A wildflower meadow</p></div></a>
+        <a class="card" href="viewer/#paris"><img src="images/viewer-paris.jpg" width="1200" height="750" alt="" loading="lazy" /><div class="card__body"><p class="card__title">Paris</p><p class="card__text">The Seine below the Eiffel Tower · about 35 MB</p></div></a>
+        <a class="card" href="viewer/#shark-fin"><img src="images/viewer-shark-fin.jpg" width="1200" height="750" alt="" loading="lazy" /><div class="card__body"><p class="card__title">Shark Fin</p><p class="card__text">A sea stack at dusk · about 24 MB</p></div></a>
+        <a class="card" href="viewer/#mount-rainier"><img src="images/viewer-mount-rainier.jpg" width="1200" height="750" alt="" loading="lazy" /><div class="card__body"><p class="card__title">Mount Rainier</p><p class="card__text">A wildflower meadow · about 27 MB</p></div></a>
       </div>
-      <p class="meta">The scenes are rebuilt from the pipeline's latest round; the bundle format is described in <a href="https://github.com/Yuropa/Into-Frame/blob/main/docs/viewer/FORMAT.md">FORMAT.md</a>.</p>
+      <p class="meta">The viewer needs WebGL; each scene downloads once. The scenes are rebuilt from the pipeline's latest round; the bundle format is described in <a href="https://github.com/Yuropa/Into-Frame/blob/main/docs/viewer/FORMAT.md">FORMAT.md</a>.</p>
       </section>
 
-      <section>
-      <h2 id="plates">Plates<a class="headerlink" href="#plates" aria-label="Link to this section">#</a></h2>
-      <p>Scenes generated from single photographs, and some of the intermediate representations along the way.</p>
-      <div class="plates">
-        <figure class="wide"><img src="images/rainier-scene.jpg" alt="Mount Rainier scene in Unity" loading="lazy" /><figcaption>Plate 1. Mount Rainier, in Unity.</figcaption></figure>
-        <figure><img src="images/paris-scene.jpg" alt="Paris scene in Unity" loading="lazy" /><figcaption>Plate 2. Paris.</figcaption></figure>
-        <figure><img src="images/sharkfin-scene.jpg" alt="Shark Fin scene in Unity" loading="lazy" /><figcaption>Plate 3. Shark Fin.</figcaption></figure>
-        <figure><img src="images/depth-calibrated.jpg" alt="Calibrated panorama depth" loading="lazy" /><figcaption>Plate 4. Calibrated panorama depth.</figcaption></figure>
-        <figure><img src="images/regions.jpg" alt="Region segmentation" loading="lazy" /><figcaption>Plate 5. Region segmentation.</figcaption></figure>
-      </div>
+      <section aria-labelledby="run">
+      <h2 id="run">Run it<a class="headerlink" href="#run" aria-label="Link to this section">#</a></h2>
+      <p>The pipeline runs on a Linux machine with an NVIDIA GPU (some stages need 32&nbsp;GB of memory); the viewer runs in any WebGL browser. The <a href="https://github.com/Yuropa/Into-Frame#readme">README</a> has every option.</p>
+      <ol class="steps">
+        <li>
+          <h3>Set up</h3>
+          <p>Creates the conda environments and downloads the models. This takes a while.</p>
+          <pre><code>git clone https://github.com/Yuropa/Into-Frame.git
+cd Into-Frame
+./frame.sh setup</code></pre>
+        </li>
+        <li>
+          <h3>Build a scene from a photograph</h3>
+          <p>Runs every stage and writes the run to <code>output/</code>, cached per stage.</p>
+          <pre><code>./frame.sh run path/to/photo.jpg</code></pre>
+        </li>
+        <li>
+          <h3>Look at it in the browser</h3>
+          <p>Pack the run as a viewer bundle, then serve <code>docs/</code> and open <code>http://localhost:8000/viewer/#my-scene</code>.</p>
+          <pre><code>python scripts/export-web-scene.py output/&lt;run-id&gt; --out docs/viewer/scenes/my-scene --name "My scene"
+python3 -m http.server 8000 --directory docs</code></pre>
+          <p class="meta">The viewer's scene menu lists the three published scenes; open your own by its address.</p>
+        </li>
+        <li>
+          <h3>Or in Unity</h3>
+          <p>Start the generation server, open the <code>Into Frame/</code> folder as a project in Unity&nbsp;6 (6000.4), and press <em>Play</em>; the client connects to <code>ws://localhost:8080</code> and streams the scene.</p>
+          <pre><code>./frame.sh server              # or: ./frame.sh local output/Paris.frame</code></pre>
+        </li>
+      </ol>
       </section>
 
-      <section>
+      <section aria-labelledby="architecture">
       <h2 id="architecture">Architecture<a class="headerlink" href="#architecture" aria-label="Link to this section">#</a></h2>
       <p>Key design decisions that make the system practical to run and extend.</p>
       <dl class="deflist">
@@ -184,14 +351,16 @@
         <dd>Monocular depth models saturate at a few tens of metres. The terrain grid keeps only what was measured; everything in the saturated band is a separate backdrop shell at its own scale, rendered unlit like the sky it fronts. A mountain stops being a ring of rock at 30&nbsp;m.</dd>
         <dt>Grounding by containment<span>One labeling model</span></dt>
         <dd>A segmented blob takes the label of the detector box that covers it, with the detector's own score as its confidence, and stays unlabelled otherwise. One model and one threshold replaced a five-model chain of captions, CLIP prompts, fallbacks and verification passes.</dd>
+        <dt>A plan with provenance<span>Scene understanding</span></dt>
+        <dd>One vision-model reading of the photograph gives priors for the camera height, the sun, the water and the species. Every claim says whether it was seen, inferred or invented, and a measurement always wins over a prior that disagrees with it.</dd>
         <dt>Per-model conda environments<span>Multi-process isolation</span></dt>
         <dd>Each heavy model runs in its own conda environment as a subprocess, talking to the pipeline over a Unix socket with a line-delimited JSON protocol. Dependency conflicts disappear and GPU memory is released between stages.</dd>
         <dt>YAML-driven, cached, replayable<span>Configuration</span></dt>
         <dd>The stage sequence and every parameter live in one <code>config.yaml</code>. Each stage caches its outputs, so a re-run resumes where the work changed, and <code>scripts/replay-stage.py</code> runs any single stage against a cached run for validation.</dd>
         <dt>One sky<span>Lighting</span></dt>
-        <dd>The key light is estimated from the photograph, the sky is generated with its sun in that direction, and the Unity ambient probe is rendered from that same sky. Objects, terrain and far field are delit by shading only, so their colour is the photograph's.</dd>
-        <dt>Unity, URP, VR<span>Client</span></dt>
-        <dd>A Unity client streams the scene over WebSocket and HTTP: a splat terrain shader with stochastic tiling and a macro colour map, LOD groups per instance, wind sway on rigged meshes, physics handoff for moving objects, and water.</dd>
+        <dd>The key light is estimated from the photograph, the sky is generated with its sun in that direction, and the ambient light comes from that same sky. The sun and ambient strengths are then fitted so the rendered scene matches the photograph's exposure.</dd>
+        <dt>One scene, three renderers<span>Clients</span></dt>
+        <dd>The offline renderer that grades each round, the web viewer and the Unity client draw the same scene: the viewer's bundle is built by the offline renderer's own scene builder, and the animated water is one shader shared between them.</dd>
       </dl>
 
       <h3 id="model-stack">Model stack</h3>
@@ -200,7 +369,7 @@
           <thead><tr><th scope="col">Role</th><th scope="col">Model</th><th scope="col">Used for</th></tr></thead>
           <tbody>
             <tr><th scope="row">Depth</th><td>Depth Anything 3</td><td>Metric monocular depth + intrinsics</td></tr>
-            <tr><th scope="row">Panorama</th><td>WorldGen</td><td>360° outpainting on FLUX.1 Fill</td></tr>
+            <tr><th scope="row">Panorama</th><td>WorldGen · FLUX.1</td><td>360° outpainting, sky and fill</td></tr>
             <tr><th scope="row">Panorama depth</th><td>Depth Any Panorama</td><td>Calibrated against the photo</td></tr>
             <tr><th scope="row">Objects</th><td>SAM2.1 · Grounding DINO · RAM++</td><td>Segment, label, tag</td></tr>
             <tr><th scope="row">Variants</th><td>DINOv2</td><td>Visual clustering of instances</td></tr>
@@ -214,7 +383,19 @@
       </div>
       </section>
 
-      <section>
+      <section aria-labelledby="plates">
+      <h2 id="plates">Plates<a class="headerlink" href="#plates" aria-label="Link to this section">#</a></h2>
+      <p>Scenes in the Unity client (October 2026), and some of the intermediate representations along the way.</p>
+      <div class="plates">
+        <figure class="wide"><img src="images/rainier-scene.jpg" width="1600" height="975" alt="Mount Rainier scene in Unity" loading="lazy" /><figcaption>Plate 1. Mount Rainier, in Unity.</figcaption></figure>
+        <figure><img src="images/paris-scene.jpg" width="1600" height="975" alt="Paris scene in Unity" loading="lazy" /><figcaption>Plate 2. Paris.</figcaption></figure>
+        <figure><img src="images/sharkfin-scene.jpg" width="1600" height="975" alt="Shark Fin scene in Unity" loading="lazy" /><figcaption>Plate 3. Shark Fin.</figcaption></figure>
+        <figure><img src="images/depth-calibrated.jpg" width="1600" height="800" alt="Calibrated panorama depth, near in light and far in dark tones" loading="lazy" /><figcaption>Plate 4. Calibrated panorama depth.</figcaption></figure>
+        <figure><img src="images/regions.jpg" width="1600" height="800" alt="Region segmentation of the panorama into sky, ground, vegetation and water" loading="lazy" /><figcaption>Plate 5. Region segmentation.</figcaption></figure>
+      </div>
+      </section>
+
+      <section aria-labelledby="docs">
       <h2 id="docs">Design docs<a class="headerlink" href="#docs" aria-label="Link to this section">#</a></h2>
       <p>The working design documents, kept in the repository next to the code.</p>
       <ul class="doclist" role="list">
@@ -226,23 +407,23 @@
       </ul>
       </section>
 
-      <section>
+      <section aria-labelledby="team">
       <h2 id="team">Team<a class="headerlink" href="#team" aria-label="Link to this section">#</a></h2>
       <ul class="people" role="list">
         <li class="person">
-          <img src="images/joshua-ford.jpg" alt="Joshua Ford" />
+          <img src="images/joshua-ford.jpg" width="64" height="64" alt="" loading="lazy" />
           <div><p><strong>Joshua Ford</strong></p><p class="person__role">Author · École Polytechnique</p></div>
         </li>
         <li class="person">
-          <img src="images/marie-paule-cani.jpg" alt="Marie-Paule Cani" />
+          <img src="images/marie-paule-cani.jpg" width="64" height="64" alt="" loading="lazy" />
           <div><p><strong>Marie-Paule Cani</strong></p><p class="person__role">Advisor · École Polytechnique</p></div>
         </li>
       </ul>
       </section>
 
-      <section>
+      <section aria-labelledby="paper">
       <h2 id="paper">Paper<a class="headerlink" href="#paper" aria-label="Link to this section">#</a></h2>
-      <p class="meta">Technical report · 2026</p>
+      <p class="meta">Technical report · 2026 · PDF, 8 MB</p>
       <h3>Jumping Into the Frame: Reconstructing Interactive, Physically-Grounded 3D Environments from a Single Image</h3>
       <p>Joshua Ford. Advisor: Marie-Paule Cani. École Polytechnique.</p>
       <div class="actions">

@@ -36,8 +36,16 @@ body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--
 img { max-width: 100%; height: auto; display: block; }
 a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; text-underline-offset: 2px; }
+pre { margin: 0.5rem 0 1rem; padding: 0.75rem 1rem; background: var(--code-bg); border-radius: var(--radius); overflow-x: auto;
+  font-size: 0.85rem; line-height: 1.5; }
+pre code { background: none; padding: 0; font-size: inherit; }
 code, kbd { font-family: var(--mono); font-size: 0.875em; background: var(--code-bg); padding: 0.1em 0.35em; border-radius: 4px; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+main:focus { outline: none; }
+.skip { position: absolute; left: 0.5rem; top: -3rem; z-index: 30; padding: 0.5rem 0.9rem; background: var(--accent); color: var(--bg);
+  border-radius: var(--radius); }
+.skip:focus { top: 0.5rem; text-decoration: none; }
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
 
 /* ── navbar ─────────────────────────────────────────────────────────── */
 .navbar { position: sticky; top: 0; z-index: 20; height: var(--nav-h); background: var(--bg);
@@ -76,7 +84,7 @@ p { margin: 0 0 1rem; }
 .lead { font-size: 1.08rem; }
 .meta { font-size: 0.9rem; color: var(--muted); }
 .headerlink { margin-left: 0.4rem; color: var(--border); font-weight: 400; opacity: 0; }
-h2:hover .headerlink, h3:hover .headerlink { opacity: 1; }
+h2:hover .headerlink, h3:hover .headerlink, .headerlink:focus-visible { opacity: 1; }
 .headerlink:hover { color: var(--accent); text-decoration: none; }
 
 .actions { display: flex; flex-wrap: wrap; gap: 0.6rem; margin: 1.25rem 0 0; }
@@ -112,6 +120,41 @@ figcaption { margin-top: 0.4rem; font-size: 0.88rem; color: var(--muted); }
 .plates { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
 .plates figure { margin: 0; }
 .plates .wide { grid-column: 1 / -1; }
+
+/* ── scenes: photo | rebuilt comparison and the motion clip ──────────── */
+.scene { margin: 2rem 0 2.5rem; }
+.scene h3 { margin-top: 0; }
+.scene__media { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; align-items: start; }
+.scene__media figure { margin: 0; }
+.scene__links { margin: 0.75rem 0 0; }
+.clip { display: block; width: 100%; height: auto; aspect-ratio: 3 / 2; border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--surface); }
+.compare__frame { position: relative; overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius); aspect-ratio: 3 / 2;
+  background: var(--surface); }
+.compare__frame img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; border: 0; border-radius: 0; }
+.compare__top { clip-path: inset(0 calc(100% - var(--pos)) 0 0); }
+.compare__frame::after { content: ""; position: absolute; top: 0; bottom: 0; left: var(--pos); width: 2px; margin-left: -1px;
+  background: #fff; box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.35); pointer-events: none; }
+.compare__tag { position: absolute; bottom: 0.5rem; padding: 0.1rem 0.45rem; border-radius: 4px; font-size: 0.75rem; font-weight: 700;
+  letter-spacing: 0.04em; text-transform: uppercase; color: #fff; background: rgba(0, 0, 0, 0.55); pointer-events: none; }
+.compare__tag--l { left: 0.5rem; }
+.compare__tag--r { right: 0.5rem; }
+.compare__range { display: block; width: 100%; margin: 0.5rem 0 0; accent-color: var(--accent); cursor: ew-resize; }
+
+/* ── the stage list ────────────────────────────────────────────────── */
+.stages { display: grid; gap: 0.5rem; margin: 1rem 0 1.5rem; }
+.stages details { border: 1px solid var(--border); border-radius: var(--radius); }
+.stages summary { padding: 0.55rem 0.9rem; font-weight: 700; cursor: pointer; }
+.stages summary span { font-weight: 400; color: var(--muted); font-size: 0.9rem; margin-left: 0.4rem; }
+.stages details[open] summary { border-bottom: 1px solid var(--border); }
+.stages ol { margin: 0; padding: 0.6rem 1rem 0.7rem 2.6rem; font-size: 0.93rem; }
+.stages li { margin: 0.15rem 0; color: var(--muted); }
+.stages li b { color: var(--text); margin-right: 0.35rem; }
+
+.steps { padding-left: 1.25rem; }
+.steps > li { margin-bottom: 1.25rem; }
+.steps > li::marker { font-weight: 700; color: var(--accent); }
+.steps h3 { margin: 0 0 0.35rem; font-size: 1.05rem; }
 
 /* ── lists, tables ─────────────────────────────────────────────────── */
 .deflist { margin: 1rem 0; }
@@ -156,7 +199,7 @@ tbody tr:nth-child(odd) { background: var(--surface); }
 @media (max-width: 640px) {
   h1 { font-size: 1.8rem; }
   h2 { font-size: 1.4rem; }
-  .phase, .fig-row, .plates { grid-template-columns: minmax(0, 1fr); }
+  .phase, .fig-row, .plates, .scene__media { grid-template-columns: minmax(0, 1fr); }
   tbody th { white-space: normal; }
   th, td { padding: 0.4rem 0.5rem; }
 }

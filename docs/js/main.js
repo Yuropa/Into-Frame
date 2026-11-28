@@ -31,3 +31,30 @@ if (heads.length && sideLinks.length && 'IntersectionObserver' in window) {
   }, { rootMargin: '0px 0px -60% 0px' });
   heads.forEach((h) => io.observe(h));
 }
+
+// Photo | rebuilt comparisons: the range input moves the divide.
+document.querySelectorAll('.compare').forEach((fig) => {
+  const range = fig.querySelector('.compare__range');
+  if (!range) return;
+  const set = () => fig.style.setProperty('--pos', `${range.value}%`);
+  range.addEventListener('input', set);
+  set();
+});
+
+// Motion clips play while on screen, unless the reader asked for reduced motion.
+const clips = document.querySelectorAll('video.clip');
+const still = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+if (clips.length && !still && 'IntersectionObserver' in window) {
+  const vo = new IntersectionObserver((entries) => {
+    entries.forEach((e) => {
+      const v = e.target;
+      if (e.isIntersecting) { if (v.dataset.paused !== '1') v.play().catch(() => {}); } else if (!v.paused) { v.dataset.auto = '1'; v.pause(); }
+    });
+  }, { threshold: 0.4 });
+  clips.forEach((v) => {
+    // A pause the reader made stays a pause.
+    v.addEventListener('pause', () => { if (v.dataset.auto === '1') v.dataset.auto = '0'; else if (!v.ended) v.dataset.paused = '1'; });
+    v.addEventListener('play', () => { v.dataset.paused = '0'; });
+    vo.observe(v);
+  });
+}
