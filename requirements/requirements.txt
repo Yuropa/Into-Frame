@@ -32,6 +32,7 @@ pymeshfix>=0.17.0
 rtree>=1.0.0
 scikit-image
 trimesh>=4.4.1
+xatlas>=0.0.9
 ultralytics>=8.3.237
 websockets>=12.0
 reportlab>=4.0.0

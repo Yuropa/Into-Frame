@@ -576,9 +576,17 @@ def bake_projected_colour(
     near_vegetation_m: float = 8.0,
     near_depth_tolerance: "float | None" = None,
     water_shown: "np.ndarray | None" = None,
+    cone=None,
+    cone_margin_deg: float = 4.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """The photograph projected onto the terrain where that projection is sound,
     and filled from itself everywhere else.
+
+    `cone` (util.captured_cone.CapturedCone, optional): only panorama pixels the
+    photograph covers (widened by cone_margin_deg) are evidence. The rest of the
+    panorama is the outpainter's guess, and a guess projected onto the ground at
+    the camera's side is its blur laid out radially: Paris's banks to either side
+    of the river came out in yellow-white streaks 5-20 m long.
 
     A top-down bake of the panorama is a starburst wherever it projects a pixel
     onto ground that pixel does not show: a conifer or the mountain lands on the
@@ -611,6 +619,12 @@ def bake_projected_colour(
     d = d.reshape(S, S)
     W, H = panorama.width, panorama.height
 
+    if cone is not None:
+        mu = cone_margin_deg / 360.0 * W
+        mv = cone_margin_deg / 180.0 * H
+        (u0, u1), (v0, v1) = cone.u_range, cone.v_range
+        su, sv = W / max(float(cone.pano_w), 1.0), H / max(float(cone.pano_h), 1.0)
+        inside = ((pu >= u0 * su - mu) & (pu < u1 * su + mu) & (pv >= v0 * sv - mv) & (pv < v1 * sv + mv))
     # (a) what the pixel shows
     th, tw = type_map.shape
     tu = np.clip(np.rint(pu / max(W - 1, 1) * (tw - 1)).astype(np.int64), 0, tw - 1)
@@ -620,7 +634,7 @@ def bake_projected_colour(
         RegionType.TERRAIN, RegionType.GROUND, RegionType.VEGETATION, RegionType.SNOW,
         RegionType.ROAD, RegionType.TRAIL, RegionType.WATER,
     )])
-    valid = surface
+    valid = surface if cone is None else surface & inside
     # Water colour belongs to water texels only. A bank texel whose projection
     # lands a pixel or two into the river (the banks are a few cells wide at the
     # resolution the depth draws them) took the Seine's teal into the macro map,

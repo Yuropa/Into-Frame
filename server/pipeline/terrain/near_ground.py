@@ -319,22 +319,38 @@ def with_layer(material: SplatMaterial, layer: SplatLayer, weight: np.ndarray) -
 
 
 def ring_score(image: PIL.Image.Image) -> float:
-    """How much the image's texture is arranged in rings or spokes around its
-    centre: the coherence-weighted mean of cos(2 x (local orientation - the
-    tangent of the circle through that pixel)), in [-1, 1]; |score| near 0 is an
-    isotropic ground, toward 1 concentric rings, toward -1 radial spokes.
-    FLUX sometimes paints the plate as rings around the camera, which tiles as
-    a repeating bullseye."""
-    from scipy.ndimage import gaussian_filter, sobel
-    g = np.asarray(image.convert("L").resize((512, 512), PIL.Image.LANCZOS), dtype=np.float32)
-    g = g - gaussian_filter(g, 8.0)
-    gx, gy = sobel(g, axis=1), sobel(g, axis=0)
-    jxx = gaussian_filter(gx * gx, 6.0); jyy = gaussian_filter(gy * gy, 6.0); jxy = gaussian_filter(gx * gy, 6.0)
-    # Dominant gradient direction; the texture's own orientation is normal to it.
-    theta = 0.5 * np.arctan2(2.0 * jxy, jxx - jyy) + np.pi / 2.0
-    coherence = np.sqrt((jxx - jyy) ** 2 + 4.0 * jxy ** 2) / (jxx + jyy + 1e-6)
-    yy, xx = np.mgrid[0:512, 0:512] - 255.5
-    tangent = np.arctan2(yy, xx) + np.pi / 2.0
-    r = np.hypot(xx, yy)
-    w = coherence * ((r > 40) & (r < 250))
-    return float((np.cos(2.0 * (theta - tangent)) * w).sum() / (w.sum() + 1e-6))
+    """How much the image is arranged around its centre: the mean correlation of
+    its band-passed luminance (within the inscribed disc) with itself rotated by 45,
+    90, 135 and 180 degrees. An isotropic ground scores near 0 (-0.03 to 0.04 on the
+    three scenes' good candidates); rings, a crater or spokes around the camera score
+    well above it (Shark Fin's crater 0.54, Rainier's concentric gravel 0.13).
+    FLUX sometimes paints the plate that way, which tiles as a repeating bullseye.
+
+    Until 2026-11 this scored the local orientation against the circles' tangents,
+    which read Shark Fin's crater as 0.004 and an even gravel as -0.23, and kept
+    the crater."""
+    from scipy.ndimage import gaussian_filter, rotate
+    g = np.asarray(image.convert("L").resize((256, 256), PIL.Image.LANCZOS), dtype=np.float32)
+    g = gaussian_filter(g, 2.0) - gaussian_filter(g, 24.0)
+    yy, xx = np.mgrid[0:256, 0:256] - 127.5
+    disc = np.hypot(yy, xx) < 115
+    a = g[disc] - g[disc].mean()
+    scores = []
+    for angle in (45, 90, 135, 180):
+        r = rotate(g, angle, reshape=False, order=1)[disc]
+        r = r - r.mean()
+        scores.append(float((a * r).sum() / np.sqrt((a * a).sum() * (r * r).sum() + 1e-9)))
+    return float(np.mean(scores))
+
+
+def layout_difference(image: PIL.Image.Image, layout: PIL.Image.Image) -> float:
+    """RMS difference (0-255) of the two images' large-scale structure, each about
+    its own mean: how far a candidate strays from the layout it was started from
+    (Shark Fin's third candidate painted a coastline with the sea in it, 9.5,
+    against 6.6 for the plain ground it should be)."""
+    from scipy.ndimage import gaussian_filter
+    def low(img):
+        a = np.asarray(img.convert("RGB").resize((64, 64), PIL.Image.LANCZOS), dtype=np.float32)
+        a = gaussian_filter(a, (4.0, 4.0, 0.0))
+        return a - a.mean(axis=(0, 1))
+    return float(np.sqrt(((low(image) - low(layout)) ** 2).mean()))

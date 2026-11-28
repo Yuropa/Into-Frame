@@ -234,62 +234,45 @@ class Mesh:
             ),
         ))
 
-    def rebake_texture_from(self, source: "Mesh", size: int = 0, pad_px: float = 1.5) -> "Mesh":
+    def rebake_texture_from(self, source: "Mesh", size: int = 0, pad_px: float = 4.0) -> "Mesh":
         """This geometry with `source`'s texture drawn again in an atlas of its own.
 
-        Every triangle gets half a square cell of a size x size texture (triangles
-        ordered along a space-filling curve, so neighbours in the atlas are neighbours
-        on the surface and the mips stay coherent). Each texel of a cell is carried to
-        its point on the triangle's plane -- the pad_px border around the triangle
-        included, which extends the surface a little past its edges rather than
-        repeating a colour -- and takes the colour of the nearest point of the source
-        surface, read from the source's texture through the source's own UVs.
+        The atlas is laid out in charts (scene.chart_atlas.chart_layout: neighbours on
+        the surface stay neighbours in the texture, so the mips average the surface
+        with itself). Each texel is carried to its point on its triangle -- the texels
+        between charts to the nearest triangle's edge, so a filtered or mipmapped
+        sample at a chart's border stays on the surface -- and takes the colour of the
+        nearest point of the source surface, read from the source's texture through
+        the source's own UVs.
 
-        The vertices are split per triangle (no two triangles share a UV), so the
-        result is flagged to have its normals averaged over coincident vertices on
-        export (see _mirror_x); without that it would shade faceted."""
+        Until 2026-11 this wrote one triangle per cell; from a few tens of metres the
+        GPU averaged each cell with unrelated ones, drawn as dark seams along Paris's
+        white hulls and stripes across Shark Fin's rock (see scene.chart_atlas).
+
+        Chart seams split vertices, so the result is flagged to have its normals
+        averaged over coincident vertices on export (see _mirror_x)."""
         import open3d as o3d
         from PIL import Image as _PIL
+        from scene.chart_atlas import chart_layout, raster_faces, sample_bilinear
 
         src = source.mesh
         tex_img = src.visual.material.baseColorTexture
         mode = "RGBA" if tex_img.mode in ("RGBA", "LA", "P") else "RGB"
         tex = np.asarray(tex_img.convert(mode), dtype=np.float32)
-        th, tw = tex.shape[:2]
         src_uv = np.asarray(src.visual.uv, dtype=np.float64)
         src_faces = np.asarray(src.faces)
 
         verts = np.asarray(self.mesh.vertices, dtype=np.float64)
         faces = np.asarray(self.mesh.faces)
-        n = len(faces)
-        # Morton order of the triangle centroids.
-        cen = verts[faces].mean(axis=1)
-        q = ((cen - cen.min(axis=0)) / max(float(np.ptp(cen)), 1e-9) * 1023).astype(np.uint64)
-        code = np.zeros(n, dtype=np.uint64)
-        for bit in range(10):
-            for axis in range(3):
-                code |= ((q[:, axis] >> np.uint64(bit)) & np.uint64(1)) << np.uint64(3 * bit + axis)
-        faces = faces[np.argsort(code, kind="stable")]
-
-        k = int(np.ceil(np.sqrt(n / 2.0)))
         if size <= 0:
-            size = 1024 if 1024 // k >= 24 else 2048
-        c = size // k
-        if c < 6:
-            raise ValueError(f"{n} triangles do not fit a {size} px atlas")
-        p = min(float(pad_px), c / 8.0)
-        leg = c - (2.0 + np.sqrt(2.0)) * p          # the triangle's two short sides, in texels
-
-        span = k * c
-        py, px = np.mgrid[0:span, 0:span]
-        x, y = (px % c) + 0.5, (py % c) + 0.5
-        upper = (x + y) > c
-        slot = 2 * ((py // c) * k + (px // c)) + upper
-        used = slot < n
-        b1 = np.where(upper, c - p - x, x - p)[used] / leg
-        b2 = np.where(upper, c - p - y, y - p)[used] / leg
-        tri = verts[faces[slot[used]]]
-        points = (tri[:, 0] * (1.0 - b1 - b2)[:, None] + tri[:, 1] * b1[:, None] + tri[:, 2] * b2[:, None])
+            size = 1024 if len(faces) <= 3000 else 2048
+        vmap, new_faces, new_uv = chart_layout(verts, faces, size, padding=int(round(pad_px)))
+        new_verts = verts[vmap]
+        corners = np.stack([new_uv[new_faces][..., 0] * size, (1.0 - new_uv[new_faces][..., 1]) * size], axis=-1)
+        face, bary, _ = raster_faces(corners, size)
+        tri = new_verts[new_faces[face.ravel()]]
+        b = bary.reshape(-1, 3)
+        points = (tri * b[:, :, None]).sum(axis=1)
 
         scene = o3d.t.geometry.RaycastingScene()
         scene.add_triangles(o3d.core.Tensor(np.asarray(src.vertices, dtype=np.float32)),
@@ -298,36 +281,12 @@ class Mesh:
         for start in range(0, len(points), 1 << 20):
             hit = scene.compute_closest_points(o3d.core.Tensor(points[start:start + (1 << 20)].astype(np.float32)))
             fid = hit["primitive_ids"].numpy().astype(np.int64)
-            bary = hit["primitive_uvs"].numpy().astype(np.float64)
+            bc = hit["primitive_uvs"].numpy().astype(np.float64)
             corner = src_uv[src_faces[fid]]
-            uv = (corner[:, 0] * (1.0 - bary[:, 0] - bary[:, 1])[:, None] + corner[:, 1] * bary[:, :1]
-                  + corner[:, 2] * bary[:, 1:2])
-            # Bilinear, v up.
-            fx = np.clip(uv[:, 0], 0.0, 1.0) * (tw - 1)
-            fy = (1.0 - np.clip(uv[:, 1], 0.0, 1.0)) * (th - 1)
-            x0, y0 = np.floor(fx).astype(np.int64), np.floor(fy).astype(np.int64)
-            x1, y1 = np.minimum(x0 + 1, tw - 1), np.minimum(y0 + 1, th - 1)
-            wx, wy = (fx - x0)[:, None].astype(np.float32), (fy - y0)[:, None].astype(np.float32)
-            colours[start:start + len(fid)] = ((tex[y0, x0] * (1 - wx) + tex[y0, x1] * wx) * (1 - wy)
-                                               + (tex[y1, x0] * (1 - wx) + tex[y1, x1] * wx) * wy)
-
-        # Cells past the last triangle and the strip the cells do not reach take the
-        # mean colour, so the smallest mips are not pulled toward black.
-        atlas = np.empty((size, size, tex.shape[2]), dtype=np.float32)
-        atlas[:] = colours.mean(axis=0)
-        block = atlas[:span, :span]
-        block[used] = colours
-        image = _PIL.fromarray(np.clip(np.rint(atlas), 0, 255).astype(np.uint8), mode)
-
-        # The corners of each triangle in the atlas, in the order of its vertices.
-        slots = np.arange(n)
-        ox, oy = ((slots // 2) % k) * c, ((slots // 2) // k) * c
-        up = (slots % 2).astype(bool)
-        local = np.where(up[:, None, None],
-                         np.array([[c - p, c - p], [c - p - leg, c - p], [c - p, c - p - leg]]),
-                         np.array([[p, p], [p + leg, p], [p, p + leg]]))
-        uv_px = local + np.stack([ox, oy], axis=1)[:, None, :]
-        new_uv = np.stack([uv_px[..., 0] / size, 1.0 - uv_px[..., 1] / size], axis=-1).reshape(-1, 2)
+            uv = (corner[:, 0] * (1.0 - bc[:, 0] - bc[:, 1])[:, None] + corner[:, 1] * bc[:, :1]
+                  + corner[:, 2] * bc[:, 1:2])
+            colours[start:start + len(fid)] = sample_bilinear(tex, np.clip(uv, 0.0, 1.0))
+        image = _PIL.fromarray(np.clip(np.rint(colours.reshape(size, size, -1)), 0, 255).astype(np.uint8), mode)
 
         old = src.visual.material
         material = trimesh.visual.material.PBRMaterial(
@@ -340,11 +299,140 @@ class Mesh:
             doubleSided=getattr(old, "doubleSided", None),
         )
         out = trimesh.Trimesh(
-            vertices=verts[faces].reshape(-1, 3), faces=np.arange(3 * n).reshape(n, 3),
+            vertices=new_verts, faces=new_faces,
             visual=trimesh.visual.TextureVisuals(uv=new_uv, material=material), process=False,
         )
         out.metadata[self._WELD_NORMALS] = True
+        out.metadata[self._CHART_ATLAS] = True
         return Mesh(out)
+
+    def is_cell_atlas(self) -> bool:
+        """True for a texture laid out one triangle per cell (rebake_texture_from before
+        2026-11): flagged for welded normals and not laid out in charts."""
+        return bool(self.has_texture and self.mesh.metadata.get(self._WELD_NORMALS)
+                    and not self.mesh.metadata.get(self._CHART_ATLAS))
+
+    def chart_atlas(self, size: int = 0, pad_px: int = 4) -> "Mesh":
+        """The same triangles with every texture of the material (base colour, normal,
+        occlusion, metallic-roughness) laid out again in charts -- the repair for a
+        per-cell atlas (is_cell_atlas; see scene.chart_atlas). Each texel reads its
+        own triangle's old texture at the same point of the triangle, so nothing is
+        resampled across the surface; the normal map is carried from the old
+        triangle's tangent frame to the new one's."""
+        from PIL import Image as _PIL
+        from scene.chart_atlas import chart_layout, face_tangent_frames, raster_faces, sample_bilinear
+
+        tm = self.mesh
+        verts = np.asarray(tm.vertices, dtype=np.float64)
+        faces = np.asarray(tm.faces)
+        old_uv = np.asarray(tm.visual.uv, dtype=np.float64)
+        material = tm.visual.material
+        base = material.baseColorTexture
+        if size <= 0:
+            size = max(base.size)
+        vmap, new_faces, new_uv = chart_layout(verts, faces, size, padding=pad_px)
+        corners = np.stack([new_uv[new_faces][..., 0] * size, (1.0 - new_uv[new_faces][..., 1]) * size], axis=-1)
+        face, bary, _ = raster_faces(corners, size)
+        f = face.ravel()
+        b = bary.reshape(-1, 3)
+        src_uv = (old_uv[faces[f]] * b[:, :, None]).sum(axis=1)
+
+        def resample(img, wrap=False):
+            if img is None:
+                return None
+            mode = img.mode if img.mode in ("RGB", "RGBA", "L") else "RGBA"
+            arr = np.asarray(img.convert(mode), dtype=np.float32)
+            if arr.ndim == 2:
+                arr = arr[..., None]
+            s = sample_bilinear(arr, src_uv)
+            # Each texture keeps its own resolution relative to the base colour's.
+            out = s.reshape(size, size, -1)
+            out = out[..., 0] if mode == "L" else out
+            res = _PIL.fromarray(np.clip(np.rint(out), 0, 255).astype(np.uint8), mode)
+            return res if img.size == base.size else res.resize(img.size, _PIL.BILINEAR)
+
+        kwargs = {}
+        for attr in ("baseColorTexture", "occlusionTexture", "metallicRoughnessTexture", "emissiveTexture"):
+            kwargs[attr] = resample(getattr(material, attr, None))
+        normal = getattr(material, "normalTexture", None)
+        if normal is not None:
+            arr = np.asarray(normal.convert("RGB"), dtype=np.float32)
+            n = sample_bilinear(arr, src_uv) / 127.5 - 1.0
+            tri = verts[faces]
+            old_frames = face_tangent_frames(tri, old_uv[faces])[f]           # (N, 3, 3)
+            new_frames = face_tangent_frames(verts[vmap][new_faces], new_uv[new_faces])[f]
+            world = (n[:, :, None] * old_frames).sum(axis=1)
+            local = (new_frames @ world[:, :, None])[..., 0]
+            local /= np.maximum(np.linalg.norm(local, axis=1, keepdims=True), 1e-9)
+            img = _PIL.fromarray(np.clip(np.rint((local.reshape(size, size, 3) + 1.0) * 127.5), 0, 255).astype(np.uint8), "RGB")
+            kwargs["normalTexture"] = img if normal.size == base.size else img.resize(normal.size, _PIL.BILINEAR)
+        new_material = trimesh.visual.material.PBRMaterial(
+            name=getattr(material, "name", None),
+            baseColorFactor=getattr(material, "baseColorFactor", None),
+            metallicFactor=getattr(material, "metallicFactor", None),
+            roughnessFactor=getattr(material, "roughnessFactor", None),
+            emissiveFactor=getattr(material, "emissiveFactor", None),
+            alphaMode=getattr(material, "alphaMode", None),
+            alphaCutoff=getattr(material, "alphaCutoff", None),
+            doubleSided=getattr(material, "doubleSided", None),
+            **{k: v for k, v in kwargs.items() if v is not None},
+        )
+        out = trimesh.Trimesh(vertices=verts[vmap], faces=new_faces,
+                              visual=trimesh.visual.TextureVisuals(uv=new_uv, material=new_material), process=False)
+        out.metadata.update(tm.metadata)
+        out.metadata[self._WELD_NORMALS] = True
+        out.metadata[self._CHART_ATLAS] = True
+        return Mesh(out)
+
+    def lift_dark_tail(self, reference_rgba: "PILImage.Image", samples: int = 40000) -> "tuple[float, float] | None":
+        """Lift the base colour's darker half to the reference's luminance quantiles
+        (scene.chart_atlas.dark_tail_curve), never lowering a texel. A reconstructor
+        paints what it did not see near black: Shark Fin's rock came back with a
+        quarter of its surface at luminance 13 where its crop's quarter is at 37,
+        drawn as black holes in a pale rock. Returns (before, after) luminance at the
+        25th percentile of the surface, or None when nothing changed."""
+        from PIL import Image as _PIL
+        from scene.chart_atlas import dark_tail_curve, sample_bilinear
+
+        if not self.has_texture:
+            return None
+        ref = np.asarray(reference_rgba.convert("RGBA"), dtype=np.float32)
+        opaque = ref[..., 3] > 127
+        if opaque.sum() < 64:
+            return None
+        ref_luma = ref[..., :3][opaque].mean(axis=-1)
+        tm = self.mesh
+        material = tm.visual.material
+        tex = material.baseColorTexture
+        mode = tex.mode if tex.mode in ("RGB", "RGBA") else "RGBA"
+        arr = np.asarray(tex.convert(mode), dtype=np.float32)
+        # The surface's colours, area-weighted, through the mesh's own UVs.
+        rng = np.random.default_rng(0)
+        area = np.asarray(tm.area_faces, dtype=np.float64)
+        if area.sum() <= 0:
+            return None
+        fid = rng.choice(len(area), size=samples, p=area / area.sum())
+        r1, r2 = rng.random(samples), rng.random(samples)
+        s = np.sqrt(r1)
+        bc = np.stack([1.0 - s, s * (1.0 - r2), s * r2], axis=1)
+        uv = (np.asarray(tm.visual.uv, dtype=np.float64)[np.asarray(tm.faces)[fid]] * bc[:, :, None]).sum(axis=1)
+        luma = sample_bilinear(arr[..., :3], uv).mean(axis=-1)
+        curve = dark_tail_curve(luma, ref_luma)
+        if curve is None:
+            return None
+        xs, ys = curve
+        lum = arr[..., :3].mean(axis=-1)
+        new = np.interp(lum, xs, ys)
+        # Scale the colour; where it is too dark to carry a hue, take the reference's
+        # darker pixels' hue.
+        dark_ref = ref[..., :3][opaque][ref_luma <= np.quantile(ref_luma, 0.25)].mean(axis=0)
+        hue = dark_ref / max(float(dark_ref.mean()), 1.0)
+        scaled = arr[..., :3] * (new / np.maximum(lum, 1e-3))[..., None]
+        k = np.clip((lum - 2.0) / 10.0, 0.0, 1.0)[..., None]
+        arr[..., :3] = np.clip(scaled * k + (hue[None, None, :] * new[..., None]) * (1.0 - k), 0, 255)
+        material.baseColorTexture = _PIL.fromarray(np.rint(arr).astype(np.uint8), mode)
+        after = np.interp(luma, xs, ys)
+        return float(np.quantile(luma, 0.25)), float(np.quantile(after, 0.25))
 
     def simplify(self, max_error_fraction: float = 0.03, min_faces: int = 50) -> "Mesh":
         """Decimate as aggressively as possible while keeping geometric error within budget.
@@ -540,6 +628,8 @@ class Mesh:
     # smooth only when its normals are averaged over coincident vertices; the flag
     # travels in the trimesh metadata and in the GLB's asset extras.
     _WELD_NORMALS = "intoframe_weld_normals"
+    # A texture laid out in charts (rebake_texture_from since 2026-11, chart_atlas).
+    _CHART_ATLAS = "intoframe_chart_atlas"
 
     @staticmethod
     def _welded_normals(tm: trimesh.Trimesh) -> np.ndarray:
@@ -587,6 +677,8 @@ class Mesh:
             tree.setdefault("asset", {}).setdefault("extras", {})[self._HANDEDNESS_MARKER] = "gltf"
             if self.mesh.metadata.get(self._WELD_NORMALS):
                 tree["asset"]["extras"][self._WELD_NORMALS] = True
+            if self.mesh.metadata.get(self._CHART_ATLAS):
+                tree["asset"]["extras"][self._CHART_ATLAS] = True
             self._clamp_samplers(tree)
             _write_glb(Path(path), tree, bin_data)
 
@@ -646,6 +738,8 @@ class Mesh:
         extras = cls._asset_extras(path)
         if extras.get(cls._WELD_NORMALS):
             loaded.metadata[cls._WELD_NORMALS] = True
+        if extras.get(cls._CHART_ATLAS):
+            loaded.metadata[cls._CHART_ATLAS] = True
         if extras.get(cls._HANDEDNESS_MARKER) == "gltf":
             loaded = cls._mirror_x(loaded)
         mesh = cls(loaded)

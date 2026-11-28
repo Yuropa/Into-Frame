@@ -815,6 +815,13 @@ class PanoramaAssetGenerationStage(PipelineStage):
                             f"  {mesh_key}: texture mean {np.round(before).astype(int).tolist()} "
                             f"-> {np.round(after).astype(int).tolist()} to match crop_{idx}"
                         )
+                    # The surface the crop did not show comes back near black (Shark
+                    # Fin's rock: a quarter of it at luminance 13 against the crop's 37).
+                    crop_rgba = crop.rgba() if hasattr(crop, "rgba") else getattr(crop, "image", crop)
+                    if mesh.face_count > 100 and isinstance(crop_rgba, PILImage.Image):
+                        lifted = mesh.lift_dark_tail(crop_rgba)
+                        if lifted is not None:
+                            self.log_info(f"  {mesh_key}: darker quarter lifted {lifted[0]:.0f} -> {lifted[1]:.0f} toward crop_{idx}")
             except Exception as e:
                 # A single degenerate crop (e.g. a near-empty mask the
                 # generator's own preprocessing collapses to nothing)

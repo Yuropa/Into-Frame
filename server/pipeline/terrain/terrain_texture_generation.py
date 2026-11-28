@@ -26,7 +26,7 @@ from pipeline.terrain.pattern_texture import (
 )
 from pipeline.terrain.terrain_generator import TerrainMeshGenerator
 from pipeline.terrain.near_ground import (
-    bake_material_window, blend_crops, make_seamless, near_weight_map, plate_tile_factor, ring_score, seam_error,
+    bake_material_window, blend_crops, layout_difference, make_seamless, near_weight_map, plate_tile_factor, ring_score, seam_error,
     with_layer, wrap_padded,
 )
 from scene.splat_material import SplatLayer, SplatMaterial
@@ -440,6 +440,14 @@ class TerrainTextureGenerationConfiguration(PipelineStageConfiguration):
         # upright gates -- see _panorama_visibility_weight. 0 disables.
         panorama_far_ring_radius_m: float = 30.0,
         panorama_far_ring_feather_m: float = 8.0,
+        # Inside the photographed cone the texel-size gate fades out between these
+        # radii: the projection is exact from the capture point and the viewer walks
+        # a few metres, so a coarse photographed pixel at 60 m is still the truth
+        # there, and the tiled material that replaced it read as a repeating pattern
+        # (Shark Fin's sunlit cliff top: scales of the rock tile through a panorama
+        # weight of 0.35-0.66). 0 disables.
+        panorama_cone_far_start_m: float = 25.0,
+        panorama_cone_far_full_m: float = 50.0,
         # Delight the panorama layer with the same shading-only operation the object
         # crops and reference patches get (use_intrinsic_delighting /
         # intrinsic_delight_strength), so the one surface that is lit by the client
@@ -485,6 +493,9 @@ class TerrainTextureGenerationConfiguration(PipelineStageConfiguration):
         macro_max_texel_m: float = 3.0,
         macro_depth_tolerance: float = 0.6,
         macro_depth_near_tolerance: float = 0.6,
+        # The macro map takes the photograph's colour only from panorama pixels the
+        # photograph covers (pattern_texture.bake_projected_colour's cone).
+        macro_photo_cone_only: bool = True,
         # Region types whose detail tile may be cut from a near-field photo patch
         # (tile_source "patch"). Surfaces only: dirt, rock, road are flat and a
         # patch flattened onto its own plane is a texture of them. Vegetation is
@@ -592,6 +603,7 @@ class TerrainTextureGenerationConfiguration(PipelineStageConfiguration):
         self.macro_depth_tolerance = float(macro_depth_tolerance)
         # Tighter on the near side (see pattern_texture.bake_projected_colour).
         self.macro_depth_near_tolerance = float(macro_depth_near_tolerance)
+        self.macro_photo_cone_only = bool(macro_photo_cone_only)
         self.patch_tile_types = frozenset(
             patch_tile_types if patch_tile_types is not None else ["ground", "terrain", "road", "trail"]
         )
@@ -623,6 +635,8 @@ class TerrainTextureGenerationConfiguration(PipelineStageConfiguration):
         self.panorama_water_hard_radius_m = float(panorama_water_hard_radius_m)
         self.panorama_far_ring_radius_m = float(panorama_far_ring_radius_m)
         self.panorama_far_ring_feather_m = float(panorama_far_ring_feather_m)
+        self.panorama_cone_far_start_m = float(panorama_cone_far_start_m)
+        self.panorama_cone_far_full_m = float(panorama_cone_far_full_m)
         self.delight_panorama_layer = bool(delight_panorama_layer)
         self.snow_lift = float(snow_lift)
         self.snow_lift_chroma = float(snow_lift_chroma)
@@ -1196,6 +1210,8 @@ class TerrainTextureGenerationStage(PipelineStage):
             pano_depth_for_gate = (
                 context.input_depth(ContextKey.PANORAMA_DEPTH) if cfg.panorama_occluder_depth_ratio > 0.0 else None
             )
+            from util.captured_cone import captured_cone_from_context
+            pano_cone = captured_cone_from_context(context, panorama_terrain.width, panorama_terrain.height)
             pano_weight = self._panorama_visibility_weight(
                 height_map_depth.depth, half, cfg.blend_map_size, cfg.panorama_blend_power,
                 nadir_cutoff_deg=cfg.nadir_cutoff_deg,
@@ -1215,6 +1231,9 @@ class TerrainTextureGenerationStage(PipelineStage):
                 pano_depth=(pano_depth_for_gate.depth if pano_depth_for_gate is not None else None),
                 occluder_depth_ratio=cfg.panorama_occluder_depth_ratio,
                 water_hard_radius_m=cfg.panorama_water_hard_radius_m,
+                cone=pano_cone,
+                cone_far_start_m=cfg.panorama_cone_far_start_m,
+                cone_far_full_m=cfg.panorama_cone_far_full_m,
             )
             # Land the river course made of outpainted water: the panorama there shows
             # the water the outpainter drew, at any distance, so the layer stays off it
@@ -1377,13 +1396,16 @@ class TerrainTextureGenerationStage(PipelineStage):
                     num_inference_steps=cfg.num_inference_steps, guidance_scale=cfg.near_guidance_scale,
                     strength=cfg.near_strength, seed=seed + 1000 * k,
                 ).convert("RGB")
+                # Rings around the camera weigh most; straying from the layout a little.
                 score = ring_score(img)
-                candidates.append((abs(score), k, img))
+                strays = layout_difference(img, start)
+                candidates.append((3.0 * max(score, 0.0) + 0.02 * strays, k, img, score, strays))
                 self._save_debug_step(cfg, "near", f"02_repaint_candidate_{k}", img)
-            best_score, best_k, painted = min(candidates, key=lambda c: c[0])
+            best_score, best_k, painted = min(candidates, key=lambda c: c[0])[:3]
             self.log_info(
-                "Near-ground plate candidates, ring score (0 = no rings around the camera): "
-                + ", ".join(f"{k}: {sc:.3f}" for sc, k, _ in candidates) + f" -> kept {best_k}"
+                "Near-ground plate candidates, ring score (0 = nothing arranged around the camera) "
+                "/ layout difference: "
+                + ", ".join(f"{k}: {sc:.3f} / {st:.1f}" for _, k, _, sc, st in candidates) + f" -> kept {best_k}"
             )
             self._save_debug_step(cfg, "near", "02_repaint", painted)
             if cfg.near_layout_strength > 0.0 and sigma_px > 0:
@@ -1605,16 +1627,23 @@ class TerrainTextureGenerationStage(PipelineStage):
         depth = depth_depth.depth if depth_depth is not None else None
         region_depth = context.input_depth(ContextKey.REGION_MAP)
         region_map = region_depth.depth if region_depth is not None else None
+        # Only the photographed cone is evidence of the ground's colour; the
+        # outpainted rest, projected beside the camera, is radial blur.
+        macro_cone = None
+        if cfg.macro_photo_cone_only:
+            from util.captured_cone import captured_cone_from_context
+            macro_cone = captured_cone_from_context(context, panorama.width, panorama.height)
         canvas, valid = bake_projected_colour(
             panorama, height_map, half, cfg.macro_map_size, type_map, depth, region_map,
             max_texel_m=cfg.macro_max_texel_m, depth_tolerance=cfg.macro_depth_tolerance,
             blur_texels=cfg.macro_blur_texels, near_depth_tolerance=cfg.macro_depth_near_tolerance,
             water_shown=self._removal_water(context, panorama.width, panorama.height, removal_only=False),
+            cone=macro_cone,
         )
         self.log_info(
             f"Macro colour map: {valid.mean():.1%} of texels are a sound projection of the photograph "
-            f"(pixel shows a surface, depth agrees, footprint ≤ {cfg.macro_max_texel_m:.2f} m); the rest filled "
-            f"per region type from them"
+            f"(pixel shows a surface{' inside the photographed cone' if macro_cone is not None else ''}, depth agrees, "
+            f"footprint ≤ {cfg.macro_max_texel_m:.2f} m); the rest filled per region type from them"
         )
         conv_depth = context.input_depth("terrain_plan_converted")
         if conv_depth is not None and region_map is not None:
@@ -1875,6 +1904,9 @@ class TerrainTextureGenerationStage(PipelineStage):
         occluder_depth_feather: float = 0.10,
         occluder_max_distance_m: float = 80.0,
         water_hard_radius_m: float = 60.0,
+        cone=None,
+        cone_far_start_m: float = 0.0,
+        cone_far_full_m: float = 0.0,
     ) -> np.ndarray:
         """
         Per-texel visibility weight for the panorama layer, based on the
@@ -2002,6 +2034,22 @@ class TerrainTextureGenerationStage(PipelineStage):
             footprint = dist * (np.pi / max(pano_rows, 1)) / grazing
             f1, f0 = max_texel_m, max_texel_m * 0.5
             texel_gate = np.clip((f1 - footprint) / max(f1 - f0, 1e-6), 0.0, 1.0)
+            if cone is not None and cone_far_full_m > cone_far_start_m > 0.0:
+                # Inside the photographed cone the smear is foreshortened to nothing
+                # from where the viewer stands (a few metres from the capture point),
+                # so far out the photograph is kept however coarse its pixel.
+                lon = np.degrees(np.arctan2(X, Z))
+                lat = np.degrees(np.arctan2(Y, np.sqrt(X ** 2 + Z ** 2).clip(1e-6)))
+                (r0, r1) = cone.v_range
+                lat_hi = (0.5 - r0 / max(float(cone.pano_h), 1.0)) * 180.0
+                lat_lo = (0.5 - r1 / max(float(cone.pano_h), 1.0)) * 180.0
+                # Feathered over 8 degrees inside the cone's edge, so the photograph's
+                # far field hands over to the tiles gradually where the capture ends.
+                ramp = lambda x: np.clip(x / 8.0, 0.0, 1.0)  # noqa: E731
+                inside = (ramp(cone.hfov_deg / 2.0 - np.abs(lon)) * ramp(lat - lat_lo) * ramp(lat_hi - lat)).astype(np.float32)
+                far = np.clip((np.sqrt(X ** 2 + Z ** 2) - cone_far_start_m) / (cone_far_full_m - cone_far_start_m), 0.0, 1.0)
+                relax = inside * far
+                texel_gate = texel_gate + (1.0 - texel_gate) * relax
             weight = weight * texel_gate.astype(np.float32)
 
         if region_type_map is not None:
