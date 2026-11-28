@@ -19,9 +19,11 @@ Units are metres and seconds.
   "built": "<ISO 8601 time>",
   "camera": {"position": [x, y, z], "forward": [x, y, z], "up": [x, y, z],
              "fovYDeg": 51.2, "aspect": 1.5, "eyeHeightM": 1.6, "walkRadiusM": 3.0},
-  "sky": {"image": "sky.jpg", "yawDeg": 0.0, "driftDegS": 0.0},
+  "sky": {"image": "sky.jpg", "yawDeg": 0.0, "driftDegS": 0.0,
+          "cone": {"image": "sky_cone.jpg", "rect": [u0, v0, u1, v1]}},    // cone: or null
   "env": "env.glb",
   "water": "water.glb",                       // or null
+  "waterCone": {"image": "water_cone.jpg", "rect": [u0, v0, u1, v1]},   // or null
   "models": {"<key>": "models/<key>.glb"},
   "instances": "instances.json",
   "grass": {"file": "grass.bin", "count": 60000, "bladesNear": 14, "bladesFar": 3,   // or null
@@ -38,11 +40,19 @@ Units are metres and seconds.
 ```
 
 `light` (an addition to the first draft of this format): `sunDir` is the unit vector **toward**
-the sun in the GL frame; `sunColor` is sRGB 0..1; `sunIntensity` is render-scene's directional
-light intensity (pyrender units, the scene's sun intensity times the fitted sun scale);
-`ambient` is the linear-RGB ambient render-scene uses (sky mean x fitted ambient scale x tint).
-A viewer matching render-scene: diffuse = albedo x (sunColor x sunIntensity x max(n.l, 0) / pi-free
-Lambert as pyrender's PBR with roughness 0.9, metallic 0) + albedo x ambient, then sRGB encode.
+the sun in the GL frame; `sunColor` is 0..1, the scene's hex colour, which render-scene hands to
+pyrender as **linear** light as it stands (do not decode it from sRGB); `sunIntensity` is
+render-scene's directional light intensity (pyrender units, the scene's sun intensity times the
+fitted sun scale); `ambient` is the linear-RGB ambient render-scene uses (sky mean x fitted ambient
+scale x tint). A viewer matching render-scene, with radiance = sunColor x sunIntensity:
+- diffuse = albedo x (radiance x max(n.l, 0) / pi + ambient x ao), then sRGB encode (pyrender's PBR,
+  roughness 0.9, metallic 0); ao is the material's `occlusionTexture` (R, sampled as stored), 1
+  without one: it darkens the ambient only, as render-scene and URP do.
+- **foliage** (material extras `foliage: true`): radiance x 0.96 x clamp(n.l x 0.5 + 0.5, 0, 1)
+  (half-Lambert, not divided by pi, no specular), n turned to face the viewer, + albedo x ambient x
+  ao; and the base colour texture filtered and mipmapped as stored (sRGB-encoded) and decoded
+  after filtering, as pyrender samples it. Its cut texels carry the matte's own colour (not bled
+  outward), which the far mips average in.
 
 ## sky.jpg
 
@@ -58,6 +68,15 @@ v   = 0.5 - lat / pi                    // 0 at the image's top row
 
 The sky is drawn behind everything (infinitely far).
 
+`sky.cone` (optional): the photographed part of the sky at the photograph's own resolution (the
+4096 px sphere carries it at about half that), a JPEG patch covering the sky image's uv rect
+`[u0, v0, u1, v1]` (v from the top row, as above): the photographed cone and 3° round it, the
+photograph inlaid where both it and the sky mask say sky, super-resolved x2 (Swin2SR). Inside the
+rect, sample the patch at `((u - u0) / (u1 - u0), (v - v0) / (v1 - v0))` and blend it over the sky
+by `e = min(min(qu, 1 - qu) x (u1 - u0) x 360, min(qv, 1 - qv) x (v1 - v0) x 180)` clamped to 0..1
+(1 a degree inside its edge). The patch is cut from the same image the sky is resized from, so the
+two agree wherever both are drawn. Clamp-to-edge, no mipmaps, as the sky.
+
 ## env.glb
 
 One glTF 2.0 binary with one node per environment piece. `node.extras`:
@@ -67,6 +86,7 @@ One glTF 2.0 binary with one node per environment piece. `node.extras`:
 | `role` | `terrain`, `terrainOverlay`, `backdrop`, `treeline`, `formation`, `waterApron`, `wall` |
 | `unlit` | true: draw the base colour texture as is (photographed light), no lighting |
 | `overlayOrder` | terrainOverlay only: 1, 2, ... draw after the terrain in this order |
+| `conePatch` | terrainOverlay only: true on the panorama layer's photographed-cone patch (below) |
 
 `wall`: the terrain's steep faces (quay walls, cliffs), which the terrain mesh leaves out and render-scene
 draws as their own mesh, textured from the side with a tiling stone or rock texture (REPEAT wrap).
@@ -75,10 +95,23 @@ The terrain overlays still cover those faces' vertices; their weights there are 
 Materials carry `KHR_materials_unlit` when unlit. **Terrain overlays** (the near-ground plate
 layers and the panorama layer) share the terrain's POSITION / NORMAL accessors, carry their own
 TEXCOORD_0 and a COLOR_0 whose **alpha is the overlay's blend weight**; their material is
-`alphaMode: BLEND`. Draw them after the terrain, transparent, with vertex colours, depth test on,
+`alphaMode: BLEND`, lit like the terrain unless `unlit` (the panorama layer is the photograph lit again, as render-scene
+draws it and Exposure Fit calibrates). Draw them after the terrain, transparent, with vertex colours, depth test on,
 depth write off and a polygon offset (factor -1, units -4 x overlayOrder) so they win over the
 terrain they duplicate. Plate overlays sample their texture with REPEAT wrapping (their UVs run
 past 1).
+
+The panorama layer is a 4096 px equirect; its photographed cone is at the photograph's own resolution
+in the pipeline (7500-7800 px round the sphere), so the bundle carries the cone and 3° round it as
+one more overlay (`conePatch: true`, the last overlayOrder, CLAMP_TO_EDGE sampler) cut from that
+texture and super-resolved x2 (Swin2SR; render-scene.pano_cone_patch, which render-scene draws too). The two alphas are split so that, drawn in order, they weigh the layer's own weight w
+together: the patch carries w x m and the panorama overlay w (1 - m) / (1 - w m), m being 1 a degree
+inside the patch and 0 at its edge. Nothing changes for a renderer that draws overlays as above.
+
+Texture sizes: models at most 2048, the panorama overlay and the sky 4096, horizon strips (the
+backdrop, the treeline: a few hundred rows) up to 8192 wide, cone patches at the photograph's
+resolution. Colour textures are JPEG at quality 90 with full-resolution chroma (4:4:4). Sample
+everything with mipmaps (but cutout cards and the sky) and the device's maximum anisotropy.
 
 The terrain's material is opaque. Unlit pieces (backdrop shells, the water apron) carry no
 NORMAL. A material with `extras.foliage: true` is a leaf or petal card: render-scene lights it
@@ -117,6 +150,13 @@ waves). The texture has the photographed wakes of the boats underway already pai
 `_CURRENT` and `_SHORE` are absent when the scene has no flow field (bundles before round 4 carried
 `_FLOW`, the flow in uv per second, instead of `_CURRENT`; a viewer treats a missing `_CURRENT`
 as still water; a missing `_SWELL` as zeros).
+
+`waterCone` (optional): the water texture's photographed cone at the photograph's resolution (render-scene
+inlays the photograph into the water texture where it shows water and nothing was removed; the bundle's
+water.glb carries the 4096 px sphere), a JPEG patch over the water texture's uv rect `[u0, v0, u1, v1]`
+(glTF uv, v from the top). The host's `water_tex(uv, bias)` reads it for the fine detail only (bias
+under 0.5), blended in by the same edge weight as `sky.cone`, and the map for everything else:
+water.glsl's broad shapes (bias 3 and over) stay the 4096 map's, so the two agree on them.
 
 ## models/<key>.glb
 

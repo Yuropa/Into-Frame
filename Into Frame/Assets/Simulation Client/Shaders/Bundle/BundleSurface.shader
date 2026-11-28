@@ -8,6 +8,7 @@ Shader "IntoFrame/Bundle/Surface"
     {
         [MainTexture] _BaseMap ("Base Colour", 2D) = "white" {}
         [MainColor] _BaseColor ("Base Colour Factor", Color) = (1, 1, 1, 1)
+        _OcclusionMap ("Occlusion (R, ambient only)", 2D) = "white" {}
         _Cutoff ("Alpha Cutoff (0 = none)", Float) = 0
         _Sway ("Sway (amplitude rad, frequency Hz, height m, gustiness)", Vector) = (0, 0, 1, 0)
         [Enum(UnityEngine.Rendering.CullMode)] _Cull ("Cull", Float) = 2
@@ -41,11 +42,13 @@ Shader "IntoFrame/Bundle/Surface"
             #pragma multi_compile_local _ _IF_SWAY
             #pragma multi_compile_local _ _IF_VERTEX_COLOR
             #pragma multi_compile_local _ _ALPHATEST_ON
+            #pragma multi_compile_local _ _IF_OCCLUSION
 
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
             #include "BundleCommon.hlsl"
 
             TEXTURE2D(_BaseMap); SAMPLER(sampler_BaseMap);
+            TEXTURE2D(_OcclusionMap); SAMPLER(sampler_OcclusionMap);
             CBUFFER_START(UnityPerMaterial)
                 float4 _BaseMap_ST;
                 float4 _BaseColor;
@@ -91,7 +94,15 @@ Shader "IntoFrame/Bundle/Surface"
             half4 Frag(Varyings i, FRONT_FACE_TYPE face : FRONT_FACE_SEMANTIC) : SV_Target
             {
                 UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(i);
-                float4 c = SAMPLE_TEXTURE2D(_BaseMap, sampler_BaseMap, i.uv) * _BaseColor;
+                float4 c = SAMPLE_TEXTURE2D(_BaseMap, sampler_BaseMap, i.uv);
+            #if defined(_IF_FOLIAGE)
+                c.rgb = IF_SrgbToLinear(c.rgb);      // stored sRGB, filtered as stored (render-scene)
+            #endif
+                c *= _BaseColor;
+                float ao = 1.0;
+            #if defined(_IF_OCCLUSION)
+                ao = SAMPLE_TEXTURE2D(_OcclusionMap, sampler_OcclusionMap, i.uv).r;
+            #endif
             #if defined(_IF_VERTEX_COLOR)
                 c *= i.color;               // a terrain overlay: COLOR_0's alpha is its blend weight
             #endif
@@ -104,9 +115,9 @@ Shader "IntoFrame/Bundle/Surface"
                 float3 n = normalize(i.normalWS);
                 n = IS_FRONT_VFACE(face, n, -n);     // a back face is lit from its own side
             #if defined(_IF_FOLIAGE)
-                float3 rgb = IF_Light(c.rgb, n, true);
+                float3 rgb = IF_Light(c.rgb, n, true, ao);
             #else
-                float3 rgb = IF_Light(c.rgb, n, false);
+                float3 rgb = IF_Light(c.rgb, n, false, ao);
             #endif
             #endif
                 return half4(rgb * _IF_Exposure, c.a);

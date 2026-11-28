@@ -60,6 +60,7 @@ def _flow_field_class():
 # billboards, the backdrop shells): what lies between it and glTF's usual 0.5 -- a
 # backdrop's soft lower edge, a card's fringe -- is drawn, so the bundle cuts there too.
 CUTOFF = 0.02
+JPEG_QUALITY = 90
 
 
 # ── glTF writing ───────────────────────────────────────────────────────────────
@@ -130,7 +131,9 @@ class GLB:
             im.save(buf, "PNG", optimize=True)
             mime = "image/png"
         else:
-            im.convert("RGB").save(buf, "JPEG", quality=85, optimize=True)
+            # 4:4:4: chroma at full resolution (4:2:0 halved it, and foliage edges, the
+            # water's glints and the backdrop's skyline came out soft and fringed).
+            im.convert("RGB").save(buf, "JPEG", quality=JPEG_QUALITY, subsampling=0, optimize=True)
             mime = "image/jpeg"
         self.g["images"].append({"bufferView": self._view(buf.getvalue()), "mimeType": mime})
         out = (len(self.g["images"]) - 1, alpha)
@@ -148,6 +151,13 @@ class GLB:
                                        "wrapT": 33071 if m.get("clamp") else 10497})
             self.g["textures"].append({"source": img, "sampler": len(self.g["samplers"]) - 1})
             mat["pbrMetallicRoughness"]["baseColorTexture"] = {"index": len(self.g["textures"]) - 1}
+            if m.get("occlusion") is not None:
+                # render-scene darkens the ambient light (only) by it, as URP does; three's
+                # aoMap and the Unity loader do the same. Without it a mapped tree drew 1.5x
+                # as bright as render-scene draws it (Paris r5's lime, pale crowns).
+                occ, _ = self.image(m["occlusion"], m.get("maxSize"), bleed=False)
+                self.g["textures"].append({"source": occ, "sampler": len(self.g["samplers"]) - 1})
+                mat["occlusionTexture"] = {"index": len(self.g["textures"]) - 1}
             if m.get("alphaMode") == "BLEND":
                 mat["alphaMode"] = "BLEND"
             elif alpha:
@@ -217,9 +227,17 @@ def _mat_desc(mat, max_size=None, **extra) -> dict:
          "unlit": unlit, "alphaMode": mat.alphaMode, "doubleSided": bool(mat.doubleSided),
          "roughness": float(mat.roughnessFactor if mat.roughnessFactor is not None else 0.9), "clamp": clamp,
          "maxSize": max_size}
+    if not unlit and tex is not None and getattr(mat, "occlusionTexture", None) is not None:
+        o = _src(mat.occlusionTexture)
+        d["occlusion"] = o[..., :3] if o.ndim == 3 else o
     ef = np.asarray(mat.emissiveFactor if mat.emissiveFactor is not None else (0, 0, 0), dtype=float)
     if not unlit and 0.0005 < ef[2] < 0.002:
         d["extras"] = {"foliage": True}    # render-scene's two-sided wrapped diffuse
+        # Its texels as render-scene samples them: render-scene (and Exposure Fit's passes,
+        # whose gains these leaves carry) mipmap the matte's own colour under the cut texels,
+        # and a far crown is that mix. Bled outward instead, the crowns' pale edge pixels
+        # spread and the trees drew pale-outlined and lime (Paris r5).
+        d["bleed"] = False
     d.update(extra)
     return d
 
@@ -275,6 +293,28 @@ def _indexed(prim, keep_normals: bool) -> _Prim:
     return _Prim(pos, normals, pick(prim.texcoord_0), tri, pick(prim.texcoord_1), pick(prim.color_0), prim.material)
 
 
+def _cone_image(context, image, args, path: Path) -> dict | None:
+    """The photographed cone of an equirect texture larger than the bundle's sphere (the
+    water's, inlaid at the photograph's resolution by render-scene), written as a JPEG
+    patch: {"image", "rect" (uv, v from the top), "_size"}, or None."""
+    if image is None or args.cone_margin <= 0.0:
+        return None
+    from util.captured_cone import captured_cone_from_context, cone_patch_rect
+    H, W = image.shape[:2]
+    if W <= args.env_texture * 1.05:
+        return None
+    cone = captured_cone_from_context(context, W, H)
+    if cone is None:
+        return None
+    c0, r0, c1, r1 = cone_patch_rect(cone, args.cone_margin)
+    a = np.asarray(image[r0:r1, c0:c1])
+    if a.dtype != np.uint8:
+        a = np.clip(a * (255.0 if a.max() <= 1.0 else 1.0), 0, 255).astype(np.uint8)
+    PILImage.fromarray(np.ascontiguousarray(a[..., :3])).save(path, "JPEG", quality=JPEG_QUALITY, subsampling=0, optimize=True)
+    return {"image": path.name, "rect": [round(c0 / W, 6), round(r0 / H, 6), round(c1 / W, 6), round(r1 / H, 6)],
+            "_size": f"{c1 - c0}x{r1 - r0}"}
+
+
 def _safe(key: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]", "_", key)
 
@@ -292,6 +332,11 @@ def main() -> int:
     ap.add_argument("--config", type=Path, default=ROOT / "server" / "config.yaml")
     ap.add_argument("--max-texture", type=int, default=2048, help="largest side of a model's texture")
     ap.add_argument("--env-texture", type=int, default=4096, help="largest side of the panorama overlay and the sky")
+    ap.add_argument("--strip-texture", type=int, default=8192, help="largest width of a horizon strip (backdrop, treeline)")
+    ap.add_argument("--no-sr", dest="sr", action="store_false",
+                    help="cut the sky's cone patch without Swin2SR x2 (util.super_resolve); RENDER_SR=0 for every patch")
+    ap.add_argument("--cone-margin", type=float, default=3.0,
+                    help="degrees round the photographed cone carried at the photograph's resolution (0: no cone patches)")
     ap.add_argument("--budget-mb", type=float, default=40.0)
     ap.add_argument("--walk-radius", type=float, default=3.0)
     args = ap.parse_args()
@@ -363,6 +408,10 @@ def main() -> int:
 
     env = GLB(args.max_texture)
     water = None
+    water_cone = None
+    for stale in (out / "water_cone.jpg",):
+        if stale.exists():
+            stale.unlink()
     models: dict[str, str] = {}
     static: dict[str, dict] = {}
     movers = []
@@ -435,9 +484,13 @@ def main() -> int:
                          "_CURRENT": water.accessor(np.ascontiguousarray((c0[:, 1:3] - 0.5) * 4.0), "VEC2"),
                          # The swell: a front's arrival time from open water (s), the surf zone (0..1).
                          "_SWELL": water.accessor(np.ascontiguousarray(np.asarray(ip.texcoord_1, dtype=np.float32)), "VEC2")}
+            wdesc = _mat_desc(prim.material, max_size=args.env_texture)
             water.node(water.mesh(_attrs(water, ip, extra=extra, normals=False), ip.indices,
-                                  water.material(_mat_desc(prim.material, max_size=args.env_texture)), "water"),
+                                  water.material(wdesc), "water"),
                        "water", pose, {"role": "water", "kind": wk})
+            water_cone = _cone_image(context, wdesc["image"], args, out / "water_cone.jpg")
+            if water_cone:
+                log(f"water: cone patch {water_cone.pop('_size')} px at uv {water_cone['rect']}")
             continue
         ip = _indexed(prim, keep_normals=True)
         names = env_counts.get(len(_indexed(prim, keep_normals=False).positions), [])
@@ -445,6 +498,11 @@ def main() -> int:
         role = ("wall" if kind == "wall" else "waterApron" if name == "water_apron" or (kind == "water") else "treeline" if name == "treeline"
                 else "backdrop" if kind == "backdrop" else "formation" if kind == "formation" else name)
         desc = _mat_desc(prim.material, max_size=args.env_texture)
+        if desc["image"] is not None and desc["image"].shape[0] * 4 <= desc["image"].shape[1]:
+            # A strip round the horizon (the far backdrop, the treeline): built at the
+            # photograph's resolution inside the cone (util.captured_cone.sharpen_strip),
+            # a few hundred rows tall; kept at that width, not the sphere's 4096.
+            desc["maxSize"] = args.strip_texture
         env.node(env.mesh(_attrs(env, ip, normals=not desc["unlit"]), ip.indices, env.material(desc), name), name, pose,
                  {"role": role, "unlit": bool(desc["unlit"])})
 
@@ -500,8 +558,11 @@ def main() -> int:
     def _is_pano(o):
         src_ = _src(o[1].material.baseColorTexture)
         return src_ is not None and src_.shape[1] >= 1.8 * src_.shape[0]
-    overlays.sort(key=_is_pano)
-    for order, (node, prim, pose) in enumerate(overlays, start=1):
+    # The panorama layer's cone patch (render-scene.pano_cone_patch) goes last, over it.
+    overlays.sort(key=lambda o: (bool(getattr(o[1], "_cone_patch", False)), _is_pano(o)))
+    order = 0
+    for node, prim, pose in overlays:
+        order += 1
         if shared is not None and len(prim.positions) == shared[2]:
             a = {"POSITION": shared[0], "NORMAL": shared[1]}
         else:
@@ -512,25 +573,49 @@ def main() -> int:
         uv = np.asarray(ip.texcoord_0, dtype=np.float32).copy()
         uv[:, 1] = 1.0 - uv[:, 1]
         a["TEXCOORD_0"] = env.accessor(uv, "VEC2")
-        a["COLOR_0"] = env.accessor(np.clip(np.rint(np.asarray(ip.color_0, dtype=np.float32) * 255.0), 0, 255).astype(np.uint8), "VEC4")
+        colour = np.asarray(ip.color_0, dtype=np.float32)
         desc = _mat_desc(prim.material, max_size=args.env_texture)
         desc["alphaMode"] = "BLEND"
-        env.node(env.mesh(a, ip.indices, env.material(desc), f"terrain_overlay_{order}"), f"terrain_overlay_{order}", pose,
-                 {"role": "terrainOverlay", "unlit": bool(desc["unlit"]), "overlayOrder": order})
+        cone = bool(getattr(prim, "_cone_patch", False))
+        if cone:
+            # The panorama layer's photographed cone (render-scene.pano_cone_patch): at its own
+            # resolution, the photograph's, super-resolved; clamped.
+            desc["maxSize"] = args.strip_texture
+            desc["clamp"] = True
+            log(f"panorama layer: cone patch {desc['image'].shape[1]}x{desc['image'].shape[0]} px over {len(np.asarray(ip.indices).reshape(-1, 3))} faces")
+        a["COLOR_0"] = env.accessor(np.clip(np.rint(colour * 255.0), 0, 255).astype(np.uint8), "VEC4")
+        extras = {"role": "terrainOverlay", "unlit": bool(desc["unlit"]), "overlayOrder": order}
+        if cone:
+            extras["conePatch"] = True
+        env.node(env.mesh(a, ip.indices, env.material(desc), f"terrain_overlay_{order}"), f"terrain_overlay_{order}", pose, extras)
 
     total = env.save(out / "env.glb")
     if water is not None:
         total += water.save(out / "water.glb")
+    if water_cone:
+        total += (out / water_cone["image"]).stat().st_size
     total += sum((out / p).stat().st_size for p in models.values())
 
     # Sky.
     sky = context.input_panorama(scene.get("skybox") or "panorama_sky")
+    sky_cone = None
+    for old in (out / "sky_cone.jpg",):
+        if old.exists():
+            old.unlink()
     if sky is not None:
-        im = rs.sky_with_sea(context, scene, sky.image).convert("RGB")
+        im, patch, rect = rs.sky_image(context, scene, sky.image, whole=False, sr=args.sr) if args.cone_margin > 0 else \
+            (rs.sky_with_sea(context, scene, sky.image), None, None)
+        im = im.convert("RGB")
         if im.width > args.env_texture:
             im = im.resize((args.env_texture, args.env_texture // 2), PILImage.LANCZOS)
-        im.save(out / "sky.jpg", "JPEG", quality=88, optimize=True)
+        im.save(out / "sky.jpg", "JPEG", quality=JPEG_QUALITY, subsampling=0, optimize=True)
         total += (out / "sky.jpg").stat().st_size
+        if patch is not None and patch.width > 0:
+            # The photographed sky at the photograph's resolution (render-scene.sky_image).
+            patch.convert("RGB").save(out / "sky_cone.jpg", "JPEG", quality=JPEG_QUALITY, subsampling=0, optimize=True)
+            total += (out / "sky_cone.jpg").stat().st_size
+            sky_cone = {"image": "sky_cone.jpg", "rect": [round(float(v), 6) for v in rect]}
+            log(f"sky: cone patch {patch.width}x{patch.height} px at uv {sky_cone['rect']}")
     sky_m = motion.get("sky") or {}
     right = R[:, 0][[0, 2]]
     sd = math.radians(float(sky_m.get("directionDeg", 0.0)))
@@ -591,9 +676,10 @@ def main() -> int:
                    "eyeHeightM": round(float(pos[1]) - float(scene.get("terrainCenterY") or 0.0), 3),
                    "walkRadiusM": float(args.walk_radius)},
         "sky": {"image": "sky.jpg" if sky is not None else None, "yawDeg": float(scene.get("skyboxRotation") or 0.0),
-                "driftDegS": round(drift, 5)},
+                "driftDegS": round(drift, 5), "cone": sky_cone},
         "env": "env.glb",
         "water": "water.glb" if water is not None else None,
+        "waterCone": water_cone,
         "models": models,
         "instances": "instances.json",
         "grass": grass,

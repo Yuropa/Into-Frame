@@ -815,7 +815,7 @@ class SceneBuilder:
             tex = getattr(m, "preview_image", None) if getattr(m, "preview_overlay", False) else None
             if tex is None:
                 tex = self.image_for("water_photo_texture")
-            self._water_photo_tex = self._harmonise_cone_edge(self._fill_hidden_water(tex)) if tex is not None else None
+            self._water_photo_tex = self._harmonise_cone_edge(self._fill_hidden_water(self._water_inlay(tex))) if tex is not None else None
             if self._water_photo_tex is not None and pose is not None and getattr(self.args, "animate", 0):
                 self._water_photo_tex = self._erase_photographed_wakes(self._water_photo_tex, tm, np.asarray(uv), pose)
         if self._water_photo_tex is None:
@@ -861,6 +861,40 @@ class SceneBuilder:
             out.vertex_normals = tm.vertex_normals
         self.log(f"  backdrop: {int(sea.sum())} of {len(f)} faces over open water dropped")
         return out
+
+    def _water_inlay(self, tex: PILImage.Image) -> PILImage.Image:
+        """The water texture at the photograph's resolution inside the photographed cone
+        (util.captured_cone.inlay_photo): it is built from the object-free panorama, 4096 px
+        round the sphere, half the photograph's resolution there, and the river's and the
+        sea's photographed ripples drew soft. Only where the texture is water (alpha) and
+        nothing was removed (the foreground mask: the boats stay out). The fills and the wake
+        erasure that follow work at whatever size they are given."""
+        if os.environ.get("RENDER_WATER_INLAY", "1") == "0":
+            return tex
+        try:
+            from pipeline.pipeline_context import ContextKey
+            from util.captured_cone import captured_cone_from_context, inlay_photo
+            rgba = tex.convert("RGBA")
+            W, H = rgba.size
+            photo = self.context.input_image(ContextKey.INPUT)
+            cone = captured_cone_from_context(self.context, W, H)
+            if photo is None or cone is None or cone.scale_gain() <= 1.05:
+                return tex
+            keep = np.asarray(rgba)[..., 3] > 127
+            removed = self.context.input_image(ContextKey.PANORAMA_FOREGROUND_MASK)
+            if removed is not None:
+                keep &= np.asarray(removed.image.convert("L").resize((W, H), PILImage.NEAREST)) <= 127
+            # 0.5 deg at the banks and the removed boats; 6 at the cone's own edges, where the
+            # photographed water (bluer, finer) meets the outpainted water: at 0.5 its block
+            # drew as a straight-edged rectangle on the river (Paris r5).
+            hi = inlay_photo(rgba.convert("RGB"), photo.image, cone, keep=keep, max_width=8192, feather_deg=0.5,
+                             edge_feather_deg=6.0)
+            hi.putalpha(rgba.getchannel("A").resize(hi.size, PILImage.BILINEAR))
+            self.log(f"  water: photograph inlaid at its resolution ({W} -> {hi.width} px round the sphere)")
+            return hi
+        except Exception as exc:                     # noqa: BLE001 -- the texture as it was
+            self.log(f"  water: no photo inlay ({exc})")
+            return tex
 
     def _fill_hidden_water(self, tex: PILImage.Image) -> PILImage.Image:
         """The water texture where the photograph shows no water of its own -- a bank,
@@ -1420,16 +1454,24 @@ class SceneBuilder:
         self._plate_nodes = []
         if getattr(self, "_pano_node", None) is not None:
             pano_tm, pano_mat, gl_pose = self._pano_node
-            g = to_gl(pano_tm)
-            prim = pyrender.Primitive(
-                positions=np.asarray(g.vertices, dtype=np.float32),
-                normals=np.asarray(g.vertex_normals, dtype=np.float32),
-                texcoord_0=np.asarray(pano_tm.visual.uv, dtype=np.float32),
-                color_0=pano_tm.metadata["pano_weight"],
-                indices=np.asarray(g.faces, dtype=np.uint32),
-                material=pano_mat,
-            )
-            ps.add(pyrender.Mesh(primitives=[prim]), pose=gl_pose)
+            patch = getattr(self, "_pano_patch", None)
+            if patch is not None:
+                wa, pa = split_cone_alpha(pano_tm.metadata["pano_weight"][:, 3].astype(np.float64), patch[0].metadata["cone_m"])
+                pano_tm.metadata["pano_weight"][:, 3] = wa
+                patch[0].metadata["pano_weight"][:, 3] = pa
+            for otm, omat in [(pano_tm, pano_mat)] + ([patch] if patch is not None else []):
+                g = to_gl(otm)
+                prim = pyrender.Primitive(
+                    positions=np.asarray(g.vertices, dtype=np.float32),
+                    normals=np.asarray(g.vertex_normals, dtype=np.float32),
+                    texcoord_0=np.asarray(otm.visual.uv, dtype=np.float32),
+                    color_0=otm.metadata["pano_weight"],
+                    indices=np.asarray(g.faces, dtype=np.uint32),
+                    material=omat,
+                )
+                if otm is not pano_tm:
+                    prim._cone_patch = True       # the exporter writes it as the last overlay
+                ps.add(pyrender.Mesh(primitives=[prim]), pose=gl_pose)
             self._pano_node = None
         if terrain_pose is not None and not self.args.no_grass:
             grass = self._grass_field_mesh()
@@ -1686,10 +1728,41 @@ class SceneBuilder:
             return map_coordinates(img, [(z * (h - 1)).clip(0, h - 1), (u * (w_ - 1)).clip(0, w_ - 1)], order=1, mode="nearest")
 
         wp = weight(pano_i) if pano_i is not None else np.zeros(len(v))
+        handed_over = False
+        self._plate_pbr_override = None
         for i, layer in enumerate(splat.layers):
             if layer.equirect or getattr(layer, "macro", True):
                 continue
-            w = (weight(i) / np.maximum(1.0 - wp, 1e-3)).clip(0.0, 1.0)
+            tile_img = layer.tile
+            if not handed_over and not getattr(self.args, "plate_hard_edge", False):
+                # The plate's edge (near_ground.plate_blend_weights): a wider, wobbled
+                # hand-over to the photographed ground instead of the material's circle,
+                # the panorama overlay's weights following; and the plate's colour
+                # moved to the photographed ground's (near_ground.harmonise_plate).
+                from pipeline.terrain.near_ground import harmonise_plate, plate_blend_weights
+                handed_over = True
+                tf = float(layer.tile_factor)
+                plate_half = half / tf
+                # Where the panorama layer is outpainting (outside the photographed
+                # cone, or under it, before the photo's own ground starts) the plate
+                # carries on further: Rainier's outpainted near ground is a pale
+                # lake-coloured smear between the plate and the photographed meadow.
+                photo = self._photographed(terrain, splat.layers[pano_i]) if pano_i is not None else None
+                if photo is None:
+                    inner, outer = 0.62, 1.3
+                else:
+                    inner, outer = 1.0 - 0.38 * photo, 2.2 - 0.9 * photo
+                wplate, wpano = plate_blend_weights(v[:, 0], v[:, 2], weight(i), wp, plate_half, inner=inner, outer=outer)
+                self.log(f"  terrain: plate {2 * plate_half:.1f} m across, handed over to the panorama between "
+                         f"{np.min(inner) * plate_half:.1f} and {np.max(outer) * plate_half:.1f} m")
+                if self._pano_pass is not None and pano_i is not None:
+                    self._pano_pass[0].metadata["pano_weight"][:, 3] = wpano
+                tile_img = self._harmonised_plate(layer, tile_img, splat.layers[pano_i] if pano_i is not None else None,
+                                                  terrain, v, u, z, tf, wplate, wpano, plate_half, harmonise_plate,
+                                                  splat=splat)
+                w = (wplate / np.maximum(1.0 - wpano, 1e-3)).clip(0.0, 1.0)
+            else:
+                w = (weight(i) / np.maximum(1.0 - wp, 1e-3)).clip(0.0, 1.0)
             keep = np.asarray(terrain.mesh.faces)
             keep = keep[(w[keep] > 1e-3).any(axis=1) & ~steep_faces(v, keep)]
             if len(keep) == 0:
@@ -1699,7 +1772,7 @@ class SceneBuilder:
             tm = trimesh.Trimesh(vertices=v * 0.999, faces=keep, process=False)
             tm.visual = trimesh.visual.TextureVisuals(uv=uv)
             tm.metadata["pano_weight"] = np.stack([np.ones_like(w), np.ones_like(w), np.ones_like(w), w], axis=-1).astype(np.float32)
-            pbr = getattr(layer, "pbr", None)
+            pbr = self._plate_pbr_override if self._plate_pbr_override is not None else getattr(layer, "pbr", None)
             normal_img = occ_img = None
             if pbr is not None:
                 a = np.asarray(pbr.convert("RGBA"), dtype=np.float32) / 255.0
@@ -1707,11 +1780,142 @@ class SceneBuilder:
                 nz = np.sqrt(np.clip(1.0 - (nxy ** 2).sum(-1), 0.0, 1.0))
                 normal_img = PILImage.fromarray(((np.concatenate([nxy, nz[..., None]], -1) * 0.5 + 0.5) * 255).astype(np.uint8), "RGB")
                 occ_img = PILImage.fromarray((np.repeat(a[..., 2:3], 3, -1) * 255).astype(np.uint8), "RGB")
-            mat = material_for(tm, image=layer.tile.convert("RGB"), double_sided=False, roughness=0.95, blend=True,
+            mat = material_for(tm, image=tile_img.convert("RGB"), double_sided=False, roughness=0.95, blend=True,
                                normal_image=normal_img, occlusion_image=occ_img)
             out.append((tm, mat))
             self.log(f"  terrain: '{layer.name}' drawn as its own overlay ({layer.tile.size[0]} px x{tf:g}, {len(keep)} faces)")
         return out
+
+    def _photographed(self, terrain, pano_layer):
+        """Per terrain vertex, 1 where the panorama layer shows the photograph there
+        (its baked UV inside the captured cone), falling to 0 over ~4 degrees
+        outside it; None without a cone."""
+        cached = getattr(self, "_photographed_cache", None)
+        if cached is not None and cached[0] is terrain:
+            return cached[1]
+        from util.captured_cone import captured_cone_from_context
+        ph, pw = pano_layer.tile.size[1], pano_layer.tile.size[0]
+        try:
+            cone = captured_cone_from_context(self.context, pw, ph)
+        except Exception:                            # noqa: BLE001
+            cone = None
+        if cone is None or terrain.extra_uv is None:
+            return None
+        uv = np.asarray(terrain.extra_uv, dtype=np.float64)
+        col = np.mod(uv[:, 0], 1.0) * (pw - 1)
+        row = (1.0 - np.mod(uv[:, 1], 1.0)) * (ph - 1)
+        (u0, u1), (v0, v1) = cone.u_range, cone.v_range
+        du = np.maximum(np.maximum(u0 - col, col - u1), 0.0)
+        du = np.minimum(du, pw - du)                 # the panorama wraps
+        dv = np.maximum(np.maximum(v0 - row, row - v1), 0.0)
+        out = np.exp(-np.hypot(du, dv) / (pw / 90.0))
+        self._photographed_cache = (terrain, out)
+        return out
+
+    def _harmonised_plate(self, layer, tile_img, pano_layer, terrain, v, u, z, tf, wplate, wpano, plate_half, harmonise,
+                          splat=None):
+        """The plate tile with its colour moved to the photographed ground just past
+        it: the plate sampled (blurred to ~0.3 m, its colour, not its pebbles) where
+        it shows fully, the panorama layer at the nearest 3000 terrain vertices past
+        the plate where it shows the photograph, on gentle ground above the water of
+        the region types under the plate."""
+        if pano_layer is None or terrain.extra_uv is None:
+            return tile_img
+        from scipy.ndimage import gaussian_filter
+        f = np.asarray(terrain.mesh.faces)
+        gentle = np.ones(len(v), dtype=bool)
+        gentle[np.unique(f[steep_faces(v, f)])] = False
+        wl, tpose = self._water_level(), self._env_pose("terrain")
+        if wl is not None and tpose is not None:
+            gentle &= (v @ tpose[:3, :3].T + tpose[:3, 3])[:, 1] > wl + 0.3
+        r = np.hypot(v[:, 0], v[:, 2])
+        src = gentle & (wplate >= 0.95)
+        pt = np.asarray(pano_layer.tile.convert("RGB"), dtype=np.float32) / 255.0
+        ph, pw = pt.shape[:2]
+        uv_all = np.asarray(terrain.extra_uv, dtype=np.float64)
+        prow = ((1.0 - np.mod(uv_all[:, 1], 1.0)) * (ph - 1)).round().astype(int)
+        pcol = (np.mod(uv_all[:, 0], 1.0) * (pw - 1)).round().astype(int)
+        # Only the photograph is evidence of the ground's colour (the outpainting
+        # under the photo paints Rainier's meadow as a pale lake smear), and only
+        # the ground types the plate itself covers (not water, buildings, canopy).
+        from pipeline.pipeline_context import ContextKey
+        photo = self._photographed(terrain, pano_layer)
+        if photo is None:
+            self.log("  terrain: plate colour kept (no photographed cone)")
+            return tile_img
+        in_cone = photo >= 0.999
+        rm = self.context.input_depth(ContextKey.REGION_MAP)
+        if rm is not None:
+            g = np.asarray(rm.depth)
+            gh, gw = g.shape[:2]
+            reg = g[(z * (gh - 1)).round().clip(0, gh - 1).astype(int), (u * (gw - 1)).round().clip(0, gw - 1).astype(int)]
+            reg = np.asarray(reg).reshape(-1).astype(np.int64)
+            ground_types = {2, 3, 4, 7, 8, 10}       # RegionType TERRAIN GROUND VEGETATION ROAD TRAIL SNOW
+            kinds, counts = np.unique(reg[src], return_counts=True)
+            under = {int(k) for k, c in zip(kinds, counts) if c >= 0.1 * src.sum() and int(k) in ground_types}
+            same = np.isin(reg, list(under)) if under else np.zeros(len(v), dtype=bool)
+        else:
+            same = np.ones(len(v), dtype=bool)
+        dst = gentle & in_cone & same & (wpano >= 0.5) & (r >= plate_half)
+        if dst.sum() > 3000:
+            dst &= r <= np.sort(r[dst])[3000]
+        if src.sum() < 50 or dst.sum() < 50:
+            self.log(f"  terrain: plate colour kept ({int(src.sum())} plate / {int(dst.sum())} photographed ground samples)")
+            return tile_img
+        self.log(f"  terrain: plate colour from {int(dst.sum())} photographed ground samples {r[dst].min():.1f}-{r[dst].max():.1f} m out")
+        t = np.asarray(tile_img.convert("RGB"), dtype=np.float32) / 255.0
+        h, w_ = t.shape[:2]
+        tb = gaussian_filter(t, (0.3 / (2 * plate_half) * h,) * 2 + (0,), mode="wrap")
+        rows = (np.mod(z[src] * tf, 1.0) * (h - 1)).round().astype(int)
+        cols = (np.mod(u[src] * tf, 1.0) * (w_ - 1)).round().astype(int)
+        plate_rgb = tb[rows, cols]
+        ground_rgb = pt[prow[dst], pcol[dst]]
+        # Fine contrast: the photograph's band-pass (0.7-3 panorama pixels) at the
+        # photographed ground, against the plate's at the same footprint in metres
+        # (one panorama pixel there, from the terrain edges' length over their
+        # length in panorama pixels).
+        gain, sig = 1.0, 0.3 / (2 * plate_half) * h
+        e = np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])
+        e = e[dst[e[:, 0]] & dst[e[:, 1]]]
+        if len(e) >= 50:
+            dpx = np.hypot(pcol[e[:, 0]] - pcol[e[:, 1]], prow[e[:, 0]] - prow[e[:, 1]])
+            ok = dpx >= 1.0
+            if ok.sum() >= 50:
+                foot = float(np.median(np.linalg.norm(v[e[ok, 0]] - v[e[ok, 1]], axis=1) / dpx[ok]))
+                from skimage.color import rgb2lab
+                lp = rgb2lab(pt)[..., 0]
+                s_px = foot / (2 * plate_half / h)
+                # Two bands: 0.7-3 and 3-20 panorama pixels there (~3-14 cm and
+                # 14-95 cm at Shark Fin's 4.7 cm): pebbles, and stones with their shadows.
+                bands = [(0.7, 3.0), (3.0, 20.0)]
+
+                def contrast(img):
+                    lt = rgb2lab(np.asarray(img.convert("RGB"), dtype=np.float32) / 255.0)[..., 0]
+                    out = []
+                    for a, b in bands:
+                        gband = gaussian_filter(lp, a) - gaussian_filter(lp, b)
+                        pband = gaussian_filter(lt, a * s_px, mode="wrap") - gaussian_filter(lt, b * s_px, mode="wrap")
+                        out.append((float(pband.std()), float(gband[prow[dst], pcol[dst]].std())))
+                    return out
+
+                c = contrast(tile_img)
+                if c[1][0] > 1.6 * c[1][1] and splat is not None:
+                    # Far busier than the photograph at stone scale: the repaint
+                    # invented the surface. Its detail under 0.6 m becomes the region
+                    # tiles' (the photographed ground's own texture), its layout stays.
+                    from pipeline.terrain.near_ground import plate_detail_from_tiles
+                    tile_img, self._plate_pbr_override = plate_detail_from_tiles(splat, tile_img, tf, half=tf * plate_half)
+                    self.log(f"  terrain: plate detail under 0.6 m taken from the region tiles (stone-scale contrast "
+                             f"{c[1][0]:.2f} against the photograph's {c[1][1]:.2f})")
+                    c = contrast(tile_img)
+                gain, sig = [], []
+                for (p_std, g_std), (a, b) in zip(c, bands):
+                    gain.append(float(np.clip(g_std / max(p_std, 1e-3), 0.2, 1.0)))
+                    sig.append(b * s_px)
+                    self.log(f"  terrain: plate contrast {p_std:.2f} against the photograph's {g_std:.2f} "
+                             f"between {100 * a * foot:.0f} and {100 * b * foot:.0f} cm")
+        return harmonise(tile_img, plate_rgb, ground_rgb, std_range=(0.85, 1.15), log=self.log,
+                         detail_gain=gain, detail_sigma_px=sig)
 
     def _panorama_pass_mesh(self, splat, terrain, half: float):
         """The terrain again, textured with the equirect layer through TEXCOORD_1 and
@@ -1738,7 +1942,33 @@ class SceneBuilder:
         # overlay drew at full opacity everywhere (the near ground then showed
         # the raw panorama smear that Unity, honouring the weight, does not).
         pano_tm.metadata["pano_weight"] = np.stack([np.ones_like(w), np.ones_like(w), np.ones_like(w), w], axis=-1).astype(np.float32)
-        mat = material_for(pano_tm, image=splat.layers[layer_index].tile, double_sided=False, roughness=0.95, blend=True)
+        tile = splat.layers[layer_index].tile
+        mat = material_for(pano_tm, image=tile, double_sided=False, roughness=0.95, blend=True)
+        # The photographed cone at the photograph's resolution, super-resolved, as an overlay
+        # of its own over this one (pano_cone_patch: the web bundle draws the same patch).
+        self._pano_patch = None
+        if os.environ.get("RENDER_CONE_PATCH", "1") != "0":
+            try:
+                patch = pano_cone_patch(self.context, np.asarray(tile.convert("RGB")), np.c_[uv[:, 0], 1.0 - uv[:, 1]], w)
+            except Exception as exc:  # noqa: BLE001 -- the layer alone, as before
+                self.log(f"  terrain: no cone patch ({exc})")
+                patch = None
+            if patch is not None:
+                faces = np.asarray(terrain.mesh.faces)
+                faces = faces[(patch["m"][faces] > 0.0).any(axis=1)]
+                if len(faces):
+                    # The alphas are split when the nodes are added (build): the plate's
+                    # hand-over may still change the layer's weights.
+                    ptm = trimesh.Trimesh(vertices=v * 0.997, faces=faces, process=False)
+                    ptm.visual = trimesh.visual.TextureVisuals(uv=np.c_[patch["uv"][:, 0], 1.0 - patch["uv"][:, 1]])
+                    m = patch["m"]
+                    ptm.metadata["cone_m"] = m
+                    ptm.metadata["pano_weight"] = np.stack([np.ones_like(m), np.ones_like(m), np.ones_like(m), m], axis=-1).astype(np.float32)
+                    pmat = material_for(ptm, image=PILImage.fromarray(patch["image"]), double_sided=False, roughness=0.95, blend=True)
+                    from pyrender.constants import GLTF
+                    pmat.baseColorTexture.sampler = pyrender.Sampler(wrapS=GLTF.CLAMP_TO_EDGE, wrapT=GLTF.CLAMP_TO_EDGE)
+                    self._pano_patch = (ptm, pmat)
+                    self.log(f"  terrain: panorama layer's cone patch {patch['image'].shape[1]}x{patch['image'].shape[0]} px over {len(faces)} faces")
         return pano_tm, mat
 
     def _ambient(self):
@@ -1789,6 +2019,78 @@ class SceneBuilder:
 # solid shadow (Rainier band21: the sun pass showed every plant black while the
 # ground around it was lit). Unity does not shadow small vegetation either. A
 # mesh flagged `no_shadow` is hidden during the shadow pass and drawn normally.
+def _patch_anisotropy() -> None:
+    """Anisotropic filtering on every texture pyrender uploads, as the viewer and Unity
+    sample them: with trilinear alone the ground, the water and the backdrops a few
+    degrees under the eye blurred to their mip levels' average."""
+    import pyrender.texture as pt
+    if getattr(pt.Texture, "_aniso_patched", False):
+        return
+    original = pt.Texture._add_to_context
+
+    def _add_to_context(self):
+        original(self)
+        if self.source is None or os.environ.get("RENDER_ANISO", "1") == "0":
+            return
+        from OpenGL import GL
+        try:
+            top = float(GL.glGetFloatv(0x84FF))          # GL_MAX_TEXTURE_MAX_ANISOTROPY
+            GL.glBindTexture(self.tex_type, self._texid)
+            GL.glTexParameterf(self.tex_type, 0x84FE, min(top, 16.0))  # GL_TEXTURE_MAX_ANISOTROPY
+        except Exception:  # noqa: BLE001 -- a context without the extension: trilinear as before
+            pass
+
+    pt.Texture._add_to_context = _add_to_context
+    pt.Texture._aniso_patched = True
+
+
+def shade_frame(renderer, ps, cam_node, flags, sky_img, yaw_deg: float, Rv: np.ndarray, exposure: float = 1.0,
+                ssaa: int = 1, sky_cone=None) -> np.ndarray:
+    """One frame's colour (uint8 RGB at the renderer's size): the scene, the sky composited
+    under each edge pixel's uncovered part, at ssaa x ssaa samples per pixel (the frame
+    rendered that much larger, camera intrinsics scaled, then box-filtered down).
+    Multisampling smooths the geometry's edges; it does not sample a texture or a cutout's
+    alpha more than once, and Rainier's meadow, Paris's leaves and every tile seen at a
+    grazing angle shimmered between frames."""
+    cam = cam_node.camera
+    w0, h0 = renderer.viewport_width, renderer.viewport_height
+    k = max(int(ssaa), 1)
+    saved = (cam.fx, cam.fy, cam.cx, cam.cy)
+    if k > 1:
+        renderer.viewport_width, renderer.viewport_height = w0 * k, h0 * k
+        cam.fx, cam.fy, cam.cx, cam.cy = (v * k for v in saved)
+    try:
+        colour, depth = renderer.render(ps, flags=flags)
+        # Multisampling resolves an edge pixel as the geometry's colour mixed with the
+        # clear colour (black) by its coverage: composited on depth alone, every
+        # silhouette against the sky carried a dark rim, and the water apron's far
+        # edge drew a black line along the whole horizon (Shark Fin). The sky goes in
+        # under the uncovered part of each pixel next to it instead, the coverage
+        # read from a flat white pass (the colour pass's alpha is a cutout texture's
+        # own on cards and the backdrop, and a blend weight on the overlays).
+        open_sky = depth <= 0.0
+        coverage = np.ones(depth.shape + (1,), dtype=np.float32)
+        if sky_img is not None and open_sky.any():
+            from scipy.ndimage import binary_dilation
+            edge = binary_dilation(open_sky, iterations=2) & ~open_sky
+            if edge.any():
+                white = render_coverage(renderer, ps)
+                coverage[edge] = np.asarray(white)[..., :1][edge].astype(np.float32) / 255.0
+        colour = colour[..., :3].astype(np.float32)
+        if exposure != 1.0:
+            colour = (colour / 255.0 * exposure).clip(0, 1) * 255.0
+        if sky_img is not None:
+            bg = render_sky(sky_img, yaw_deg, Rv, w0 * k, h0 * k, cam.fx, cam.fy, cam.cx, cam.cy, cone=sky_cone).astype(np.float32)
+            colour = np.where(open_sky[..., None], bg, colour + (1.0 - coverage) * bg)
+    finally:
+        if k > 1:
+            renderer.viewport_width, renderer.viewport_height = w0, h0
+            cam.fx, cam.fy, cam.cx, cam.cy = saved
+    if k > 1:
+        colour = colour.reshape(h0, k, w0, k, 3).mean(axis=(1, 3))
+    return colour.clip(0, 255).astype(np.uint8)
+
+
 def _patch_shadow_pass() -> None:
     from pyrender.renderer import Renderer
     if getattr(Renderer, "_no_shadow_patched", False):
@@ -1896,8 +2198,97 @@ def sky_with_sea(context, scene: dict, img: PILImage.Image) -> PILImage.Image:
     return PILImage.fromarray(np.clip(out, 0, 255).astype(np.uint8), "RGB")
 
 
+def _super_resolved(img, log=print):
+    """util.super_resolve's Swin2SR x2 (cached), or the image as it is when the model is not
+    there or RENDER_SR=0."""
+    if os.environ.get("RENDER_SR", "1") == "0":
+        return img
+    try:
+        from util.super_resolve import super_resolve_x2
+        return super_resolve_x2(img, log=log)
+    except Exception as e:  # noqa: BLE001
+        log(f"  super-resolve: skipped ({e})")
+        return img
+
+
+def pano_cone_patch(context, image, uv: np.ndarray, weight: np.ndarray, margin_deg: float = 3.0,
+                    sphere_px: int = 4096, sr: bool = True) -> dict | None:
+    """The panorama layer's photographed cone as an overlay of its own, as the web bundle and
+    this renderer both draw it. The layer's texture carries the photograph at its own
+    resolution there (Terrain Texture Generation inlays it, 7536-7805 px round the sphere);
+    the bundle's sphere is 4096 px. The patch is cut from that texture (so the two agree
+    wherever both are drawn) and super-resolved x2 (Swin2SR, util.super_resolve). Returns
+    {"image" (uint8 RGB), "uv" (per vertex, v from the top), "alpha" (per vertex),
+    "pano_alpha" (the panorama layer's new per-vertex alpha)}: the patch carries w x m and
+    the layer w (1 - m) / (1 - w m), m being 1 a degree inside the patch's edge and 0 at it,
+    so drawn in that order the two weigh w together. None when the cone is not sharper than
+    the sphere. image: the layer's texture (H, W, 3+), uv: (n, 2) in [0, 1], v from the top."""
+    if image is None or margin_deg <= 0.0:
+        return None
+    from util.captured_cone import captured_cone_from_context, cone_patch_rect
+    H, W = image.shape[:2]
+    if W <= sphere_px * 1.05:
+        return None
+    cone = captured_cone_from_context(context, W, H)
+    if cone is None:
+        return None
+    c0, r0, c1, r1 = cone_patch_rect(cone, margin_deg)
+    px, py = np.asarray(uv[:, 0], dtype=np.float64) * W, np.asarray(uv[:, 1], dtype=np.float64) * H
+    inset = np.minimum(np.minimum(px - c0, c1 - px) / (W / 360.0), np.minimum(py - r0, r1 - py) / (H / 180.0))
+    m = np.clip(inset / 1.0, 0.0, 1.0)
+    w = np.clip(np.asarray(weight, dtype=np.float64), 0.0, 1.0)
+    alpha = w * m
+    pano_alpha = np.where(1.0 - alpha > 1e-3, w * (1.0 - m) / np.maximum(1.0 - alpha, 1e-3), 0.0)
+    a = np.asarray(image[r0:r1, c0:c1])
+    if a.dtype != np.uint8:
+        a = np.clip(a * (255.0 if a.max() <= 1.0 else 1.0), 0, 255).astype(np.uint8)
+    patch = PILImage.fromarray(np.ascontiguousarray(a[..., :3]))
+    if sr:
+        patch = _super_resolved(patch)
+    return {"image": np.asarray(patch), "uv": np.stack([(px - c0) / (c1 - c0), (py - r0) / (r1 - r0)], axis=-1).astype(np.float32),
+            "alpha": alpha.astype(np.float32), "pano_alpha": pano_alpha.astype(np.float32), "m": m.astype(np.float32)}
+
+
+def split_cone_alpha(w: np.ndarray, m: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """(panorama layer alpha, patch alpha) for the layer's weight w and the patch's coverage m."""
+    a = w * m
+    return np.where(1.0 - a > 1e-3, w * (1.0 - m) / np.maximum(1.0 - a, 1e-3), 0.0).astype(np.float32), a.astype(np.float32)
+
+
+def sky_image(context, scene: dict, img: PILImage.Image, whole: bool = True, sr: bool = True):
+    """The skybox as every renderer draws it: (sky, patch, rect). sky: sky_with_sea. patch:
+    the photographed sky at the photograph's resolution, the photograph inlaid where both it
+    and the sky mask call it sky (util.captured_cone.sky_cone_patch), super-resolved x2, to
+    be drawn over the sky inside rect (uv, v from the top; render_sky's `cone`), or None.
+    The skybox is 4096 px round the sphere, about half the photograph's resolution there:
+    the photographed clouds drew soft. whole=True: the sky alone, the patch pasted in at
+    the sky's own resolution (for anything that wants one image)."""
+    img = sky_with_sea(context, scene, img)
+    made = None
+    if os.environ.get("RENDER_SKY_INLAY", "1") != "0":
+        try:
+            from util.captured_cone import sky_cone_patch
+            made = sky_cone_patch(context, img.convert("RGB"), context.input_sky_mask())
+        except Exception as e:  # noqa: BLE001 -- the sky as before
+            print(f"sky: no photo inlay ({e})", flush=True)
+    if not made:
+        return img if whole else (img, None, None)
+    patch, rect = made
+    if sr:
+        patch = _super_resolved(patch)
+    if whole:
+        W, H = img.size
+        box = (int(round(rect[0] * W)), int(round(rect[1] * H)), int(round(rect[2] * W)), int(round(rect[3] * H)))
+        out = img.copy()
+        out.paste(patch.resize((box[2] - box[0], box[3] - box[1]), PILImage.LANCZOS), box[:2])
+        return out
+    return img, patch, rect
+
+
 def render_sky(sky_img: PILImage.Image, yaw_deg: float, Rv: np.ndarray, width: int, height: int,
-               fx: float, fy: float, cx: float, cy: float) -> np.ndarray:
+               fx: float, fy: float, cx: float, cy: float, cone=None) -> np.ndarray:
+    """cone: (patch PIL image, (u0, v0, u1, v1)) from sky_image, drawn over the sky inside its
+    rect and faded in over its outer degree, as the viewer and Unity draw sky.cone."""
     arr = np.asarray(sky_img.convert("RGB"), dtype=np.float32)
     H, W = arr.shape[:2]
     j, i = np.meshgrid(np.arange(width) + 0.5, np.arange(height) + 0.5)
@@ -1908,6 +2299,20 @@ def render_sky(sky_img: PILImage.Image, yaw_deg: float, Rv: np.ndarray, width: i
     cols = np.mod((lon + np.pi) / (2 * np.pi), 1.0) * W - 0.5
     rows = ((0.5 - lat / np.pi) * H - 0.5).clip(0, H - 1)
     out = np.stack([map_coordinates(arr[..., c], [rows.ravel(), cols.ravel()], order=1, mode="wrap").reshape(height, width) for c in range(3)], axis=-1)
+    if cone is not None and cone[0] is not None:
+        patch, (u0, v0, u1, v1) = cone
+        pa = np.asarray(patch.convert("RGB"), dtype=np.float32)
+        ph, pw = pa.shape[:2]
+        u = np.mod((lon + np.pi) / (2 * np.pi), 1.0)
+        v = 0.5 - lat / np.pi
+        qu, qv = (u - u0) / (u1 - u0), (v - v0) / (v1 - v0)
+        e = np.clip(np.minimum(np.minimum(qu, 1 - qu) * (u1 - u0) * 360.0, np.minimum(qv, 1 - qv) * (v1 - v0) * 180.0), 0.0, 1.0)
+        if (e > 0).any():
+            pc = (qu * pw - 0.5).clip(0, pw - 1)
+            pr = (qv * ph - 0.5).clip(0, ph - 1)
+            sel = e > 0
+            for c in range(3):
+                out[..., c][sel] += e[sel] * (map_coordinates(pa[..., c], [pr[sel], pc[sel]], order=1, mode="nearest") - out[..., c][sel])
     return out.clip(0, 255).astype(np.uint8)
 
 
@@ -1951,6 +2356,10 @@ def main() -> int:
     ap.add_argument("--views", default="photo,left,right,step", help="comma list of photo,left,right,back,step,high,down")
     ap.add_argument("--terrain-texture", type=int, default=2048, help="baked terrain texture size (px)")
     ap.add_argument("--no-grass", action="store_true")
+    ap.add_argument("--ssaa", type=int, default=2,
+                    help="colour frames rendered at N x N samples per pixel and box-filtered down (1 = off)")
+    ap.add_argument("--plate-hard-edge", action="store_true",
+                    help="debug: the near-ground plate at the material's own disc and colour (no hand-over, no harmonising)")
     ap.add_argument("--orbit", type=int, default=0, help="render N frames of a full turn about the capture camera and encode orbit.mp4")
     ap.add_argument("--fps", type=int, default=24, help="frame rate of orbit.mp4 / animate.mp4")
     ap.add_argument("--animate", type=float, default=0.0,
@@ -2045,11 +2454,14 @@ def main() -> int:
 
     R, t = camera_basis(scene)
     sky = context.input_panorama(scene.get("skybox") or "panorama_sky")
+    sky_cone = None
     if sky is not None:
-        sky.image = sky_with_sea(context, scene, sky.image)
+        sky.image, cone_img, cone_rect = sky_image(context, scene, sky.image, whole=False)
+        sky_cone = (cone_img, cone_rect) if cone_img is not None else None
     yaw = float(scene.get("skyboxRotation") or 0.0)
 
     _patch_shadow_pass()
+    _patch_anisotropy()
     renderer = pyrender.OffscreenRenderer(width, height)
     renderer._renderer._program_cache = ShaderProgramCache(shader_dir=cutout_shader_dir())
     flags = pyrender.RenderFlags.NONE if args.no_shadows else pyrender.RenderFlags.SHADOWS_DIRECTIONAL
@@ -2083,7 +2495,7 @@ def main() -> int:
         Rv, pos = view_pose(R, t, "photo")
         zfar = float(scene.get("farClipPlane") or 300.0) * 1.5
         ps, stats = builder.build(pos, vfov)
-        ps.add(pyrender.IntrinsicsCamera(fx=fx, fy=fy, cx=cx, cy=cy, znear=0.05, zfar=zfar), pose=gl_camera_pose(Rv, pos))
+        anim_cam = ps.add(pyrender.IntrinsicsCamera(fx=fx, fy=fy, cx=cx, cy=cy, znear=0.05, zfar=zfar), pose=gl_camera_pose(Rv, pos))
         log(f"animate: {frames} frames, {len(builder.mover_nodes)} moving object(s), sky {sky_rate:+.3f} deg/s; {stats}")
         mask_frames = []
         if args.anim_masks:
@@ -2096,24 +2508,10 @@ def main() -> int:
             tt = i / float(args.fps)
             ANIM["time"] = tt
             builder.pose_movers(ps, tt)
-            colour, depth = renderer.render(ps, flags=flags)
-            colour = colour[..., :3].astype(np.float32)
-            if args.exposure != 1.0:
-                colour = (colour / 255.0 * args.exposure).clip(0, 1) * 255.0
-            if sky is not None:
-                # As for the still views: the sky under each edge pixel's uncovered part.
-                open_sky = depth <= 0.0
-                coverage = np.ones(depth.shape + (1,), dtype=np.float32)
-                if open_sky.any():
-                    from scipy.ndimage import binary_dilation
-                    edge = binary_dilation(open_sky, iterations=2) & ~open_sky
-                    if edge.any():
-                        white = render_coverage(renderer, ps)
-                        coverage[edge] = np.asarray(white)[..., :1][edge].astype(np.float32) / 255.0
-                bg = render_sky(sky.image, yaw + sky_rate * tt, Rv, width, height, fx, fy, cx, cy).astype(np.float32)
-                colour = np.where(open_sky[..., None], bg, colour + (1.0 - coverage) * bg)
-            colour = colour.clip(0, 255).astype(np.uint8)
+            colour = shade_frame(renderer, ps, anim_cam, flags, sky.image if sky is not None else None,
+                                 yaw + sky_rate * tt, Rv, args.exposure, args.ssaa, sky_cone)
             if args.anim_masks:
+                depth = renderer.render(ps, flags=pyrender.RenderFlags.DEPTH_ONLY)
                 seg, _ = renderer.render(ps, flags=pyrender.RenderFlags.SEG, seg_node_map=seg_map)
                 lab = np.asarray(seg)[..., 0].astype(np.uint8)
                 lab[depth <= 0.0] = 0
@@ -2188,29 +2586,10 @@ def main() -> int:
             cam_node = ps.add(cam, pose=gl_camera_pose(Rv, pos))
             if view.startswith("orbit:"):
                 orbit_ps, orbit_cam, orbit_stats = ps, cam_node, stats
-        colour, depth = renderer.render(ps, flags=flags)
-        # Multisampling resolves an edge pixel as the geometry's colour mixed with the
-        # clear colour (black) by its coverage: composited on depth alone, every
-        # silhouette against the sky carried a dark rim, and the water apron's far
-        # edge drew a black line along the whole horizon (Shark Fin). The sky goes in
-        # under the uncovered part of each pixel next to it instead, the coverage
-        # read from a flat white pass (the colour pass's alpha is a cutout texture's
-        # own on cards and the backdrop, and a blend weight on the overlays).
-        open_sky = depth <= 0.0
-        coverage = np.ones(depth.shape + (1,), dtype=np.float32)
-        if sky is not None and open_sky.any():
-            from scipy.ndimage import binary_dilation
-            edge = binary_dilation(open_sky, iterations=2) & ~open_sky
-            if edge.any():
-                white = render_coverage(renderer, ps)
-                coverage[edge] = np.asarray(white)[..., :1][edge].astype(np.float32) / 255.0
-        colour = colour[..., :3].astype(np.float32)
-        if args.exposure != 1.0:
-            colour = (colour / 255.0 * args.exposure).clip(0, 1) * 255.0
-        if sky is not None:
-            bg = render_sky(sky.image, yaw, Rv, width, height, fx, fy, cx, cy).astype(np.float32)
-            colour = np.where(open_sky[..., None], bg, colour + (1.0 - coverage) * bg)
-        colour = colour.clip(0, 255).astype(np.uint8)
+        colour = shade_frame(renderer, ps, orbit_cam if view.startswith("orbit:") else cam_node, flags,
+                             sky.image if sky is not None else None, yaw, Rv, args.exposure, args.ssaa, sky_cone)
+        if args.wireframe or args.save_depth:
+            depth = renderer.render(ps, flags=pyrender.RenderFlags.DEPTH_ONLY)
         img = PILImage.fromarray(colour, "RGB")
         img.save(out / f"{fname}.png")
         if args.wireframe:
@@ -2219,6 +2598,13 @@ def main() -> int:
             wire_overlay(colour, seg, wire_depth, depth).save(out / f"{wname}.png")
         if args.save_depth:
             np.save(out / f"{fname}_depth.npy", depth.astype(np.float16))
+            # And each pixel's ground distance from the camera (metres across, not
+            # along the view), for measurements made in rings around the player.
+            k = depth.shape[1] / colour.shape[1]
+            py_, px_ = np.mgrid[0:depth.shape[0], 0:depth.shape[1]]
+            ray = np.stack([(px_ / k - cx) / fx, -(py_ / k - cy) / fy, np.ones_like(depth)], -1) * depth[..., None]
+            off = ray @ Rv.T
+            np.save(out / f"{fname}_ground_r.npy", np.where(depth > 0, np.hypot(off[..., 0], off[..., 2]), 0).astype(np.float16))
         if not view.startswith("orbit:"):
             results[view] = img
         if not view.startswith("orbit:") or vi < 3 or vi % 20 == 0:

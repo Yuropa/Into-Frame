@@ -151,7 +151,7 @@ def captured_cone_from_context(context, pano_w: int, pano_h: int) -> Optional[Ca
 
 
 def inlay_photo(panorama, photo, cone: CapturedCone, keep=None, max_width: int = 8192,
-                feather_deg: float = 1.5):
+                feather_deg: float = 1.5, edge_feather_deg: float | None = None):
     """The panorama upscaled to carry the photograph at its own resolution inside
     the cone, the photograph's pixels inlaid there.
 
@@ -165,7 +165,8 @@ def inlay_photo(panorama, photo, cone: CapturedCone, keep=None, max_width: int =
     keep: optional bool array (any resolution) of panorama pixels whose content is
     still the photograph's -- pass ~removal_mask for an object-removed panorama,
     or the removed tour boat comes back painted on the water. The inlay fades out
-    over feather_deg at the cone's edge and at keep's.
+    over feather_deg at keep's edge and over edge_feather_deg (default feather_deg)
+    at the cone's own edge.
 
     panorama, photo: PIL images. Returns a PIL RGB image."""
     import numpy as np
@@ -195,9 +196,12 @@ def inlay_photo(panorama, photo, cone: CapturedCone, keep=None, max_width: int =
 
     # Weight: 1 well inside the photo, fading to 0 over feather_deg at its edge.
     fpx = feather_deg / 360.0 * W
+    epx = (feather_deg if edge_feather_deg is None else edge_feather_deg) / 360.0 * W
     inside = (PX >= 0) & (PX <= cone.photo_w - 1) & (PY >= 0) & (PY <= cone.photo_h - 1)
     edge = np.minimum.reduce([PX, cone.photo_w - 1 - PX, PY, cone.photo_h - 1 - PY]) * (scale / max(cone.scale_gain(), 1e-6))
-    weight = np.clip(edge / max(fpx, 1.0), 0.0, 1.0) * inside
+    weight = np.clip(edge / max(epx, 1.0), 0.0, 1.0) * inside
+    if edge_feather_deg is not None:
+        weight = weight * weight * (3.0 - 2.0 * weight)     # smoothstep: no crease where a wide fade starts
     if keep is not None:
         k = np.asarray(PILImage.fromarray(np.asarray(keep, dtype=np.uint8) * 255).resize((W, H), PILImage.NEAREST))[r0:r1, c0:c1] > 127
         weight *= np.clip(distance_transform_edt(k) / max(fpx, 1.0), 0.0, 1.0)
@@ -277,3 +281,50 @@ def sharpen_strip(context, panorama, rgb_strip, alpha_strip, row0: int, max_widt
     a = PILImage.fromarray((np.clip(alpha_strip, 0, 1) * 255).astype(np.uint8)).resize(
         (rgb.shape[1], rgb.shape[0]), PILImage.BILINEAR)
     return PILImage.fromarray(np.dstack([rgb, np.asarray(a)]), "RGBA")
+
+
+def cone_patch_rect(cone: CapturedCone, margin_deg: float = 3.0) -> tuple[int, int, int, int]:
+    """Integer pixel rect (c0, r0, c1, r1) of the photographed cone widened by margin_deg,
+    clamped to the panorama. A patch cut there from a texture that carries the photograph
+    at its own resolution (inlay_photo) gives a renderer the photo's detail without the
+    whole sphere at that resolution: the cone is a twentieth of the sphere."""
+    import math as _m
+    u0, u1 = cone.u_range
+    v0, v1 = cone.v_range
+    mu = margin_deg / 360.0 * cone.pano_w
+    mv = margin_deg / 180.0 * cone.pano_h
+    c0, c1 = max(int(_m.floor(u0 - mu)), 0), min(int(_m.ceil(u1 + mu)), cone.pano_w)
+    r0, r1 = max(int(_m.floor(v0 - mv)), 0), min(int(_m.ceil(v1 + mv)), cone.pano_h)
+    return c0, r0, c1, r1
+
+
+def sky_cone_patch(context, sky, sky_mask=None, margin_deg: float = 3.0, max_width: int = 8192, whole: bool = False):
+    """(patch, (u0, v0, u1, v1)): the sky panorama inside the photographed cone at the
+    photograph's resolution (the photo inlaid where both call it sky), and that patch's
+    place in the sky image's uv (v from the top row). None when there is no photo or
+    nothing to gain. sky: PIL equirect; sky_mask: bool array (any size), True = sky.
+    whole: return the whole inlaid sky instead (an offline renderer has no texture budget),
+    with the patch's rect as before."""
+    import numpy as np
+    from PIL import Image as PILImage
+    from pipeline.pipeline_context import ContextKey
+    photo = context.input_image(ContextKey.INPUT)
+    w, h = sky.size
+    cone = captured_cone_from_context(context, w, h)
+    if photo is None or cone is None or cone.scale_gain() <= 1.05:
+        return None
+    keep = None
+    if sky_mask is not None:
+        keep = np.asarray(PILImage.fromarray(np.asarray(sky_mask, dtype=np.uint8) * 255).resize((w, h), PILImage.NEAREST)) > 127
+    # A narrow feather at the skyline: the clouds just over a ridge are what a viewer looks at.
+    # A wide one at the cone's own edges: past them is the regenerated sky, whose clouds do
+    # not continue the photograph's, and at 0.5 deg the change drew as a vertical line and an
+    # arc across the viewer's sky (Shark Fin, Rainier r5). It stays inside the patch (whose
+    # rect is the cone and margin_deg round it).
+    hi = inlay_photo(sky, photo.image, cone, keep=keep, max_width=max_width, feather_deg=0.5,
+                     edge_feather_deg=6.0)
+    s = hi.width / float(w)
+    c0, r0, c1, r1 = cone_patch_rect(cone, margin_deg)
+    box = (int(round(c0 * s)), int(round(r0 * s)), int(round(c1 * s)), int(round(r1 * s)))
+    rect = (box[0] / hi.width, box[1] / hi.height, box[2] / hi.width, box[3] / hi.height)
+    return (hi if whole else hi.crop(box)), rect

@@ -47,14 +47,35 @@ float2 IF_SkyUV(float3 dirWS, float yawRad, float driftRadS, float t)
     return float2(frac((lon + IF_PI) / IF_TAU), 0.5 + lat / IF_PI);
 }
 
+// FORMAT "sky.cone": the photographed sky at the photograph's resolution, a patch over the sky
+// image's uv rect (u0, v0, u1, v1; v from the image's top row). Returns the patch's uv
+// (Unity's v runs up) and its weight: 1 a degree inside its edge, 0 at it and outside.
+// The same arithmetic as docs/viewer/viewer.js buildSky.
+float3 IF_SkyCone(float2 uv, float4 rect)
+{
+    float2 q = float2((uv.x - rect.x) / (rect.z - rect.x), (1.0 - uv.y - rect.y) / (rect.w - rect.y));
+    float e = min(min(q.x, 1.0 - q.x) * (rect.z - rect.x) * 360.0, min(q.y, 1.0 - q.y) * (rect.w - rect.y) * 180.0);
+    return float3(q.x, 1.0 - q.y, saturate(e));
+}
+
 // FORMAT "light": albedo x (sun x max(n.l, 0) / pi + ambient), as render-scene (pyrender PBR at
 // roughness 0.9, metallic 0, its small specular left out) and the viewer light it. A foliage
 // card is lit from either side with a wrapped diffuse, its normal turned toward the viewer.
-float3 IF_Light(float3 albedo, float3 nWS, bool foliage)
+float3 IF_Light(float3 albedo, float3 nWS, bool foliage, float ao)
 {
+    // ao (the material's occlusion map, 1 without one) darkens the ambient only, as
+    // render-scene and URP do. Foliage is render-scene's vegetation shader: the sun's diffuse
+    // wrapped (half-Lambert) and not divided by pi, c_diff = albedo x 0.96, no specular.
     float ndl = dot(normalize(nWS), _IF_SunDir.xyz);
-    float k = foliage ? saturate(ndl * 0.5 + 0.5) : max(ndl, 0.0);
-    return albedo * (_IF_SunRadiance.rgb * k / IF_PI + _IF_Ambient.rgb);
+    float3 sun = foliage ? _IF_SunRadiance.rgb * 0.96 * saturate(ndl * 0.5 + 0.5)
+                         : _IF_SunRadiance.rgb * max(ndl, 0.0) / IF_PI;
+    return albedo * (sun + _IF_Ambient.rgb * ao);
+}
+
+// pyrender's srgb_to_linear, applied after filtering to a texture sampled as stored.
+float3 IF_SrgbToLinear(float3 c)
+{
+    return lerp(c / 12.92, pow((c + 0.055) / 1.055, float3(2.4, 2.4, 2.4)), step(float3(0.04045, 0.04045, 0.04045), c));
 }
 
 // FORMAT "instances.json" sway: a vertex at worldPos of an instance whose origin is at

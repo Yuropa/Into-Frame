@@ -3,8 +3,8 @@
  "name": "Shark Fin",
  "slug": "shark-fin",
  "run": "46158b35-a9ff-28fe-b8fc-968492bc78d1",
- "round": "r4",
- "built": "2026-11-28T03:45:10+00:00",
+ "round": "r5",
+ "built": "2026-11-28T21:04:19+00:00",
  "camera": {
   "position": [
    -0.0056,
@@ -29,15 +29,34 @@
  "sky": {
   "image": "sky.jpg",
   "yawDeg": -0.00823904819790773,
-  "driftDegS": 0.08
+  "driftDegS": 0.08,
+  "cone": {
+   "image": "sky_cone.jpg",
+   "rect": [
+    0.372945,
+    0.329386,
+    0.627055,
+    0.713596
+   ]
+  }
  },
  "env": "env.glb",
  "water": "water.glb",
+ "waterCone": {
+  "image": "water_cone.jpg",
+  "rect": [
+   0.373164,
+   0.328947,
+   0.626836,
+   0.713158
+  ]
+ },
  "models": {
   "crop_delit_86": "models/crop_delit_86.glb",
   "category_mesh_rock_1": "models/category_mesh_rock_1.glb"
  },
  "instances": "instances.json",
+ "grass": null,
  "motion": {
   "wind": {
    "dir": [
@@ -66,13 +85,13 @@
    0.2549,
    0.0118
   ],
-  "sunIntensity": 0.96,
+  "sunIntensity": 0.866,
   "ambient": [
-   1.05197,
-   0.97147,
-   1.02435
+   1.08199,
+   0.96702,
+   0.9871
   ],
   "exposure": 1.0
  },
- "bytes": 25099989
+ "bytes": 35023703
 }

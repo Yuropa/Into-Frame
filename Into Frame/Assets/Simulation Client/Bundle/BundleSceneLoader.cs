@@ -199,6 +199,26 @@ public class BundleSceneLoader : MonoBehaviour
         skyMat.SetFloat("_YawRad", BundleJson.F(skyInfo, "yawDeg", 0f) * Mathf.Deg2Rad);
         skyMat.SetFloat("_DriftRadS", BundleJson.F(skyInfo, "driftDegS", 0f) * Mathf.Deg2Rad);
         _owned.Add(skyTex); _owned.Add(skyMat);
+        skyMat.SetFloat("_ConeOn", 0f);
+        var cone = BundleJson.Obj(skyInfo, "cone");
+        var rect = cone != null ? BundleJson.Floats(cone, "rect") : null;
+        if (cone != null && rect != null && rect.Length == 4 && BundleJson.S(cone, "image") != null)
+        {
+            // The photographed sky at the photograph's resolution (FORMAT "sky.cone").
+            byte[] coneBytes = null;
+            yield return Fetch(baseUrl + BundleJson.S(cone, "image"), b => coneBytes = b);
+            if (token != _loadToken) yield break;
+            var coneTex = new Texture2D(2, 2, TextureFormat.RGBA32, false, false) { name = "sky cone" };
+            if (coneBytes != null && coneTex.LoadImage(coneBytes, true))
+            {
+                coneTex.wrapMode = TextureWrapMode.Clamp;
+                coneTex.filterMode = FilterMode.Bilinear;
+                skyMat.SetTexture("_ConeTex", coneTex);
+                skyMat.SetVector("_ConeRect", new Vector4(rect[0], rect[1], rect[2], rect[3]));
+                skyMat.SetFloat("_ConeOn", 1f);
+            }
+            _owned.Add(coneTex);
+        }
         _previousSkybox = RenderSettings.skybox;
         RenderSettings.skybox = skyMat;
 
@@ -217,7 +237,28 @@ public class BundleSceneLoader : MonoBehaviour
         {
             yield return Fetch(baseUrl + waterRel, b => bytes = b);
             if (token != _loadToken) yield break;   // a newer Load took over
-            BuildWater(BundleGlb.Parse(bytes, waterRel), water, BundleJson.S(BundleJson.Obj(BundleJson.Obj(manifest, "motion"), "water"), "kind", "river"));
+            var wglb = BundleGlb.Parse(bytes, waterRel);
+            // The photographed cone at the photograph's resolution (FORMAT "waterCone").
+            Texture2D wcone = null;
+            float[] wrect = null;
+            var wc = BundleJson.Obj(manifest, "waterCone");
+            if (wc != null && BundleJson.S(wc, "image") != null && (wrect = BundleJson.Floats(wc, "rect")) != null && wrect.Length == 4)
+            {
+                byte[] cb = null;
+                yield return Fetch(baseUrl + BundleJson.S(wc, "image"), b => cb = b);
+                if (token != _loadToken) yield break;
+                wcone = new Texture2D(2, 2, TextureFormat.RGBA32, true, false) { name = "water cone" };
+                if (cb != null && wcone.LoadImage(cb, false))
+                {
+                    wcone.wrapMode = TextureWrapMode.Clamp;
+                    wcone.filterMode = FilterMode.Trilinear;
+                    wcone.anisoLevel = 16;
+                    wcone.Apply(true, true);
+                    _owned.Add(wcone);
+                }
+                else wcone = null;
+            }
+            BuildWater(wglb, water, BundleJson.S(BundleJson.Obj(BundleJson.Obj(manifest, "motion"), "water"), "kind", "river"), wcone, wrect);
             yield return null;
         }
 
@@ -285,7 +326,8 @@ public class BundleSceneLoader : MonoBehaviour
         var sunU = BundleGlb.ToUnity(sunGL);
         Shader.SetGlobalVector(IdSunDir, sunU);
         Shader.SetGlobalVector(IdSunDirGL, sunGL);
-        Shader.SetGlobalVector(IdSunRad, new Vector4(Mathf.GammaToLinearSpace(sc[0]) * si, Mathf.GammaToLinearSpace(sc[1]) * si, Mathf.GammaToLinearSpace(sc[2]) * si, 0f));
+        // As render-scene (and viewer.js): the colour is linear light as given, not decoded from sRGB.
+        Shader.SetGlobalVector(IdSunRad, new Vector4(sc[0] * si, sc[1] * si, sc[2] * si, 0f));
         Shader.SetGlobalVector(IdSunRaw, new Vector4(sc[0], sc[1], sc[2], 0f));
         Shader.SetGlobalVector(IdAmbient, new Vector4(amb[0], amb[1], amb[2], 0f));
         Shader.SetGlobalFloat(IdExposure, exposure);
@@ -311,8 +353,10 @@ public class BundleSceneLoader : MonoBehaviour
     Material NewSurface(Shader shader, BundleGlb glb, BundleGlb.MaterialSpec spec, bool mips, string name)
     {
         var m = new Material(shader) { name = name, enableInstancing = true };
-        var tex = glb.Texture(spec.textureIndex, mips);
+        var tex = glb.Texture(spec.textureIndex, mips, spec.foliage && !spec.unlit);
         if (tex != null) { m.SetTexture("_BaseMap", tex); _owned.Add(tex); }
+        var occ = spec.unlit ? null : glb.Texture(spec.occlusionIndex, mips, true);
+        if (occ != null) { m.SetTexture("_OcclusionMap", occ); m.EnableKeyword("_IF_OCCLUSION"); _owned.Add(occ); }
         // glTF's factor is linear; Unity converts a Color property from sRGB in a linear project.
         m.SetColor("_BaseColor", spec.baseColorFactor.gamma);
         _owned.Add(m);
@@ -384,7 +428,7 @@ public class BundleSceneLoader : MonoBehaviour
         return go;
     }
 
-    void BuildWater(BundleGlb glb, Shader shader, string kind)
+    void BuildWater(BundleGlb glb, Shader shader, string kind, Texture2D cone = null, float[] coneRect = null)
     {
         var parent = new GameObject("water").transform;
         parent.SetParent(_root.transform, false);
@@ -395,22 +439,30 @@ public class BundleSceneLoader : MonoBehaviour
             if (tex != null) { m.SetTexture("_BaseMap", tex); _owned.Add(tex); }
             string k = BundleJson.S(p.extras, "kind", kind);
             m.SetFloat("_IsSea", k == "sea" ? 1f : 0f);
+            m.SetFloat("_ConeOn", cone != null ? 1f : 0f);
+            if (cone != null)
+            {
+                m.SetTexture("_ConeTex", cone);
+                m.SetVector("_ConeRect", new Vector4(coneRect[0], coneRect[1], coneRect[2], coneRect[3]));
+            }
             _owned.Add(m);
             Spawn(parent, p.name, p.mesh, m);
         }
     }
 
-    // The viewer's object materials: a cutout (MASK, or a card) is double-sided with no mips
-    // and a cut of at most 0.3 (the bundle gives 0.02); the rest keep their glTF sidedness.
+    // The viewer's object materials (fixObjectMaterial): a cutout (MASK, or a card) is
+    // double-sided, mipmapped and cut at the bundle's 0.02, as render-scene draws it (a far
+    // leaf's alpha averaged down in the small mips stays as full as it is near); the rest
+    // keep their glTF sidedness.
     Material ObjectMaterial(Shader shader, BundleGlb glb, BundleGlb.MaterialSpec spec, string name)
     {
         bool cutout = spec.alphaMode == "MASK" || spec.alphaMode == "BLEND" || BundleJson.B(spec.extras, "card");
-        var m = NewSurface(shader, glb, spec, !cutout, name);
+        var m = NewSurface(shader, glb, spec, true, name);
         if (spec.unlit) m.EnableKeyword("_IF_UNLIT");
         if (spec.foliage) m.EnableKeyword("_IF_FOLIAGE");
         if (cutout)
         {
-            SetCutoff(m, spec.alphaMode == "MASK" && spec.alphaCutoff > 0f ? Mathf.Min(spec.alphaCutoff, 0.3f) : 0.3f);
+            SetCutoff(m, spec.alphaMode == "MASK" && spec.alphaCutoff > 0f ? spec.alphaCutoff : 0.02f);
             SetCull(m, true);
         }
         else SetCull(m, spec.doubleSided);

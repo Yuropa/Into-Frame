@@ -45,11 +45,53 @@ const rig = new THREE.Group();
 rig.name = 'rig';
 
 let quality = 'auto';   // auto | high | low
+// Supersampling: the frame is drawn at renderScale x the display's pixels and filtered down.
+// 'auto' raises it a step at a time (to 2x) while frames keep pace with the display and
+// lowers it when they do not; 'high' draws at 2x; 'low' under 1x. Multisampling smooths
+// the geometry's edges only; this samples the textures, the leaves' cutouts and the water's
+// ripples more than once a pixel too. (Not in VR: the headset sets its own resolution.)
+let renderScale = 1.0;
+const SS = Number(params.get('ss')) || 0;           // test: a fixed render scale
 function applySize() {
   const dpr = window.devicePixelRatio || 1;
-  renderer.setPixelRatio(quality === 'high' ? dpr : quality === 'low' ? Math.min(dpr, 0.75) : Math.min(dpr, 1.5));
+  const base = quality === 'high' ? dpr : quality === 'low' ? Math.min(dpr, 0.75) : Math.min(dpr, 1.5);
+  const scale = SS || (quality === 'high' ? 2.0 : quality === 'low' ? 1.0 : renderScale);
+  renderer.setPixelRatio(Math.min(base * scale, 4.0));
   renderer.setSize(window.innerWidth, window.innerHeight, false);
   if (camera) { camera.aspect = window.innerWidth / window.innerHeight; camera.updateProjectionMatrix(); }
+}
+const pace = { best: 1 / 60, sum: 0, n: 0, since: 0 };
+function adaptScale(dt) {
+  if (quality !== 'auto' || SS || SHOT || renderer.xr.isPresenting || document.hidden || dt <= 0) return;
+  pace.best = Math.min(Math.max(pace.best * 1.0005, 1 / 240), dt);   // the display's frame interval, slowly forgotten
+  pace.sum += dt; pace.n += 1; pace.since += dt;
+  if (pace.since < 1.5) return;
+  const avg = pace.sum / pace.n;
+  pace.sum = 0; pace.n = 0; pace.since = 0;
+  const was = renderScale;
+  if (avg < pace.best * 1.12 && renderScale < 2.0) renderScale = Math.min(2.0, renderScale + 0.25);
+  else if (avg > pace.best * 1.5 && renderScale > 1.0) renderScale = Math.max(1.0, renderScale - 0.25);
+  if (renderScale !== was) applySize();
+}
+
+// Anisotropic filtering on every texture: the ground, the water and the far backdrops are
+// all seen at grazing angles, where trilinear filtering alone blurs them to a mip level.
+function sharpenTextures(root) {
+  const top = renderer.capabilities.getMaxAnisotropy ? renderer.capabilities.getMaxAnisotropy() : 1;
+  const a = quality === 'low' ? Math.min(top, 2) : top;
+  root.traverse((o) => {
+    const mats = o.material ? (Array.isArray(o.material) ? o.material : [o.material]) : [];
+    for (const m of mats) {
+      for (const k of ['map', 'emissiveMap', 'normalMap', 'aoMap', 'roughnessMap', 'metalnessMap', 'alphaMap']) {
+        const t = m[k];
+        if (t && t.isTexture && t.anisotropy !== a) { t.anisotropy = a; t.needsUpdate = true; }
+      }
+      if (m.uniforms) for (const u of Object.values(m.uniforms)) {
+        const t = u && u.value;
+        if (t && t.isTexture && t.generateMipmaps !== false && t.anisotropy !== a) { t.anisotropy = a; t.needsUpdate = true; }
+      }
+    }
+  });
 }
 
 // ── shared animation uniforms ─────────────────────────────────────────────────
@@ -144,14 +186,23 @@ async function loadScene(slug) {
   const st = { slug, manifest, base, sky: null, swayMaterials: [], movers: [], terrain: [], start: null, grass: null };
   try {
     // Sky first: it is what most of the screen shows.
-    st.sky = await buildSky(base + (manifest.sky?.image || 'sky.jpg'), manifest.sky || {});
+    st.sky = await buildSky(base + (manifest.sky?.image || 'sky.jpg'), manifest.sky || {}, base);
     s.add(st.sky);
     const env = await loadGLB(base + (manifest.env || 'env.glb'), bump('env'));
     prepareEnv(env.scene, st);
     s.add(env.scene);
     if (manifest.water) {
       const water = await loadGLB(base + manifest.water, bump('water'));
-      prepareWater(water.scene, st, await WATER_GLSL);
+      let wcone = null;
+      if (manifest.waterCone && manifest.waterCone.image && Array.isArray(manifest.waterCone.rect)) {
+        try {
+          wcone = { tex: await loadTexture(base + manifest.waterCone.image), rect: manifest.waterCone.rect };
+          wcone.tex.flipY = false;                      // the glTF convention, as the water's own map
+          wcone.tex.colorSpace = THREE.SRGBColorSpace;
+          wcone.tex.wrapS = wcone.tex.wrapT = THREE.ClampToEdgeWrapping;
+        } catch (e) { console.warn(`water cone: ${e.message}`); wcone = null; }
+      }
+      prepareWater(water.scene, st, await WATER_GLSL, wcone);
       s.add(water.scene);
     }
     const instances = await fetchJSON(base + (manifest.instances || 'instances.json'));
@@ -170,6 +221,7 @@ async function loadScene(slug) {
       if (token !== loadToken) return;
     }
     addLights(s, manifest);
+    sharpenTextures(s);
   } catch (e) {
     if (token === loadToken) fail(e.message, e);
     return;
@@ -213,24 +265,46 @@ async function loadScene(slug) {
 // the offline renderer does (render_sky): in the server frame (x = -x_gl), longitude
 // atan2(x, z) minus the sky's yaw, column (lon + pi) / 2pi, row (0.5 - lat / pi) from
 // the top. The drift turns the yaw.
-async function buildSky(url, sky) {
+// sky.cone (optional): the photographed part of the sky at the photograph's resolution, a
+// patch over the sky image's uv rect [u0, v0, u1, v1] (v from the top row), faded in over
+// its outer degree.
+async function buildSky(url, sky, base = '') {
   const tex = await loadTexture(url);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.wrapS = THREE.RepeatWrapping;
   tex.generateMipmaps = false;
   tex.minFilter = THREE.LinearFilter;
+  let cone = null;
+  if (sky.cone && sky.cone.image && Array.isArray(sky.cone.rect)) {
+    try {
+      cone = await loadTexture(base + sky.cone.image);
+      cone.colorSpace = THREE.SRGBColorSpace;
+      cone.generateMipmaps = false;
+      cone.minFilter = THREE.LinearFilter;
+      cone.wrapS = cone.wrapT = THREE.ClampToEdgeWrapping;
+    } catch (e) { console.warn(`sky cone: ${e.message}`); cone = null; }
+  }
   const mat = new THREE.ShaderMaterial({
     uniforms: { map: { value: tex }, yaw: { value: THREE.MathUtils.degToRad(Number(sky.yawDeg) || 0) },
-                drift: { value: THREE.MathUtils.degToRad(Number(sky.driftDegS) || 0) }, animTime: U.animTime },
+                drift: { value: THREE.MathUtils.degToRad(Number(sky.driftDegS) || 0) }, animTime: U.animTime,
+                coneMap: { value: cone || tex }, coneOn: { value: cone ? 1.0 : 0.0 },
+                coneRect: { value: new THREE.Vector4(...(cone ? sky.cone.rect : [0, 0, 1, 1])) } },
     vertexShader: `varying vec3 vDir; void main(){ vDir = position; vec4 p = projectionMatrix * modelViewMatrix * vec4(position,1.0); gl_Position = p.xyww; }`,
     fragmentShader: `
       uniform sampler2D map; uniform float yaw; uniform float drift; uniform float animTime; varying vec3 vDir;
+      uniform sampler2D coneMap; uniform vec4 coneRect; uniform float coneOn;
       void main(){
         vec3 d = normalize(vDir); d.x = -d.x;
         float lon = atan(d.x, d.z) - yaw - drift * animTime;
         float lat = asin(clamp(d.y, -1.0, 1.0));
         vec2 uv = vec2(fract((lon + 3.14159265) / 6.2831853), 0.5 + lat / 3.14159265);
         gl_FragColor = texture2D(map, uv);
+        if (coneOn > 0.5) {
+          // The patch's uv (v from its top row); 1 a degree inside its edge, 0 at it.
+          vec2 q = vec2((uv.x - coneRect.x) / (coneRect.z - coneRect.x), (1.0 - uv.y - coneRect.y) / (coneRect.w - coneRect.y));
+          float e = min(min(q.x, 1.0 - q.x) * (coneRect.z - coneRect.x) * 360.0, min(q.y, 1.0 - q.y) * (coneRect.w - coneRect.y) * 180.0);
+          if (e > 0.0) gl_FragColor = mix(gl_FragColor, texture2D(coneMap, vec2(q.x, 1.0 - q.y)), clamp(e, 0.0, 1.0));
+        }
         #include <colorspace_fragment>
       }`,
     side: THREE.BackSide, depthWrite: false, depthTest: false,
@@ -268,9 +342,18 @@ function prepareEnv(root, st) {
     const role = info.role || 'formation';
     const mat = o.material;
     if (role === 'terrainOverlay') {
+      // Lit like the terrain under it unless the bundle says unlit, as render-scene and
+      // Unity draw them (FORMAT.md): drawn unlit, the plate and the photographed ground
+      // sat on a lit base, and the hand-over between them showed as a brightness step.
       const order = Number(info.overlayOrder) || 1;
-      o.material = unlitFrom(mat, { vertexColors: !!o.geometry.attributes.color, transparent: true, depthWrite: false,
-        polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -4 * order });
+      const blend = { vertexColors: !!o.geometry.attributes.color, transparent: true, depthWrite: false,
+        polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -4 * order };
+      if (info.unlit || !mat || !mat.isMeshStandardMaterial) o.material = unlitFrom(mat || {}, blend);
+      else {
+        if (mat.map) mat.map.colorSpace = THREE.SRGBColorSpace;
+        Object.assign(mat, blend, { side: THREE.FrontSide });
+        mat.needsUpdate = true;
+      }
       o.renderOrder = order;
     } else if (info.unlit || role === 'backdrop' || role === 'treeline' || role === 'waterApron') {
       // The bundle's alphaCutoff (0.02, render-scene's cut) keeps a backdrop's soft lower edge.
@@ -289,7 +372,10 @@ function prepareEnv(root, st) {
 // laid over it (current-borne ripples, wind waves, the swell and its surf at sea, the boats'
 // wakes); _CURRENT is the current (m/s, x z), _SHORE the distance to dry ground (m), _SWELL
 // the swell (a front's arrival time from open water, s; the surf zone, 0..1).
-function prepareWater(root, st, glsl) {
+// cone (optional, manifest.waterCone): the photographed cone of the water at the photograph's
+// resolution, over the map's uv rect [u0, v0, u1, v1]; water_tex reads it for the fine
+// detail (bias under 0.5), the map for the broad shapes, as FORMAT.md describes.
+function prepareWater(root, st, glsl, cone = null) {
   root.traverse((o) => {
     if (!o.isMesh) return;
     const geo = o.geometry;
@@ -302,6 +388,9 @@ function prepareWater(root, st, glsl) {
     if (!geo.attributes._swell) geo.setAttribute('_swell', new THREE.BufferAttribute(new Float32Array(2 * n), 2));
     m.onBeforeCompile = (sh) => {
       for (const k of ['animTime', 'wind', 'surf', 'boatA', 'boatB', 'sunL', 'sunC']) sh.uniforms[k] = U[k];
+      sh.uniforms.coneMap = { value: cone ? cone.tex : m.map };
+      sh.uniforms.coneRect = { value: new THREE.Vector4(...(cone ? cone.rect : [0, 0, 1, 1])) };
+      sh.uniforms.coneOn = { value: cone ? 1.0 : 0.0 };
       sh.uniforms.isSea = { value: kind === 'sea' ? 1 : 0 };
       sh.vertexShader = sh.vertexShader
         .replace('#include <common>', '#include <common>\nattribute vec2 _current; attribute float _shore; attribute vec2 _swell; varying vec2 vCurrent; varying float vShore; varying vec2 vSwell; varying vec3 vWPos;')
@@ -310,14 +399,23 @@ function prepareWater(root, st, glsl) {
         .replace('#include <common>', '#include <common>\nuniform float animTime; uniform vec4 wind; uniform vec2 surf; uniform mat4 boatA; uniform mat4 boatB;\n'
                  + 'uniform vec3 sunL; uniform vec3 sunC; uniform float isSea; varying vec2 vCurrent; varying float vShore; varying vec2 vSwell; varying vec3 vWPos;')
         .replace('#include <map_pars_fragment>', '#include <map_pars_fragment>\n'
-                 + 'vec3 water_tex(vec2 uv, float bias) { return texture(map, uv, bias).rgb; }\n' + glsl)
+                 + 'uniform sampler2D coneMap; uniform vec4 coneRect; uniform float coneOn;\n'
+                 + 'vec3 water_tex(vec2 uv, float bias) {\n'
+                 + '  vec3 c = texture(map, uv, bias).rgb;\n'
+                 + '  if (coneOn > 0.5 && bias < 0.5) {\n'
+                 + '    vec2 q = (uv - coneRect.xy) / (coneRect.zw - coneRect.xy);\n'
+                 + '    float e = min(min(q.x, 1.0 - q.x) * (coneRect.z - coneRect.x) * 360.0, min(q.y, 1.0 - q.y) * (coneRect.w - coneRect.y) * 180.0);\n'
+                 + '    if (e > 0.0) c = mix(c, texture(coneMap, q, bias).rgb, clamp(e, 0.0, 1.0));\n'
+                 + '  }\n'
+                 + '  return c;\n'
+                 + '}\n' + glsl)
         .replace('#include <map_fragment>', `
           #ifdef USE_MAP
             diffuseColor.rgb *= water_colour(vMapUv, vWPos, cameraPosition, vCurrent, vShore, vSwell, isSea, animTime,
                                              wind, surf, boatA, boatB, normalize(sunL), sunC);
           #endif`);
     };
-    m.customProgramCacheKey = () => `water-${kind}`;
+    m.customProgramCacheKey = () => `water-${kind}-${cone ? 'cone' : 'plain'}`;
     o.material = m;
   });
 }
@@ -336,7 +434,34 @@ function fixObjectMaterial(m) {
     // out until the ground showed through them).
     m.alphaTest = m.alphaTest > 0 ? m.alphaTest : 0.02; m.alphaToCoverage = false; m.transparent = false; m.side = THREE.DoubleSide;
   }
+  if (m.userData && m.userData.foliage && m.map && !m.userData.foliagePatched) {
+    // Leaves as render-scene draws them (its 'vegetation' shader): the texture filtered and
+    // mipmapped as stored (sRGB-encoded) and decoded after, as pyrender does -- decoded first,
+    // a far crown's mix with the matte under its cut texels averaged in linear light and drew
+    // pale and lime (Paris r5) -- and the sun's diffuse wrapped (half-Lambert), two-sided, with
+    // no specular. Exposure Fit's gains were fitted on exactly that.
+    m.map.colorSpace = THREE.NoColorSpace; m.map.needsUpdate = true;
+    m.userData.foliagePatched = true; m.needsUpdate = true;
+    m.onBeforeCompile = (sh) => foliageShader(sh);
+    m.customProgramCacheKey = () => 'foliage';
+  }
   return m;
+}
+
+function foliageShader(sh) {
+  sh.fragmentShader = sh.fragmentShader
+    .replace('#include <map_fragment>', `
+      #ifdef USE_MAP
+        vec4 fgTexel = texture2D(map, vMapUv);
+        fgTexel.rgb = mix(fgTexel.rgb / 12.92, pow((fgTexel.rgb + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), fgTexel.rgb));
+        diffuseColor *= fgTexel;
+      #endif`)
+    .replace('#include <lights_fragment_end>', `#include <lights_fragment_end>
+      #if NUM_DIR_LIGHTS > 0
+        reflectedLight.directDiffuse = diffuseColor.rgb * 0.96 * directionalLights[0].color
+          * clamp(dot(normal, directionalLights[0].direction) * 0.5 + 0.5, 0.0, 1.0);
+        reflectedLight.directSpecular = vec3(0.0);
+      #endif`);
 }
 
 // Plants bend in the wind: the vertex shader's projection is replaced by one that pushes
@@ -344,7 +469,9 @@ function fixObjectMaterial(m) {
 function swayMaterial(m, sway) {
   const mm = m.clone();
   mm.userData.sway = sway;
+  const foliage = !!(m.userData && m.userData.foliagePatched);
   mm.onBeforeCompile = (sh) => {
+    if (foliage) foliageShader(sh);
     sh.uniforms.animTime = U.animTime; sh.uniforms.wind = U.wind;
     sh.uniforms.sway = { value: new THREE.Vector4(sway.amplitudeRad || 0.05, sway.frequencyHz || 0.5, Math.max(sway.heightM || 1, 0.05), sway.gustiness ?? 0.4) };
     sh.vertexShader = sh.vertexShader
@@ -378,7 +505,7 @@ function swayMaterial(m, sway) {
         vec4 mvPosition = viewMatrix * swWorld;
         gl_Position = projectionMatrix * mvPosition;`);
   };
-  mm.customProgramCacheKey = () => `sway-${sway.amplitudeRad}-${sway.frequencyHz}-${sway.heightM}`;
+  mm.customProgramCacheKey = () => `sway-${foliage ? 'f' : ''}-${sway.amplitudeRad}-${sway.frequencyHz}-${sway.heightM}`;
   return mm;
 }
 
@@ -643,7 +770,10 @@ function addLights(s, manifest) {
   // units, which are three's (both divide Lambert by pi), and a flat ambient that pyrender
   // adds undivided -- three's ambient is divided by pi, so it is given pi times over.
   const L = manifest.light || {};
-  const sunColor = new THREE.Color().setRGB(...(L.sunColor || [1, 0.97, 0.92]), THREE.SRGBColorSpace);
+  // The colour as render-scene gives it to pyrender: the scene's hex colour taken as linear
+  // light, not decoded (decoded, Rainier's low sun went from amber to deep orange and its
+  // firs and meadow leaves drew orange-brown).
+  const sunColor = new THREE.Color().setRGB(...(L.sunColor || [1, 0.97, 0.92]), THREE.LinearSRGBColorSpace);
   const sun = new THREE.DirectionalLight(sunColor, L.sunIntensity ?? 2.2);
   const dir = new THREE.Vector3().fromArray(L.sunDir || [0.4, 0.8, 0.3]).normalize();   // toward the sun
   sun.position.copy(dir.multiplyScalar(100));
@@ -977,6 +1107,7 @@ renderer.setAnimationLoop(() => {
   const dt = Math.min(clock.getDelta(), 0.1);
   if (!scene || !camera) return;
   if (playing && motionOn) simTime += dt;
+  adaptScale(dt);
   walk(dt);
   if (renderer.xr.isPresenting) xrUpdate(dt);
   renderOnce();

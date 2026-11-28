@@ -354,3 +354,141 @@ def layout_difference(image: PIL.Image.Image, layout: PIL.Image.Image) -> float:
         a = gaussian_filter(a, (4.0, 4.0, 0.0))
         return a - a.mean(axis=(0, 1))
     return float(np.sqrt(((low(image) - low(layout)) ** 2).mean()))
+
+
+def _value_noise(x: np.ndarray, z: np.ndarray, wavelength: float, seed: int) -> np.ndarray:
+    """Smooth value noise in [-1, 1] over world X/Z (metres), one octave."""
+    gx, gz = x / wavelength, z / wavelength
+    ix, iz = np.floor(gx).astype(np.int64), np.floor(gz).astype(np.int64)
+    fx, fz = gx - ix, gz - iz
+    fx, fz = fx * fx * (3.0 - 2.0 * fx), fz * fz * (3.0 - 2.0 * fz)
+
+    def h(a, b):
+        k = (a * 73856093) ^ (b * 19349663) ^ (seed * 83492791)
+        k = (k ^ (k >> 13)) * 1274126177
+        return ((k ^ (k >> 16)) & 0xFFFF).astype(np.float64) / 32767.5 - 1.0
+
+    n0 = h(ix, iz) * (1 - fx) + h(ix + 1, iz) * fx
+    n1 = h(ix, iz + 1) * (1 - fx) + h(ix + 1, iz + 1) * fx
+    return n0 * (1 - fz) + n1 * fz
+
+
+def plate_blend_weights(x: np.ndarray, z: np.ndarray, disc: np.ndarray, pano: np.ndarray, plate_half: float,
+                        inner=0.62, outer=1.3, wobble: float = 0.22, seed: int = 7
+                        ) -> tuple[np.ndarray, np.ndarray]:
+    """The plate's and the panorama layer's blend weights at terrain points (x, z
+    metres from the camera), given the material's own: `disc`, the plate's soft disc
+    (near_weight_map), and `pano`, the panorama layer's weight, which with_layer
+    scaled by (1 - disc). The disc's edge is a circle the eye picks out at once
+    from standing height (the pebbles stop, the photograph starts, along an arc
+    around the player); here the plate fades over a wider band, from `inner` to
+    `outer` x plate_half (the plate is seamless and tiles, so it may run past its
+    square), along a radius wobbled by +-`wobble` of two octaves of world-space
+    noise, and the panorama takes over where it fades. Returns (plate, pano)
+    weights in [0, 1]; the tiled base keeps (1 - plate) x (1 - pano_original).
+    `inner` and `outer` may be per-point arrays (the plate reaches further where
+    the panorama around it is outpainting rather than photograph)."""
+    r = np.hypot(x, z)
+    n = 0.65 * _value_noise(x, z, 4.0, seed) + 0.35 * _value_noise(x, z, 1.3, seed + 1)
+    inner, outer = np.asarray(inner, dtype=np.float64), np.asarray(outer, dtype=np.float64)
+    t = ((r * (1.0 + wobble * n) - inner * plate_half) / np.maximum((outer - inner) * plate_half, 1e-3)).clip(0.0, 1.0)
+    plate = 1.0 - t * t * (3.0 - 2.0 * t)
+    plate = np.where(disc >= 0.98, 1.0, np.maximum(plate, disc))
+    pano_orig = np.where(disc < 0.98, pano / np.maximum(1.0 - disc, 1e-3), 0.0).clip(0.0, 1.0)
+    return plate.astype(np.float32), (pano_orig * (1.0 - plate)).astype(np.float32)
+
+
+def harmonise_plate(tile: PIL.Image.Image, plate_rgb: np.ndarray, ground_rgb: np.ndarray,
+                    std_range: tuple[float, float] = (0.7, 1.3), log=None,
+                    detail_gain=1.0, detail_sigma_px=0.0) -> PIL.Image.Image:
+    """The plate re-coloured so the ground under the player continues the
+    photographed ground around it: CIELAB mean and spread of the plate (sampled
+    where it shows fully, `plate_rgb`, N x 3 in [0, 1]) moved to those of the
+    panorama layer just past it (`ground_rgb`). The plate is repainted from a
+    blurred bake and delit, so its colour drifts from the photograph's (Shark Fin's
+    plate came out grey gravel on red-brown sand). One affine map per channel,
+    so the plate's own layout and detail stay. `detail_gain` < 1 also softens the
+    plate's detail (per band, below each of `detail_sigma_px`) to the photographed
+    ground's contrast: the repaint's cobbles and their long shadows on Shark Fin's
+    smooth sand."""
+    from skimage.color import lab2rgb, rgb2lab
+    if len(plate_rgb) < 50 or len(ground_rgb) < 50:
+        return tile
+    ps = rgb2lab(plate_rgb.reshape(-1, 1, 3).clip(0, 1)).reshape(-1, 3)
+    gs = rgb2lab(ground_rgb.reshape(-1, 1, 3).clip(0, 1)).reshape(-1, 3)
+    mp, mg = ps.mean(0), gs.mean(0)
+    k = (gs.std(0) / np.maximum(ps.std(0), 1e-3)).clip(*std_range)
+    img = tile.convert("RGBA")
+    arr = np.asarray(img, dtype=np.float32) / 255.0
+    lab = rgb2lab(arr[..., :3])
+    # Band by band, finest first: detail_gain[i] scales the plate's detail between
+    # detail_sigma_px[i - 1] and detail_sigma_px[i] (a scalar pair is one band).
+    gains, sigmas = np.atleast_1d(detail_gain).astype(float), np.atleast_1d(detail_sigma_px).astype(float)
+    if (gains < 0.999).any() and (sigmas > 0.0).all():
+        from scipy.ndimage import gaussian_filter
+        levels = [lab] + [gaussian_filter(lab, (sg, sg, 0.0), mode="wrap") for sg in sigmas]
+        lab = levels[-1] + sum(g * (levels[i] - levels[i + 1]) for i, g in enumerate(gains))
+    lab = (lab - mp) * k + mg
+    lab[..., 0] = lab[..., 0].clip(0.0, 100.0)
+    rgb = lab2rgb(lab).clip(0.0, 1.0)
+    if log is not None:
+        log(f"  terrain: plate harmonised to the photographed ground around it: Lab mean "
+            f"({mp[0]:.1f}, {mp[1]:.1f}, {mp[2]:.1f}) -> ({mg[0]:.1f}, {mg[1]:.1f}, {mg[2]:.1f}), spread x({k[0]:.2f}, {k[1]:.2f}, {k[2]:.2f}), "
+            f"detail x{', '.join(f'{g:.2f}' for g in np.atleast_1d(detail_gain))}")
+    out = np.concatenate([rgb, arr[..., 3:]], -1)
+    return PIL.Image.fromarray((out * 255.0 + 0.5).astype(np.uint8), "RGBA")
+
+
+def plate_detail_from_tiles(material: SplatMaterial, plate: PIL.Image.Image, plate_factor: float, half: float,
+                            sigma_m: float = 0.6, chroma: float = 0.5) -> tuple[PIL.Image.Image, Optional[PIL.Image.Image]]:
+    """The plate with its detail finer than `sigma_m` replaced by the region tiles'
+    (the material's macro-coloured tiled layers, weighted as the blend maps weight
+    them under the plate): the plate keeps its layout, the ground under the player
+    takes the texture of the photographed ground. Used when the repaint invented a
+    surface the photograph does not show -- Shark Fin's plate is a field of 45 cm
+    cobbles with long low-sun shadows (they read as streaks fanning out from the
+    player) on what the photograph and its own ground tile show as fine sand.
+
+    Each tile is resampled to a whole number of repeats per plate cell (within a
+    few per cent of its own scale), so the plate stays seamless. Returns the new
+    plate (RGBA, the plate's own alpha) and a packed PBR map mixed the same way
+    from the tiles' (None when no tile has one). The tiles' colour detail is taken
+    at `chroma` strength (their own colour patches read as blotches at the plate's
+    scale)."""
+    from scipy.ndimage import gaussian_filter
+    from skimage.color import lab2rgb, rgb2lab
+    S = plate.size[0]
+    tf = float(plate_factor)
+    k = np.floor(tf / 2.0)                   # the plate cell around the camera
+    t = (np.arange(S, dtype=np.float64) + 0.5) / S
+    PU, PV = np.meshgrid(t, t)
+    U, V = (k + PU) / tf, (k + PV) / tf      # grid UV of the central cell's texels
+    tiled = [(i, l) for i, l in enumerate(material.layers) if not l.equirect and getattr(l, "macro", True)]
+    if not tiled:
+        return plate, None
+    ws, details, pbrs = [], [], []
+    sig = sigma_m / (2.0 * half / tf) * S
+    for i, layer in tiled:
+        bm = material.blend_maps[i // 4]
+        ws.append(_sample(bm, U, V, wrap=False)[..., i % 4])
+        n = max(1, int(round(float(layer.tile_factor) / tf)))
+        tex = _sample(layer.tile, PU * n, PV * n, wrap=True)[..., :3]
+        lab = rgb2lab(tex.clip(0, 1))
+        d = lab - gaussian_filter(lab, (sig, sig, 0.0), mode="wrap")
+        d[..., 1:] *= chroma                 # the tiles' colour patches (grey-blue on red sand) at half strength
+        details.append(d)
+        pbrs.append(_sample(layer.pbr, PU * n, PV * n, wrap=True) if getattr(layer, "pbr", None) is not None else None)
+    W = np.stack(ws)
+    W = np.where(W.sum(0, keepdims=True) > 1e-3, W, 1.0)
+    W = W / W.sum(0, keepdims=True)
+    arr = np.asarray(plate.convert("RGBA"), dtype=np.float32) / 255.0
+    lab = rgb2lab(arr[..., :3])
+    lab = gaussian_filter(lab, (sig, sig, 0.0), mode="wrap") + sum(W[j][..., None] * details[j] for j in range(len(tiled)))
+    lab[..., 0] = lab[..., 0].clip(0.0, 100.0)
+    out = np.concatenate([lab2rgb(lab).clip(0, 1), arr[..., 3:]], -1)
+    new_plate = PIL.Image.fromarray((out * 255.0 + 0.5).astype(np.uint8), "RGBA")
+    pbr = None
+    if all(p is not None for p in pbrs):
+        mix = sum(W[j][..., None] * pbrs[j] for j in range(len(tiled)))
+        pbr = PIL.Image.fromarray((mix.clip(0, 1) * 255.0 + 0.5).astype(np.uint8), "RGBA")
+    return new_plate, pbr

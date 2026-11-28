@@ -25,6 +25,7 @@ public class BundleGlb
     public class MaterialSpec
     {
         public int textureIndex = -1;
+        public int occlusionIndex = -1;   // glTF occlusionTexture (R): darkens the ambient light only
         public Color baseColorFactor = Color.white;
         public string alphaMode = "OPAQUE";
         public float alphaCutoff = 0.5f;
@@ -37,7 +38,7 @@ public class BundleGlb
     public readonly List<Piece> pieces = new();
     readonly Dictionary<string, object> _json;
     readonly byte[] _bin;
-    readonly Dictionary<(int, bool), Texture2D> _textures = new();
+    readonly Dictionary<(int, bool, bool), Texture2D> _textures = new();
 
     // ── frame ──────────────────────────────────────────────────────────────────
     static readonly Matrix4x4 Mirror = Matrix4x4.Scale(new Vector3(-1f, 1f, 1f));
@@ -212,6 +213,8 @@ public class BundleGlb
         if (f != null && f.Length == 4) spec.baseColorFactor = new Color(f[0], f[1], f[2], f[3]);   // linear, as glTF
         var tex = BundleJson.Obj(pbr, "baseColorTexture");
         if (tex != null) spec.textureIndex = BundleJson.I(tex, "index", -1);
+        var occ = BundleJson.Obj(m, "occlusionTexture");
+        if (occ != null) spec.occlusionIndex = BundleJson.I(occ, "index", -1);
         spec.alphaMode = BundleJson.S(m, "alphaMode", "OPAQUE");
         spec.alphaCutoff = BundleJson.F(m, "alphaCutoff", 0.5f);
         spec.doubleSided = BundleJson.B(m, "doubleSided");
@@ -222,17 +225,19 @@ public class BundleGlb
     }
 
     /// <summary>The texture behind a material's base colour (sRGB), made once per mip choice.
-    /// Wrap from the glTF sampler; mipmapped with trilinear and some anisotropy unless
-    /// <paramref name="mips"/> is false (a cutout card: every lower mip is mostly transparent).</summary>
-    public Texture2D Texture(int index, bool mips)
+    /// Wrap from the glTF sampler; mipmapped with trilinear and 16x anisotropy unless
+    /// <paramref name="mips"/> is false. <paramref name="linear"/>: sampled as stored, with no sRGB
+    /// decode in the sampler (an occlusion map; foliage, which the shader decodes after
+    /// filtering, as render-scene does).</summary>
+    public Texture2D Texture(int index, bool mips, bool linear = false)
     {
         if (index < 0) return null;
-        if (_textures.TryGetValue((index, mips), out var cached)) return cached;
+        if (_textures.TryGetValue((index, mips, linear), out var cached)) return cached;
         var t = BundleJson.Arr(_json, "textures")[index];
         var img = BundleJson.Arr(_json, "images")[BundleJson.I(t, "source", 0)];
         if (!BundleJson.Has(img, "bufferView")) throw new FormatException("image without a bufferView (external images are not part of the bundle format)");
         var bytes = View(BundleJson.I(img, "bufferView", 0));
-        var tex = new Texture2D(2, 2, TextureFormat.RGBA32, mips, false) { name = $"tex{index}" };
+        var tex = new Texture2D(2, 2, TextureFormat.RGBA32, mips, linear) { name = $"tex{index}" };
         if (!tex.LoadImage(bytes, false)) throw new FormatException($"image {index}: not a PNG or JPEG");
         var wrap = TextureWrapMode.Repeat;
         if (BundleJson.Has(t, "sampler"))
@@ -244,9 +249,9 @@ public class BundleGlb
         }
         else tex.wrapMode = wrap;
         tex.filterMode = mips ? FilterMode.Trilinear : FilterMode.Bilinear;
-        tex.anisoLevel = mips ? 4 : 1;
+        tex.anisoLevel = mips ? 16 : 1;   // the viewer's max anisotropy: ground, water and backdrops at grazing angles
         tex.Apply(mips, true);    // build the mips from the full image; free the CPU copy
-        _textures[(index, mips)] = tex;
+        _textures[(index, mips, linear)] = tex;
         return tex;
     }
 

@@ -9,6 +9,9 @@ Shader "IntoFrame/Bundle/Water"
     {
         [MainTexture] _BaseMap ("Photographed Water", 2D) = "white" {}
         _IsSea ("Sea (1) or River/Lake (0)", Float) = 0
+        [NoScaleOffset] _ConeTex ("Photographed cone patch", 2D) = "grey" {}
+        _ConeRect ("Patch rect (u0, v0, u1, v1; v from the top)", Vector) = (0, 0, 1, 1)
+        _ConeOn ("Patch on", Float) = 0
     }
     SubShader
     {
@@ -29,16 +32,28 @@ Shader "IntoFrame/Bundle/Water"
             #include "BundleCommon.hlsl"
 
             TEXTURE2D(_BaseMap); SAMPLER(sampler_BaseMap);
+            TEXTURE2D(_ConeTex); SAMPLER(sampler_ConeTex);
             CBUFFER_START(UnityPerMaterial)
                 float4 _BaseMap_ST;
                 float  _IsSea;
+                float4 _ConeRect;
+                float  _ConeOn;
             CBUFFER_END
 
             // The photographed water in linear RGB (an sRGB texture reads back linear). water.glsl
             // works in glTF's uv (v down); the mesh carries Unity's (v up), so flip back here.
+            // waterCone (FORMAT "waterCone"): the photographed cone at the photograph's resolution
+            // for the fine detail (bias under 0.5), as viewer.js's water_tex.
             float3 water_tex(float2 uv, float bias)
             {
-                return SAMPLE_TEXTURE2D_BIAS(_BaseMap, sampler_BaseMap, float2(uv.x, 1.0 - uv.y), bias).rgb;
+                float3 c = SAMPLE_TEXTURE2D_BIAS(_BaseMap, sampler_BaseMap, float2(uv.x, 1.0 - uv.y), bias).rgb;
+                if (_ConeOn > 0.5 && bias < 0.5)
+                {
+                    float2 q = (uv - _ConeRect.xy) / (_ConeRect.zw - _ConeRect.xy);
+                    float e = min(min(q.x, 1.0 - q.x) * (_ConeRect.z - _ConeRect.x) * 360.0, min(q.y, 1.0 - q.y) * (_ConeRect.w - _ConeRect.y) * 180.0);
+                    if (e > 0.0) c = lerp(c, SAMPLE_TEXTURE2D_BIAS(_ConeTex, sampler_ConeTex, float2(q.x, 1.0 - q.y), bias).rgb, saturate(e));
+                }
+                return c;
             }
 
             #include "WaterCommon.hlsl"
