@@ -321,7 +321,7 @@ def fit_object_colour_gains(photo: np.ndarray, sun: np.ndarray, amb: np.ndarray,
         m = binary_erosion(ids == i, iterations=1) & lit
         if int(m.sum()) < min_px:
             continue
-        g = _colour_gain(photo, l_unlit, lit_part, m, gain_range)
+        g = _colour_gain(photo, l_unlit, lit_part, m, gain_range, split_ok=_foliage_on_foliage(key, photo, m))
         # The same end of the range on all three channels is not a colour, it is
         # other pixels: Shark Fin's offshore reef stood a little off where it was
         # photographed, its 346 px lay on the sunlit water beside it (0.73/0.56/0.51
@@ -336,9 +336,33 @@ def fit_object_colour_gains(photo: np.ndarray, sun: np.ndarray, amb: np.ndarray,
     return out
 
 
+_PLANT_KEY = re.compile(r"category_mesh_(tree|flower|plant|bush|shrub|grass|reed)_")
+
+
+def _foliage_on_foliage(key: str, photo: np.ndarray, m: np.ndarray, share: float = 0.6) -> bool:
+    """A plant model whose photo-view pixels the photograph has as foliage (green to
+    yellow, saturated): its pixels are its own, so a gain that lifts two channels to
+    the top of the range and drops the third to the floor is that foliage's colour,
+    not another thing's. Paris's weeping willow, at its photographed spot, is a sunlit
+    yellow-green the photograph has at 0.58/0.59/0.10; its painted strands rendered
+    0.32/0.36/0.18, the fit asked x2.5 x2.5 x0.45, and the two-ends rule made that
+    no gain at all: a dark blue-green willow against a yellow one."""
+    if not _PLANT_KEY.match(str(key)) or int(m.sum()) == 0:
+        return False
+    px = np.clip(photo[m], 0.0, 1.0)
+    mx, mn = px.max(axis=1), px.min(axis=1)
+    sat = (mx - mn) / np.maximum(mx, 1e-3)
+    r, g, b = px[:, 0], px[:, 1], px[:, 2]
+    hue = np.degrees(np.arctan2(np.sqrt(3.0) * (g - b), 2.0 * r - g - b)) % 360.0
+    leafy = (hue >= 45.0) & (hue <= 170.0) & (sat >= 0.25) & (mx >= 0.08)
+    return float(leafy.mean()) >= share
+
+
 def _colour_gain(photo: np.ndarray, l_unlit: np.ndarray, lit_part: np.ndarray, m: np.ndarray,
-                 gain_range: tuple[float, float]) -> dict:
-    """The gain per channel that brings the pixels of `m` to the photograph's (L1 in log)."""
+                 gain_range: tuple[float, float], split_ok: bool = False) -> dict:
+    """The gain per channel that brings the pixels of `m` to the photograph's (L1 in log).
+    split_ok: the pixels are the model's own (see _foliage_on_foliage), so channels at
+    opposite ends of the range are a colour, bounded like any other tint."""
     u, lp, want = l_unlit[m], lit_part[m], np.log(photo[m] + 0.02)
     gain = []
     for ch in range(3):
@@ -348,14 +372,14 @@ def _colour_gain(photo: np.ndarray, l_unlit: np.ndarray, lit_part: np.ndarray, m
             if cand is None or e < cand[0]:
                 cand = (e, float(g))
         gain.append(round(cand[1], 3))
-    gain = _limit_hue(gain, gain_range)
+    gain = _limit_hue(gain, gain_range, split_ok=split_ok)
     return {"gain": gain, "n_px": int(m.sum()),
             "photo": [round(float(v), 3) for v in photo[m].mean(axis=0)],
             "render_before": [round(float(v), 3) for v in _enc(u + lp).mean(axis=0)],
             "render_after": [round(float(v), 3) for v in _enc(u + np.asarray(gain, dtype=np.float32) * lp).mean(axis=0)]}
 
 
-def _limit_hue(gain: list, gain_range: tuple[float, float], hue: float = 1.5) -> list:
+def _limit_hue(gain: list, gain_range: tuple[float, float], hue: float = 1.5, split_ok: bool = False) -> list:
     """`gain` with each channel within x`hue` of the three's geometric mean.
 
     The channels are fitted one by one, and pixels that are not the model's send
@@ -367,7 +391,7 @@ def _limit_hue(gain: list, gain_range: tuple[float, float], hue: float = 1.5) ->
     lo, hi = gain_range
     at_lo = [abs(v - lo) < 1e-3 for v in gain]
     at_hi = [abs(v - hi) < 1e-3 for v in gain]
-    if any(at_lo) and any(at_hi):
+    if any(at_lo) and any(at_hi) and not split_ok:
         return [1.0, 1.0, 1.0]
     mean = float(np.exp(np.mean(np.log(np.asarray(gain, dtype=np.float64)))))
     return [round(float(np.clip(v, mean / hue, mean * hue)), 3) for v in gain]

@@ -142,6 +142,9 @@ class SpeciesAssetsConfiguration(PipelineStageConfiguration):
 
 
 class SpeciesAssetsStage(PipelineStage):
+    # A tree bucket's foliage needs this many measured pixels to be its own.
+    MIN_FOLIAGE_PX = 4000
+
     @classmethod
     def config_class(cls):
         return SpeciesAssetsConfiguration
@@ -581,24 +584,36 @@ class SpeciesAssetsStage(PipelineStage):
                 self.log_info(f"  {key} ({len(members)} members): keeps its card -- {how}")
                 self.advance_progress(task)
                 continue
-            if cls != "flower" and not (pal.get("foliage") or pal.get("stem") or pal.get("bloom")):
+            unmeasured = not (pal.get("foliage") or pal.get("stem") or pal.get("bloom"))
+            # A tree bucket's foliage measured on a few hundred pixels is whatever the
+            # crops' edges hold, and no foliage at all leaves the atlas's painted spray
+            # its painter's own green: Paris r3c's plane-tree bucket 2 (29 trees, the
+            # scene's most numerous) was measured on 618 px of pale quay, took no
+            # foliage, and rendered lime (albedo chroma 38 against the photograph's
+            # foliage at 25).
+            thin = cls != "flower" and not unmeasured and (
+                not pal.get("foliage") or int(pal.get("pixels") or 0) < self.MIN_FOLIAGE_PX)
+            if cls != "flower" and (unmeasured or thin):
                 # A bucket with no photographed crop to measure (its trees are all in
                 # the outpainted continuation) wears the colours of the class's
                 # best-measured bucket, or the plan's words for the species.
                 donors = [self._bucket_palette(context, ms, c) for (c, b), ms in sorted(groups.items())
                           if c == cls and b != bucket]
-                donors = [d for d in donors if d.get("foliage")]
+                donors = [d for d in donors if d.get("foliage") and int(d.get("pixels") or 0) >= self.MIN_FOLIAGE_PX]
                 spal = next((p for s_, p, _src in candidates.get(cls, []) if s_ is sp and p), None) or {}
                 if donors:
                     pal = max(donors, key=lambda d: int(d.get("pixels") or 0))
                 elif spal.get("foliage") or spal.get("bloom"):
                     pal = {**pal, "foliage": spal.get("foliage") or spal["bloom"][:1], "stem": spal.get("stem") or []}
+                elif thin:
+                    pass        # what it measured is all there is
                 else:
                     self.log_info(f"  {key} ({len(members)} members): keeps its card -- no colour measured for it")
                     self.advance_progress(task)
                     continue
-                self.log_info(f"  {key}: no crop of its own to measure; colours from "
-                              f"{'the best-measured ' + cls + ' bucket' if donors else 'the plan'}")
+                self.log_info(f"  {key}: " + (f"foliage measured on {int(pal.get('pixels') or 0) if not donors else 'too few'} px"
+                                                if thin else "no crop of its own to measure") + "; colours from "
+                              f"{'the best-measured ' + cls + ' bucket' if donors else 'the plan' if not thin else 'its own crops'}")
             self.log_info(f"  {key} ({len(members)} members): '{sp.get('name')}' by {how}; "
                           f"bloom {pal['bloom'][:2]} foliage {pal['foliage'][:1]} ({pal['pixels']} px)")
             entry = self._spec_entry(key, sp, pal, seed=self.seed + bucket * 17 + (0 if cls == "flower" else 101),
