@@ -33,3 +33,11 @@ class ImagePanoramaWorldGen(RemoteClient):
         data = {"image": input, "seed": seed, "fov": placement_fov_deg(fov), "caption": caption}
         values = self.send(action="pano", input=data, temp_path=temp_path, on_progress=on_progress)
         return PanoramaOutput(values=values)
+
+    def fill(self, panorama: PILImage, mask: PILImage, temp_path: Path, caption: str = "", seed: int = 0,
+             on_progress=None) -> PanoramaOutput:
+        """Repaint the mask's white part of an equirectangular panorama with WorldGen's
+        fill model, conditioned on the rest; the rest is returned unchanged."""
+        data = {"image": panorama, "mask": mask, "caption": caption, "seed": seed}
+        values = self.send(action="fill", input=data, temp_path=temp_path, on_progress=on_progress)
+        return PanoramaOutput(values=values)

@@ -28,13 +28,16 @@ Units are metres and seconds.
   "instances": "instances.json",
   "grass": {"file": "grass.bin", "count": 60000, "bladesNear": 14, "bladesFar": 3,   // or null
             "bladeWidthM": 0.007, "segments": 4, "sway": "grass_field"},
+  "terrain": {"detail": {"image": "terrain_detail.jpg", "periodM": 4.0, "gain": 1.0}},   // or null
   "motion": {
     "wind": {"dir": [x, z], "speedMs": 2.4, "gustiness": 0.4},           // unit vector, GL frame
     "water": {"kind": "river", "flowPeriodS": 2.0, "waveSpeedMs": 3.0, "swellPeriodS": 10.0},  // or null
     "vegetation": {"<kind key>": {"amplitudeRad": 0.05, "frequencyHz": 0.5, "heightM": 9.0}}
   },
   "light": {"sunDir": [x, y, z], "sunColor": [r, g, b], "sunIntensity": 2.3,
-            "ambient": [r, g, b], "exposure": 1.0},
+            "ambient": [r, g, b], "exposure": 1.0,
+            "shadowTone": [r, g, b], "haze": {"color": [r, g, b], "scaleM": 4000.0, "evidence": "fit"},
+            "shadowRadiusM": 60.0, "skyZenith": [r, g, b], "skyHorizon": [r, g, b]},
   "bytes": 12345678
 }
 ```
@@ -53,6 +56,34 @@ scale x tint). A viewer matching render-scene, with radiance = sunColor x sunInt
   ao; and the base colour texture filtered and mipmapped as stored (sRGB-encoded) and decoded
   after filtering, as pyrender samples it. Its cut texels carry the matte's own colour (not bled
   outward), which the far mips average in.
+
+**Scene light** (`lighting.glsl`, shared by render-scene, the viewer and Unity's generated
+LightingCommon.hlsl; server/util/scene_light.py makes the numbers). On top of the light above, a
+lit surface's colour is multiplied by `mix(1, if_light_mod(shadowTone, sun, sky, shadow, photo),
+shade)` and then, where `hazed`, the air is laid over it by `if_haze(colour, distance, haze)`:
+- `shadowTone` (linear RGB): the colour a surface keeps in full shade, the sky's share of its light
+  per channel (a clear-sky model at the sun's elevation, the sun's and the ambient's colours).
+- `sun`, `sky`: the terrain layers' `_LIGHT` x and y (below), 1 elsewhere: the sun and the sky seen
+  past the terrain and the static objects, baked. `photo` (`_LIGHT` z): 1 where the colour is the
+  photograph's own (the photographed cone), which keeps its real shade.
+- `shadow`: the renderer's own sun shadow map (1 lit, 0 shaded), an orthographic map fitted round
+  the capture point, `shadowRadiusM` to a side, about 400 m deep along the sun; its casters are the
+  objects only (instances with `castShadow`, not `_card` LODs, and the movers), never the terrain,
+  whose shade is baked. PCF; outside the map, 1. The ground's normal direct-light darkening in
+  shadow is not used (the fitted light is mostly ambient): the shade is this factor alone.
+- `haze`: `color` the air's colour (linear RGB, the photographed sky just over the horizon),
+  `scaleM` the distance over which a surface's own colour falls to 1/e (fitted to the photograph's
+  darkest surfaces by distance, leaning on the plan's haze where the photograph does not reach).
+  Drawn on what the renderer makes (the objects, the tiled ground), not on the photographed or
+  outpainted layers, which carry their own air.
+- `skyZenith`, `skyHorizon` (linear RGB): the skybox's mean colour 50-80 deg up and 0.5-6 deg up,
+  the gradient water.glsl's Fresnel reflection reads.
+- `lightMap` (`{"image": "light_map.png", "rect": [x0, z0, 1/width, 1/depth]}`): the same baked sun
+  (R) and sky (G) seen at the ground on a top-down grid (GL frame; uv = (x - x0, z - z0) x rect.zw,
+  row 0 at z0), which the small plants and the grass (they carry no _LIGHT) read where they stand;
+  outside it, 1.
+Per piece, `shade` (0..1) and `hazed` (bool) are in env.glb's and water.glb's node extras and in
+instances.json's entries; absent, the piece takes neither (except the terrain: shade 1, hazed).
 
 ## sky.jpg
 
@@ -87,6 +118,13 @@ One glTF 2.0 binary with one node per environment piece. `node.extras`:
 | `unlit` | true: draw the base colour texture as is (photographed light), no lighting |
 | `overlayOrder` | terrainOverlay only: 1, 2, ... draw after the terrain in this order |
 | `conePatch` | terrainOverlay only: true on the panorama layer's photographed-cone patch (below) |
+| `detail` | terrain and terrainOverlay: 1 or 2, draw the terrain detail (below); absent, none |
+| `shade` | 0..1: how much of the scene light's shade it takes (manifest `light`, above) |
+| `hazed` | true: the air (`light.haze`) is drawn over it |
+
+The terrain, its overlays, walls and formations carry `_LIGHT` (VEC3 float): per vertex the sun
+seen (0..1), the sky seen (0..1, ambient occlusion: the terrain's horizon and the objects'
+footprints) and how much of its colour is the photograph (0..1), for the scene light above.
 
 `wall`: the terrain's steep faces (quay walls, cliffs), which the terrain mesh leaves out and render-scene
 draws as their own mesh, textured from the side with a tiling stone or rock texture (REPEAT wrap).
@@ -112,6 +150,23 @@ Texture sizes: models at most 2048, the panorama overlay and the sky 4096, horiz
 backdrop, the treeline: a few hundred rows) up to 8192 wide, cone patches at the photograph's
 resolution. Colour textures are JPEG at quality 90 with full-resolution chroma (4:4:4). Sample
 everything with mipmaps (but cutout cards and the sky) and the device's maximum anisotropy.
+
+**Terrain detail** (`manifest.terrain.detail`, `docs/viewer/terrain.glsl`, the code render-scene
+and Unity's generated TerrainCommon.hlsl run): the terrain's base texture is baked top-down at
+~20 cm a texel from tiles that repeat every few metres, keeping only the tiles' low frequencies (a
+tile sampled that sparsely aliases into a checker). Their high frequencies come back per fragment
+from `terrain_detail.jpg` -- one channel per tiled layer (up to three), that layer's linear
+luminance over its own low-pass, / 2 (0.5 = no change); **data, not colour**: sample it linear (no
+sRGB decode), REPEAT, mipmapped, with explicit gradients -- through `terrain_detail(albedo,
+weights, worldPos, normal, amount, periodM, gain)`, which lays it with hex tiling (each hexagonal
+patch at its own offset and quarter turn, contrast kept) and triplanar projection, `periodM` metres
+a repeat. `weights` is the vertex attribute **`_DETAILW`** (VEC4 of normalized unsigned bytes, xyz
+the layers' blend weights, w unused; shared by the terrain and the overlays that carry it), `albedo` the linear base colour after the
+texture, before lighting. `detail: 1` (the terrain): amount 1. `detail: 2` (the panorama layer and
+its cone patch): amount `terrain_detail_amount(uv, textureSize(map))`, 1 where the overlay's own
+texels are magnified on screen and 0 where they are a pixel or less, so the photograph keeps its
+own detail where it has it. The host defines `vec3 terrain_detail_tex(vec2 uv, vec2 dx, vec2 dy)`
+returning the texture's rgb.
 
 The terrain's material is opaque. Unlit pieces (backdrop shells, the water apron) carry no
 NORMAL. A material with `extras.foliage: true` is a leaf or petal card: render-scene lights it
@@ -171,7 +226,8 @@ exposure fit's per-model colour gain.
 {
   "static": {
     "<key>": {"matrices": [[16 floats, column-major, GL frame], ...],
-              "sway": "<kind key>" | null, "castShadow": true, "billboard": false}   // billboard: a camera-facing quad (render-scene turns it to the capture camera; the matrices already face it)
+              "sway": "<kind key>" | null, "castShadow": true, "billboard": false,
+              "shade": 0.0, "hazed": true}      // the scene light (manifest light): small plants take the shade (1), the rest not   // billboard: a camera-facing quad (render-scene turns it to the capture camera; the matrices already face it)
   },
   "movers": [
     {"key": "<key>",

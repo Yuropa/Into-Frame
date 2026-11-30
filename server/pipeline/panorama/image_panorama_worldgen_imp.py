@@ -41,7 +41,21 @@ class WorldGenPanoGenerator(RemoteServer):
     def setup(self):
         device_str = str(self.device)
         self.depth_model = build_depth_model(self.device)
-        self.pano_model = build_pano_fill_model(device=device_str, low_vram=_auto_low_vram())
+        low_vram = _auto_low_vram()
+        if low_vram:
+            self.pano_model = build_pano_fill_model(device=device_str, low_vram=True)
+        else:
+            # build_pano_fill_model's standard path hands diffusers the LoRA's file path and
+            # lets it guess the weight name, which it refuses to do offline (HF_HUB_OFFLINE=1).
+            import os
+            from huggingface_hub import hf_hub_download
+            from worldgen.models.flux_pano_fill_pipeline import FluxFillPipeline
+            lora = hf_hub_download(repo_id="LeoXie/WorldGen", filename="models--WorldGen-Flux-Lora/worldgen_img2scene.safetensors")
+            pipe = FluxFillPipeline.from_pretrained("black-forest-labs/FLUX.1-Fill-dev", torch_dtype=torch.bfloat16)
+            pipe.load_lora_weights(os.path.dirname(lora), weight_name=os.path.basename(lora))
+            pipe.enable_model_cpu_offload()
+            pipe.enable_vae_tiling()
+            self.pano_model = pipe
 
     def _to_cubemap(self, pano_image: Image.Image) -> dict:
         cube_dict = py360convert.e2c(np.array(pano_image), face_w=512, cube_format="dict")
@@ -88,7 +102,32 @@ class WorldGenPanoGenerator(RemoteServer):
         self.report_progress(0.9, "Projecting cubemap…")
         return {"image": pano_image, "faces": self._to_cubemap(pano_image)}
 
+    def _fill(self, pano: Image.Image, mask: Image.Image, caption: str, seed: int) -> dict:
+        """Repaint the masked part of an existing equirectangular panorama (mask white =
+        repaint), conditioned on the rest of it, at the panorama's own size."""
+        w, h = pano.size
+        self.report_progress(0.1, "Filling panorama…")
+        out = gen_pano_fill_image(self.pano_model, image=pano.convert("RGB"), mask=mask.convert("L"),
+                                  prompt=caption, seed=seed, height=h, width=w)
+        out = out.resize((w, h))
+        m = np.array(mask.convert("L").resize((w, h)), dtype=np.float32)[..., None] / 255.0
+        blended = np.array(out, dtype=np.float32) * m + np.array(pano.convert("RGB"), dtype=np.float32) * (1.0 - m)
+        img = _enforce_wrap_continuity(Image.fromarray(blended.clip(0, 255).astype(np.uint8)))
+        return {"image": img, "faces": self._to_cubemap(img)}
+
     def perform(self, action: str, temp_path: Path, input: Any) -> Any:
+        if action == "fill":
+            try:
+                pano = input.get("image")
+                mask = input.get("mask")
+                if isinstance(pano, np.ndarray):
+                    pano = Image.fromarray(pano)
+                if isinstance(mask, np.ndarray):
+                    mask = Image.fromarray(mask)
+                return self._fill(pano, mask, input.get("caption", ""), int(input.get("seed", 0)))
+            except Exception:
+                traceback.print_exc()
+                raise
         if action == "pano":
             try:
                 input_image = input.get("image")

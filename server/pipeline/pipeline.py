@@ -23,6 +23,8 @@ from huggingface_hub import snapshot_download
 from pipeline.segmentation.segmentation import SegmentationStage
 from pipeline.segmentation.video_object_extraction import VideoObjectExtractionStage
 from pipeline.supersampling.supersampling import SupersamplingStage
+from pipeline.panorama.panorama_detail import PanoramaDetailStage
+from pipeline.panorama.panorama_behind import PanoramaBehindStage
 from pipeline.depth.depth import DepthStage
 from pipeline.panorama.panorama import PanoramaStage
 from pipeline.panorama.panorama_to_cubemap import PanoramaToCubemapStage
@@ -32,6 +34,7 @@ from pipeline.captioning.captioning import CaptioningStage
 from pipeline.scene_plan.scene_plan import ScenePlanStage
 from pipeline.species.species_assets import SpeciesAssetsStage
 from pipeline.structures.structure_placeholders import StructurePlaceholdersStage
+from pipeline.urban.urban_riverbank import UrbanRiverbankStage
 from pipeline.lighting.exposure_fit import ExposureFitStage
 from pipeline.scene_edits.scene_edits import SceneEditsStage
 from pipeline.inventory_review.inventory_review import InventoryReviewStage
@@ -355,6 +358,7 @@ STAGE_REGISTRY: dict[str, type[PipelineStage]] = {
     "ScenePlanStage": ScenePlanStage,
     "SpeciesAssetsStage": SpeciesAssetsStage,
     "StructurePlaceholdersStage": StructurePlaceholdersStage,
+    "UrbanRiverbankStage": UrbanRiverbankStage,
     "ExposureFitStage": ExposureFitStage,
     "SceneEditsStage": SceneEditsStage,
     "InventoryReviewStage": InventoryReviewStage,
@@ -374,6 +378,8 @@ STAGE_REGISTRY: dict[str, type[PipelineStage]] = {
     "ObjectCompletionStage": ObjectCompletionStage,
     "SegmentationStage": SegmentationStage,
     "SupersamplingStage": SupersamplingStage,
+    "PanoramaDetailStage": PanoramaDetailStage,
+    "PanoramaBehindStage": PanoramaBehindStage,
     "SceneGenerationStage": SceneGenerationStage,
     "ForegroundInpainting": ForegroundInpainting,
     "PanoramaInpaintingStage": PanoramaInpaintingStage,

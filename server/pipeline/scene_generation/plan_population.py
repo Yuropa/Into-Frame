@@ -49,6 +49,9 @@ class SpeciesDrifts:
         self.wavelength_m = (float(wavelength_m[0]), float(wavelength_m[1]))
         self.waves = int(waves)
         self._params: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        # Per-species multipliers that keep each species' global share (set by
+        # relabel_population, used by every later draw: the foreground fill too).
+        self.calibration: dict[str, float] = {}
 
     def _of(self, name: str) -> tuple[np.ndarray, np.ndarray]:
         if name not in self._params:
@@ -68,7 +71,8 @@ class SpeciesDrifts:
         return math.exp(self.strength * s)
 
     def factors(self, species: list[dict], x: float, z: float) -> np.ndarray:
-        return np.array([self.factor(str(sp.get("name")), x, z) for sp in species], dtype=float)
+        return np.array([self.factor(str(sp.get("name")), x, z) * self.calibration.get(str(sp.get("name")), 1.0)
+                         for sp in species], dtype=float)
 
 
 def zone_factor(where: Optional[str], bearing_frac: float, dist_m: float, near_m: float, off_zone: float = 0.25) -> float:
@@ -134,13 +138,35 @@ def relabel_population(
     for sp, wt in zip(usable, weights):
         summary["species"][sp.get("name")] = {"weight": float(wt), "where": sp.get("where"), "bucket": species_bucket[sp["name"]]}
     out: dict[int, dict] = {}
-    for idx, meta in painted:
-        summary["before"][meta.get("bucket")] = summary["before"].get(meta.get("bucket"), 0) + 1
+    # Each instance's weights by density and where, and the drift fields' factors there.
+    base = np.zeros((len(painted), len(usable)))
+    drift = np.ones((len(painted), len(usable)))
+    for i, (idx, meta) in enumerate(painted):
         wp = meta.get("world_position") or [0.0, 0.0, 0.0]
         bf, dist = bearing_frac_of(float(wp[0]), float(wp[2]))
-        p = weights * np.array([zone_factor(sp.get("where"), bf, dist, near_m, off_zone) for sp in usable])
+        base[i] = weights * np.array([zone_factor(sp.get("where"), bf, dist, near_m, off_zone) for sp in usable])
         if drifts is not None:
-            p = p * drifts.factors(usable, float(wp[0]), float(wp[2]))
+            drift[i] = drifts.factors(usable, float(wp[0]), float(wp[2]))
+    calib = np.ones(len(usable))
+    if drifts is not None and drifts.strength > 0.0:
+        # The drifts make patches, not a different meadow: per-species multipliers fitted
+        # so each species' expected share with the drifts is its share without them. A
+        # strong drift otherwise hands a light species its crests outright (Rainier at
+        # 2.0: paintbrush 1736 -> 1356, the lousewort and the seed heads up by half).
+        rows = base.sum(axis=1, keepdims=True)
+        ok = rows[:, 0] > 0
+        want = (base[ok] / rows[ok]).sum(axis=0)
+        for _ in range(30):
+            q = base[ok] * drift[ok] * calib
+            have = (q / np.maximum(q.sum(axis=1, keepdims=True), 1e-12)).sum(axis=0)
+            calib *= np.where(have > 0, want / np.maximum(have, 1e-12), 1.0)
+            calib /= calib.max()
+        summary["drift_calibration"] = {sp.get("name"): round(float(c), 3) for sp, c in zip(usable, calib)}
+        drifts.calibration = {str(sp.get("name")): float(c) for sp, c in zip(usable, calib)}
+    for i, (idx, meta) in enumerate(painted):
+        summary["before"][meta.get("bucket")] = summary["before"].get(meta.get("bucket"), 0) + 1
+        wp = meta.get("world_position") or [0.0, 0.0, 0.0]
+        p = base[i] * drift[i] * calib
         if p.sum() <= 0:
             continue
         k = int(rng.choice(len(usable), p=p / p.sum()))
@@ -194,6 +220,7 @@ def fill_population(
     min_spacing: float = 0.25,
     off_zone: float = 0.25,
     drifts: Optional[SpeciesDrifts] = None,
+    clumps: Optional[SpeciesDrifts] = None,
 ) -> tuple[list[dict], dict]:
     """Instances that bring the foreground up to the plan's density.
 
@@ -238,7 +265,9 @@ def fill_population(
     n_fill = int(max(0.0, round(dens.sum() * area - inside)))
     out: list[dict] = []
     tries = 0
-    while len(out) < n_fill and tries < 20 * max(n_fill, 1):
+    # The clump field rejects most samples in its troughs: more tries to reach the count.
+    max_tries = (60 if clumps is not None and clumps.strength > 0.0 else 20) * max(n_fill, 1)
+    while len(out) < n_fill and tries < max_tries:
         tries += 1
         r = math.sqrt(rng.uniform(min_r ** 2, near_m ** 2))
         a = rng.uniform(0.0, 2.0 * math.pi)
@@ -248,6 +277,14 @@ def fill_population(
             continue
         if ok_ground is not None and not ok_ground(x, z):
             continue
+        if clumps is not None and clumps.strength > 0.0:
+            # Clumps and clearings: a sample is kept by a smooth density field (a crest
+            # keeps all, a trough a few), so the carpet comes in drifts of plants with
+            # thinner ground between, not one even spread (the ring judge, r5: "a
+            # planted crop").
+            keep = clumps.factor("__density__", x, z) / math.exp(1.5 * clumps.strength)
+            if rng.uniform() > min(1.0, keep):
+                continue
         p = dens * np.array([zone_factor(sp.get("where"), bf, d, near_m, off_zone) for sp in usable])
         if drifts is not None:
             p = p * drifts.factors(usable, x, z)

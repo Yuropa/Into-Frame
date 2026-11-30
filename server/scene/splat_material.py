@@ -108,6 +108,10 @@ class SplatMaterial:
         self.macro = macro
         self.macro_strength = float(macro_strength)
         self.macro_mean = tuple(float(v) for v in macro_mean) if macro_mean else None
+        # The material of the terrain's steep faces (quay walls, cliffs), a seamless RGB tile the
+        # renderers map from the side (render-scene's wall mesh), in its own colour (the
+        # renderer gives it the photographed walls' tint). None -> a procedural wall.
+        self.wall_tile: "PILImage.Image | None" = None
 
     @property
     def layer_count(self) -> int:
@@ -258,6 +262,8 @@ class SplatMaterial:
             data["macro"] = _b64(self.macro)
             data["macro_strength"] = self.macro_strength
             data["macro_mean"] = list(self.macro_mean or (0.5, 0.5, 0.5))
+        if self.wall_tile is not None:
+            data["wall"] = _b64(self.wall_tile)
         return data
 
     @classmethod
@@ -280,11 +286,13 @@ class SplatMaterial:
         ]
         blend_maps = [_from_b64(bm) for bm in data["blend_maps"]]
         macro = _from_b64(data["macro"]) if data.get("macro") else None
-        return cls(
+        out = cls(
             layers=layers, blend_maps=blend_maps, tile_size=data["tile_size"],
             macro=macro, macro_strength=data.get("macro_strength", 0.0),
             macro_mean=tuple(data["macro_mean"]) if data.get("macro_mean") else None,
         )
+        out.wall_tile = _from_b64(data["wall"]) if data.get("wall") else None
+        return out
 
     # ── Save / load ───────────────────────────────────────────────────────────
 
@@ -305,6 +313,10 @@ class SplatMaterial:
             self.macro.save(path / "macro.png")
         elif (path / "macro.png").exists():
             (path / "macro.png").unlink()
+        if self.wall_tile is not None:
+            self.wall_tile.save(path / "wall.png")
+        elif (path / "wall.png").exists():
+            (path / "wall.png").unlink()
         (path / "splat_material.json").write_text(json.dumps(manifest, indent=2))
         for i, bm in enumerate(self.blend_maps):
             bm.save(path / f"blend_map_{i}.png")
@@ -340,8 +352,10 @@ class SplatMaterial:
             if p.exists():
                 blend_maps.append(PILImage.open(p).copy())
         macro = PILImage.open(path / "macro.png").copy() if (path / "macro.png").exists() else None
-        return cls(
+        out = cls(
             layers=layers, blend_maps=blend_maps, tile_size=tile_size,
             macro=macro, macro_strength=manifest.get("macro_strength", 0.0),
             macro_mean=tuple(manifest["macro_mean"]) if manifest.get("macro_mean") else None,
         )
+        out.wall_tile = PILImage.open(path / "wall.png").copy() if (path / "wall.png").exists() else None
+        return out

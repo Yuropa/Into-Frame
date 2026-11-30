@@ -12,6 +12,7 @@ Shader "IntoFrame/Bundle/Water"
         [NoScaleOffset] _ConeTex ("Photographed cone patch", 2D) = "grey" {}
         _ConeRect ("Patch rect (u0, v0, u1, v1; v from the top)", Vector) = (0, 0, 1, 1)
         _ConeOn ("Patch on", Float) = 0
+        _IFShade ("Scene shade taken (lighting.glsl)", Float) = 0.5
     }
     SubShader
     {
@@ -27,9 +28,13 @@ Shader "IntoFrame/Bundle/Water"
             #pragma vertex Vert
             #pragma fragment Frag
             #pragma multi_compile_instancing
+            #pragma multi_compile _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE
+            #pragma multi_compile_fragment _ _SHADOWS_SOFT
 
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Shadows.hlsl"
             #include "BundleCommon.hlsl"
+            #include "LightingCommon.hlsl"
 
             TEXTURE2D(_BaseMap); SAMPLER(sampler_BaseMap);
             TEXTURE2D(_ConeTex); SAMPLER(sampler_ConeTex);
@@ -38,6 +43,7 @@ Shader "IntoFrame/Bundle/Water"
                 float  _IsSea;
                 float4 _ConeRect;
                 float  _ConeOn;
+                float  _IFShade;
             CBUFFER_END
 
             // The photographed water in linear RGB (an sRGB texture reads back linear). water.glsl
@@ -108,7 +114,15 @@ Shader "IntoFrame/Bundle/Water"
                 w.boatB = _IF_BoatB;
                 w.sun_l = _IF_SunDirGL.xyz;
                 w.sun_c = _IF_SunColourRaw.rgb;
+                w.sky_zen = _IF_SkyZen.rgb;
+                w.sky_hor = _IF_SkyHor.rgb;
                 float3 rgb = water_colour_s(w);
+                // A boat's (or a quay's) shadow on the water, as the viewer draws it (lighting.glsl).
+                float shadowLit = 1.0;
+            #if defined(_MAIN_LIGHT_SHADOWS) || defined(_MAIN_LIGHT_SHADOWS_CASCADE)
+                shadowLit = MainLightRealtimeShadow(TransformWorldToShadowCoord(i.positionWS));
+            #endif
+                rgb *= lerp(float3(1.0, 1.0, 1.0), if_light_mod(_IF_Tone.rgb, 1.0, 1.0, shadowLit, 0.0), _IFShade);
                 return half4(rgb * _IF_Exposure, 1.0);
             }
             ENDHLSL

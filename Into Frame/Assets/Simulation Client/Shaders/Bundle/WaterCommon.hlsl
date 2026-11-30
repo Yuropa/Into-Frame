@@ -25,7 +25,9 @@ float4x4 glsl_mat4(float s) { return float4x4(s, 0.0, 0.0, 0.0, 0.0, s, 0.0, 0.0
 // water_colour(). Everything is in the renderer's world frame (metres; y up).
 // Host interface (render-scene, the viewer and Unity's generated copy all keep to it): the one
 // entry point water_colour(...) below, its per-vertex inputs current (vec2), shore (float) and
-// swell (vec2), and its uniforms passed as arguments (time, wind, surf, the boats' mat4s, sun).
+// swell (vec2), and its uniforms passed as arguments (time, wind, surf, the boats' mat4s, sun, and
+// the sky's colour at the zenith and at the horizon, linear RGB: manifest.light.skyZenith /
+// skyHorizon, scene_light.sky_colours).
 //
 // The photograph's broad shapes stay where they are -- its reflections, its foam and its
 // colour belong to places in the world -- while its fine ripples are carried along the
@@ -139,14 +141,21 @@ void wa_wakes(float2 p, float t, float4x4 A, float4x4 B, inout float2 slope, ino
 
 float wa_lum(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
 
+// The sky seen along d: its gradient from the horizon to the zenith.
+float3 wa_sky(float3 d, float3 zen, float3 hor) { return lerp(hor, zen, sqrt(clamp(d.y, 0.0, 1.0))); }
+
+// Schlick's Fresnel for water (F0 0.02) at the cosine c between the normal and the eye.
+float wa_fresnel(float c) { return 0.02 + 0.98 * pow(1.0 - clamp(c, 0.0, 1.0), 5.0); }
+
 // The water's colour (linear RGB) at world position wpos, seen from campos.
 // vel: the current (m/s, world xz; at sea the swell's heading at a slow drift);
 // shore: metres to the nearest dry ground; swell = (the time a front takes to get here from
 // open water (s), how much the swell breaks here: 1 in the coast's surf zone, 0 offshore);
 // sea: 0/1; wind = (dir x, dir z, speed m/s, -); surf = (front speed m/s, period s);
-// sun_l: toward the sun; sun_c: its colour.
+// sun_l: toward the sun; sun_c: its colour; sky_zen, sky_hor: the sky's colour overhead and at the
+// horizon (linear).
 float3 water_colour(float2 uv, float3 wpos, float3 campos, float2 vel, float shore, float2 swell, float sea, float t,
-                  float4 wind, float2 surf, float4x4 boatA, float4x4 boatB, float3 sun_l, float3 sun_c) {
+                  float4 wind, float2 surf, float4x4 boatA, float4x4 boatB, float3 sun_l, float3 sun_c, float3 sky_zen, float3 sky_hor) {
     float2 p = wpos.xz;
     float3 v = normalize(campos - wpos);
     float dist = length(campos - wpos);
@@ -215,12 +224,15 @@ float3 water_colour(float2 uv, float3 wpos, float3 campos, float2 vel, float sho
     float3 hp = (h0 * wb + h1 * (1.0 - wb)) / sqrt(wb * wb + (1.0 - wb) * (1.0 - wb));
     float3 photo = low + hp;
     float3 base = (low + hp * hp_keep) * retime;
-    float grazing = 1.0 - clamp(v.y, 0.0, 1.0);
-    float2 vxz = normalize(v.xz + ((float2)(1e-6)));
-    float tilt = dot(slope, vxz);
-    base *= clamp(1.0 - tilt * (0.8 + 1.2 * grazing), 0.6, 1.5);
+    // A tilted facet reflects another part of the sky than the photograph's level water shows
+    // there: the change is added (Fresnel-weighted, the sky's gradient from the horizon to the
+    // zenith) -- turned toward the eye it shows the darker sky overhead and less of it, turned
+    // away the bright horizon at a grazing angle.
     float3 n = normalize(float3(-slope.x, 1.0, -slope.y));
     float3 r = reflect(-v, n);
+    float3 r0 = reflect(-v, float3(0.0, 1.0, 0.0));
+    base += 0.8 * (wa_fresnel(dot(n, v)) * wa_sky(r, sky_zen, sky_hor) - wa_fresnel(v.y) * wa_sky(r0, sky_zen, sky_hor));
+    base = max(base, ((float3)(0.0)));
     float glint = pow(max(dot(r, sun_l), 0.0), 350.0) * smoothstep(0.25, 0.75, wa_lum(low)) * smoothstep(400.0, 30.0, dist);
     base += sun_c * glint * 1.2;
     float3 foam_c = clamp(lerp(((float3)(wa_lum(low))), low, 0.35) * 2.2 + 0.08, 0.0, 1.0);
@@ -245,7 +257,9 @@ struct WaterColourArgs {
     float4x4 boatB;
     float3 sun_l;
     float3 sun_c;
+    float3 sky_zen;
+    float3 sky_hor;
 };
-float3 water_colour_s(WaterColourArgs a) { return water_colour(a.uv, a.wpos, a.campos, a.vel, a.shore, a.swell, a.sea, a.t, a.wind, a.surf, a.boatA, a.boatB, a.sun_l, a.sun_c); }
+float3 water_colour_s(WaterColourArgs a) { return water_colour(a.uv, a.wpos, a.campos, a.vel, a.shore, a.swell, a.sea, a.t, a.wind, a.surf, a.boatA, a.boatB, a.sun_l, a.sun_c, a.sky_zen, a.sky_hor); }
 
 #endif // INTOFRAME_WATER_COMMON

@@ -145,6 +145,7 @@ class Builder:
         self.face_smooth = []     # the face is part of a rounded surface
         self.parts = {}           # atlas parts: name -> {"uv": [...], "aspect": w/h}
         self.soft = set()         # vertices (leaf tips) free to overshoot the drawn width
+        self.vnormal = {}         # vertex -> shading normal (a crown's leaf cards are lit as the crown)
 
     def pick(self, part):
         return self.rng.choice(self.swatches[part])
@@ -174,6 +175,22 @@ class Builder:
         b = self.add_verts(c)
         self.add_face((b, b + 1, b + 2, b + 3), rect=info["uv"])
         return b
+
+    def facing_card(self, centre, normal, up, length, width, name, bent=None):
+        """A card of the atlas part `name` centred at `centre`, its face toward `normal`
+        (front face out of the crown), its picture's top along `up` projected onto that
+        face. `bent`: the shading normal its corners carry (the crown's, so the leaves
+        are lit as one rounded mass, not as a pile of flat cards)."""
+        n = v_norm(normal)
+        u = v_sub(up, v_mul(n, up[0] * n[0] + up[1] * n[1] + up[2] * n[2]))
+        u = v_norm(u) if v_len(u) > 1e-6 else frame(n)[0]
+        side = v_norm(v_cross(u, n))
+        base = v_add(centre, v_mul(u, -0.5 * length))
+        v0 = self.card_part(base, u, side, length, name, width=width)
+        if bent is not None:
+            for i in range(v0, v0 + 4):
+                self.vnormal[i] = v_norm(bent)
+        return v0
 
     def leaf_part(self, base, direction, length, name, min_aspect=0.3):
         """A leaf card lying across its direction (the plane of the leaf holds
@@ -486,9 +503,13 @@ def form_seedhead(b, spec, rng, h, w):
 def form_conifer(b, spec, rng, h, w):
     trunk_r = max(0.04, h * 0.012)
     segs = 8
-    pts = [(0.0, 0.0, h * i / 10) for i in range(11)]
+    # Each variant its own habit: a little narrower or fuller, some with the lower
+    # whorls shed, the leader not quite plumb (the ring judge, r5: "cloned firs").
+    w = w * rng.uniform(0.82, 1.2)
+    bend = (rng.uniform(-0.015, 0.015) * h, rng.uniform(-0.015, 0.015) * h)
+    pts = [(bend[0] * (i / 10) ** 2, bend[1] * (i / 10) ** 2, h * i / 10) for i in range(11)]
     b.polyline_tube(pts, trunk_r, trunk_r * 0.12, "stem", segs=segs)
-    base_h = h * rng.uniform(0.06, 0.12)
+    base_h = h * (rng.uniform(0.16, 0.3) if rng.random() < 0.3 else rng.uniform(0.05, 0.12))
     spacing = max(0.25, h / rng.uniform(24, 32))
     z = base_h
     whorl = 0
@@ -512,7 +533,7 @@ def form_conifer(b, spec, rng, h, w):
                 zb = min(h * 0.985, z + rng.uniform(-0.5, 0.5) * spacing)
                 droop = -rng.uniform(0.18, 0.5) * (1.0 - 0.6 * f)
             d = v_norm((math.cos(a), math.sin(a), droop))
-            root = (0.0, 0.0, zb)
+            root = (bend[0] * (zb / h) ** 2, bend[1] * (zb / h) ** 2, zb)
             tip = v_add(root, v_mul(d, reach))
             tip = (tip[0], tip[1], tip[2] - 0.15 * reach * (1 - f))
             mid = v_mul(v_add(root, tip), 0.5)
@@ -551,7 +572,7 @@ def form_conifer(b, spec, rng, h, w):
         whorl += 1
     # Leader.
     if b.has_part("spray"):
-        b.crossed_part((0, 0, h * 0.9), (0, 0, 1), h * 0.1, "spray", planes=2, roll=rng.uniform(0, math.pi))
+        b.crossed_part((bend[0] * 0.81, bend[1] * 0.81, h * 0.9), (0, 0, 1), h * 0.1, "spray", planes=2, roll=rng.uniform(0, math.pi))
         return
     b.strip([(0, 0, h * 0.93), (0, 0, h)], [0.04 * w / 3.0, 0.005], (1.0, 0.0, 0.0), "foliage")
     b.strip([(0, 0, h * 0.93), (0, 0, h)], [0.04 * w / 3.0, 0.005], (0.0, 1.0, 0.0), "foliage")
@@ -661,30 +682,103 @@ def _spray_pair(b, rng, base, d, length, name, min_aspect, max_aspect=2.0):
 
 
 def form_broadleaf(b, spec, rng, h, w):
-    """A broadleaf tree with a rounded crown (a plane, an oak, a lime): a clear bole,
-    scaffold limbs, and the crown's shell filled with leaf sprays that point out of
-    it. The sprays are cards of the painted branch tip; without an atlas, facets."""
-    # The crown is the upper two thirds: on a bole of a third and a shell that began at
-    # its own waist, the leaves started at half height and the tree read as a lollipop.
-    bole = h * rng.uniform(0.2, 0.3)
-    spray_len = 0.2 * h
-    # The sprays stand half their length out of the shell: the shell is drawn inside
-    # the plant's width by that much, so the built tree is not squeezed to fit.
-    rx = max(0.3 * w, 0.5 * w - 0.45 * spray_len)
-    rz = max(0.2 * h, 0.5 * (h - bole) - 0.3 * spray_len)
-    cz = bole + 0.5 * (h - bole)
-    _tree_frame(b, rng, h, bole, cz, rx, rz, arch=0.1)
-    if b.has_part("spray"):
-        for i in range(200):
-            p, n = _crown_point(rng, cz, rx, rz, lo=-0.9, hi=1.0, r_lo=0.5, r_hi=0.95)
-            d = v_norm(v_add(n, (rng.gauss(0, 0.35), rng.gauss(0, 0.35), 0.25 + rng.gauss(0, 0.25))))
-            length = spray_len * rng.uniform(0.8, 1.2)
-            _spray_pair(b, rng, v_add(p, v_mul(d, -0.55 * length)), d, length, "spray", 0.75)
+    """A broadleaf tree (a plane, an oak, a lime): a clear bole, scaffold limbs, and a
+    crown of several leaf masses at the limbs' ends with sky between them, each mass a
+    shell of leaf sprays facing out of it. One ellipsoid shell of sprays standing along
+    its normals was a lollipop, and from the front its sprays were edge-on dark spikes
+    (the ring judge, r5: "lollipop spheres", "wireframe cards"). Without an atlas, facets."""
+    bole = h * rng.uniform(0.22, 0.3)
+    RX = 0.5 * w
+    RZ = 0.5 * (h - bole)
+    cz = bole + RZ
+    if not b.has_part("spray"):
+        _tree_frame(b, rng, h, bole, cz, 0.8 * RX, 0.8 * RZ, arch=0.1)
+        for i in range(70):
+            p, _ = _crown_point(rng, cz, 0.8 * RX, 0.8 * RZ, lo=-0.9, hi=1.0, r_lo=0.45, r_hi=1.0)
+            r = 0.2 * h * rng.uniform(0.55, 0.9)
+            b.blob(p, (r, r, 0.75 * r), "foliage", segs=5, rings=3)
         return
-    for i in range(70):
-        p, _ = _crown_point(rng, cz, rx, rz, lo=-0.9, hi=1.0, r_lo=0.45, r_hi=1.0)
-        r = spray_len * rng.uniform(0.55, 0.9)
-        b.blob(p, (r, r, 0.75 * r), "foliage", segs=5, rings=3)
+    # The leaf masses: one leads the top, the rest round the crown, more of them high
+    # and outside than low and in; each reaches the crown's outline.
+    k = rng.randint(7, 10)
+    lobes = []
+    top_r = RX * rng.uniform(0.48, 0.58)
+    lobes.append(((rng.uniform(-0.12, 0.12) * RX, rng.uniform(-0.12, 0.12) * RX, cz + RZ - top_r * 0.8), top_r))
+    a0 = rng.uniform(0, 2 * math.pi)
+    for i in range(k - 1):
+        a = a0 + 2 * math.pi * i / (k - 1) + rng.uniform(-0.35, 0.35)
+        cv = rng.uniform(-0.6, 0.7)
+        rl = RX * rng.uniform(0.42, 0.58)
+        sv = math.sqrt(max(0.0, 1.0 - cv * cv))
+        # The mass's outer edge on the crown's outline, give or take a little.
+        reach = rng.uniform(0.92, 1.08)
+        c = ((RX * reach - rl * 0.8) * sv * math.cos(a), (RX * reach - rl * 0.8) * sv * math.sin(a),
+             cz + (RZ * reach - rl * 0.8) * cv)
+        lobes.append((c, rl))
+    # The wood: a trunk that forks into the crown, a limb to every mass.
+    trunk_r = max(0.06, h * 0.026)
+    top_z = bole + (h - bole) * 0.38
+    lean = (rng.uniform(-0.025, 0.025) * h, rng.uniform(-0.025, 0.025) * h)
+    pts = []
+    for i in range(6):
+        f = i / 5
+        wob = 0.012 * h * math.sin(f * math.pi)
+        pts.append((lean[0] * f + rng.uniform(-wob, wob), lean[1] * f + rng.uniform(-wob, wob), top_z * f))
+    b.polyline_tube(pts, trunk_r, trunk_r * 0.45, "stem", segs=8)
+    for j, (c, rl) in enumerate(lobes):
+        root = _along(pts, rng.uniform(0.78, 1.0) if j == 0 else rng.uniform(0.7, 1.0))
+        tip = _lerp(root, c, 0.85)
+        mid = _lerp(root, tip, 0.5)
+        mid = (mid[0], mid[1], mid[2] + 0.12 * v_len(v_sub(tip, root)))
+        r0 = trunk_r * rng.uniform(0.38, 0.5)
+        b.polyline_tube([root, mid, tip], r0, r0 * 0.25, "stem", segs=5)
+        for s_ in range(2):
+            sp = _along([root, mid, tip], rng.uniform(0.45, 0.85))
+            d = v_norm((rng.gauss(0, 1), rng.gauss(0, 1), rng.uniform(0.1, 0.8)))
+            b.tube(sp, v_add(sp, v_mul(d, rl * rng.uniform(0.5, 0.9))), r0 * 0.35, r0 * 0.08, "stem", segs=4)
+    # The leaves: sprays on each mass's shell facing out of it, as many as its share of
+    # the crown's surface; a spray buried inside a neighbouring mass is never seen.
+    total = _density_count(spec, 460, 380, 280)
+    area = sum(rl * rl for _, rl in lobes)
+    spray_len = 0.18 * h
+    crown_c = (0.0, 0.0, cz)
+    for c, rl in lobes:
+        n_l = max(12, int(round(total * rl * rl / area)))
+        out_dir = v_norm(v_sub(c, crown_c)) if v_len(v_sub(c, crown_c)) > 1e-6 else (0.0, 0.0, 1.0)
+        placed = 0
+        tries = 0
+        while placed < n_l and tries < n_l * 6:
+            tries += 1
+            u = v_norm((rng.gauss(0, 1), rng.gauss(0, 1), rng.gauss(0.25, 1)))
+            # Fewer on the side facing into the crown: hidden there.
+            if u[0] * out_dir[0] + u[1] * out_dir[1] + u[2] * out_dir[2] < -0.25 and rng.random() < 0.7:
+                continue
+            p = v_add(c, v_mul(u, rl * rng.uniform(0.72, 1.0)))
+            if any(v_len(v_sub(p, c2)) < 0.78 * r2 for c2, r2 in lobes if c2 is not c):
+                continue
+            radial = v_norm(v_sub(p, crown_c))
+            bent = v_norm(v_add(v_mul(u, 0.55), v_mul(radial, 0.45)))
+            nrm = v_norm(v_add(u, (rng.gauss(0, 0.25), rng.gauss(0, 0.25), rng.gauss(0, 0.25))))
+            # No card lies flat: the crown is seen from the ground, nearly level, and a
+            # card facing the sky is a dark edge-on spike along the crown's top.
+            hz = math.hypot(nrm[0], nrm[1])
+            if abs(nrm[2]) > 0.5 or hz < 1e-3:
+                bearing = math.atan2(nrm[1], nrm[0]) if hz > 1e-3 else rng.uniform(0, 2 * math.pi)
+                nrm = (0.866 * math.cos(bearing), 0.866 * math.sin(bearing), math.copysign(0.5, nrm[2]))
+            up = v_norm((rng.gauss(0, 0.5), rng.gauss(0, 0.5), 1.0))
+            length = spray_len * rng.uniform(0.75, 1.2)
+            width = max(length * float(b.parts["spray"].get("aspect") or 0.6), 0.75 * length)
+            b.facing_card(p, nrm, up, length, width, "spray", bent=bent)
+            placed += 1
+        # A few inside the mass close the holes the shell leaves against the sky.
+        for i in range(max(3, n_l // 8)):
+            u = v_norm((rng.gauss(0, 1), rng.gauss(0, 1), rng.gauss(0, 1)))
+            p = v_add(c, v_mul(u, rl * rng.uniform(0.3, 0.6)))
+            length = spray_len * rng.uniform(0.9, 1.3)
+            width = max(length * float(b.parts["spray"].get("aspect") or 0.6), 0.75 * length)
+            hz = math.hypot(u[0], u[1]) or 1.0
+            b.facing_card(p, (u[0] / hz, u[1] / hz, 0.3 * u[2]), (0.0, 0.0, 1.0), length, width, "spray",
+                          bent=v_norm(v_sub(p, crown_c)))
 
 
 def form_weeping(b, spec, rng, h, w):
@@ -802,6 +896,19 @@ def make_object(name, b, png_path):
                 uv[li].uv = (own[corner][0], 1.0 - own[corner][1])
             else:
                 uv[li].uv = rect_uv(rect, corner) if rect is not None else swatch_uv(k, corner)
+    if b.vnormal:
+        # The crown's shading normals on its leaf cards; every other vertex keeps its
+        # own (its faces' average, smooth or flat as the face says).
+        mesh.update()
+        normals = []
+        for poly in mesh.polygons:
+            for li in poly.loop_indices:
+                vi = mesh.loops[li].vertex_index
+                normals.append(tuple(b.vnormal[vi]) if vi in b.vnormal else tuple(mesh.corner_normals[li].vector))
+        for poly in mesh.polygons:
+            if any(mesh.loops[li].vertex_index in b.vnormal for li in poly.loop_indices):
+                poly.use_smooth = True
+        mesh.normals_split_custom_set(normals)
     img = bpy.data.images.load(png_path)
     mat = bpy.data.materials.new(name + "_mat")
     mat.use_nodes = True
@@ -876,6 +983,18 @@ def atlas_with_palette(atlas_path, pixels, sp, out_path, tint=None):
         if tint is not None:
             px = arr.reshape(-1, 4)
             px[:, :3] = np.clip(px[:, :3] * np.asarray(tint, dtype=np.float32), 0.0, 1.0)
+        for part, gain in (sp.get("part_gain") or {}).items():
+            # A part painted paler than the photograph's own (the meadow's leaves came
+            # back at L 55-68 against the photo's 33): darkened inside its rect only, so
+            # the bloom keeps its colour.
+            rect = (sp.get("parts") or {}).get(part, {}).get("uv")
+            if not rect:
+                continue
+            u0, v0, u1, v1 = rect
+            img4 = arr.reshape(h, w, 4)
+            r0, r1 = h - int(round(v1 * h)), h - int(round(v0 * h))     # Blender rows run bottom-up
+            c0, c1 = int(round(u0 * w)), int(round(u1 * w))
+            img4[r0:r1, c0:c1, :3] *= float(gain)
         buf = arr.tolist()
         ox, oy = ATLAS["origin"]
         scale = ATLAS["px"] / TEX

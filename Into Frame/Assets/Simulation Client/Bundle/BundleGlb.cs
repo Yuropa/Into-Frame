@@ -190,6 +190,26 @@ public class BundleGlb
             mesh.SetUVs(2, uv2);
         }
 
+        // The scene light baked per vertex (FORMAT "_LIGHT": sun seen, sky seen, photo), in UV3,
+        // where Bundle/Surface.shader reads it (lighting.glsl).
+        if (attrs.ContainsKey("_LIGHT"))
+        {
+            var lt = ReadFloats(BundleJson.I(attrs, "_LIGHT", -1), 3, label);
+            var uv3 = new Vector3[n];
+            for (int k = 0; k < n; k++) uv3[k] = new Vector3(lt[3 * k], lt[3 * k + 1], lt[3 * k + 2]);
+            mesh.SetUVs(3, uv3);
+        }
+
+        // The terrain detail's layer weights (FORMAT "_DETAILW"), in UV4, where
+        // Bundle/Surface.shader reads them (terrain.glsl).
+        if (attrs.ContainsKey("_DETAILW"))
+        {
+            var dw = ReadFloats(BundleJson.I(attrs, "_DETAILW", -1), 4, label);   // VEC4 normalized bytes, w unused
+            var uv4 = new Vector3[n];
+            for (int k = 0; k < n; k++) uv4[k] = new Vector3(dw[4 * k], dw[4 * k + 1], dw[4 * k + 2]);
+            mesh.SetUVs(4, uv4);
+        }
+
         int[] idx;
         if (BundleJson.Has(prim, "indices")) idx = ReadIndices(BundleJson.I(prim, "indices", -1), label);
         else { idx = new int[n]; for (int k = 0; k < n; k++) idx[k] = k; }

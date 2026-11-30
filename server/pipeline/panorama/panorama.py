@@ -23,7 +23,8 @@ class PanoramaConfiguration(PipelineStageConfiguration):
 
     generator_type: one of CUBEDIFF, DREAMCUBE, FLUX (default), WORLDGEN.
     WORLDGEN extends the input image into a full panorama using WorldGen's depth model and
-    FLUX.1-Fill LoRA — no text prompt is used.
+    FLUX.1-Fill LoRA. Its prompt is written from the Scene Plan (place, vantage, what lies
+    behind the viewer; pipeline/panorama/plan_prompt.py) when prompt_from_plan is on, else empty.
     """
 
     def __init__(
@@ -38,8 +39,18 @@ class PanoramaConfiguration(PipelineStageConfiguration):
         level_horizon: bool = True,
         level_horizon_min_deg: float = 1.0,
         level_horizon_min_columns: float = 0.3,
+        prompt_from_plan: bool = False,
+        prompt_candidates: int = 3,
+        prompt_max_sky_score: float = 1.6,
     ):
         super().__init__(name, device, torch_dtype, log, keys, seed=seed)
+        # With an empty prompt WorldGen fills the unseen sphere with more of what the
+        # photograph shows (Shark Fin: a clifftop view of a cove became a cove all the way
+        # round, the viewer on a knoll in a walled sand pit). The plan says where the camera
+        # stands and what lies behind it.
+        self.prompt_from_plan = bool(prompt_from_plan)
+        self.prompt_candidates = int(prompt_candidates)
+        self.prompt_max_sky_score = float(prompt_max_sky_score)
         self.generator_type = PanoramaGeneratorType[generator_type]
         # Level the panorama to the photographed sea horizon (util.equirect_rotate):
         # the generator embeds the photo with its centre on the horizon row whatever
@@ -90,6 +101,35 @@ class PanoramaStage(PipelineStage):
             SemanticKey.INTRINSICS: ContextKey.INTRINSICS
         })
 
+    def _prompted_worldgen(self, input_image, depth_gray, fov, caption, pano_task):
+        """WorldGen with the plan's prompt, checked: up to prompt_candidates seeds, the first
+        whose band above the horizon (outside the photo) reads as sky (plan_prompt.
+        sky_band_score <= prompt_max_sky_score) is kept; if none does, the empty prompt's
+        panorama is (a prompt naming wide inland fields can paint them upside down over the
+        upper sphere)."""
+        import math
+        import numpy as np
+        from pipeline.panorama.plan_prompt import sky_band_score
+        from pipeline.panorama.placement import placement_fov_deg
+        rgb = input_image.rgb()
+        h_fov = placement_fov_deg(float(fov)) if fov else 60.0
+        w, h = rgb.size if hasattr(rgb, "size") and not isinstance(rgb, np.ndarray) else (rgb.shape[1], rgb.shape[0])
+        v_fov = math.degrees(2.0 * math.atan(math.tan(math.radians(h_fov) / 2.0) * h / max(w, 1)))
+        for i in range(max(1, int(self.config.prompt_candidates))):
+            seed = int(self.seed) + i
+            pano = self._pano.pano(rgb, depth_gray, self.temp, fov, caption, seed=seed,
+                                   on_progress=self.make_progress_callback(pano_task))
+            score = sky_band_score(np.asarray(pano.panorama.rgb()), h_fov, v_fov, 0.0)
+            self.log_info(f"WorldGen candidate {i} (seed {seed}): sky band score {score:.2f} "
+                          f"(keep at <= {self.config.prompt_max_sky_score:.2f})")
+            if self.temp is not None:
+                pano.panorama.rgb().save(self.temp / f"worldgen_candidate_{i}.jpg") if hasattr(pano.panorama.rgb(), "save") else None
+            if score <= self.config.prompt_max_sky_score:
+                return pano
+        self.log_warning("No prompted WorldGen candidate kept a clean sky; falling back to the empty prompt")
+        return self._pano.pano(rgb, depth_gray, self.temp, fov, "", seed=self.seed,
+                               on_progress=self.make_progress_callback(pano_task))
+
     def run(self, context: PipelineContext) -> PipelineContext:
         pano_task = self.create_progress(2, "Panorama…")
 
@@ -108,13 +148,20 @@ class PanoramaStage(PipelineStage):
         if input_image is not None:
             if generator_type == PanoramaGeneratorType.WORLDGEN:
                 full_caption = ""
+                if self.config.prompt_from_plan:
+                    from pipeline.panorama.plan_prompt import panorama_prompt
+                    full_caption = panorama_prompt(context.input_object(ContextKey.SCENE_PLAN))
+                    self.log_info(f"WorldGen prompt from the Scene Plan: {full_caption or '(no plan: empty)'}")
             else:
                 full_caption = "360 view. seamless. outdoor scene. clear in-focus. smooth background. open air. 360 degree panorama. no people." + caption
 
             fov = intrinsics.fov if intrinsics is not None else 0.0
             depth_gray = depth_image.gray() if depth_image is not None else None
 
-            pano = self._pano.pano(input_image.rgb(), depth_gray, self.temp, fov, full_caption, seed=self.seed, on_progress=self.make_progress_callback(pano_task))
+            if generator_type == PanoramaGeneratorType.WORLDGEN and full_caption:
+                pano = self._prompted_worldgen(input_image, depth_gray, fov, full_caption, pano_task)
+            else:
+                pano = self._pano.pano(input_image.rgb(), depth_gray, self.temp, fov, full_caption, seed=self.seed, on_progress=self.make_progress_callback(pano_task))
             panorama, cubemap = pano.panorama, pano.cubemap
             pitch = 0.0
             if self.config.level_horizon and intrinsics is not None:

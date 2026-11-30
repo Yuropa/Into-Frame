@@ -109,6 +109,7 @@ class SpeciesAssetsConfiguration(PipelineStageConfiguration):
         director_max_usd: float = 0.5,
         director_no_api: bool = False,
         director_refresh: bool = False,
+        leaf_max_over_photo_l: float | None = 10.0,
     ):
         super().__init__(name, device, torch_dtype, log, keys, seed=seed)
         self.blender_path = Path(os.path.expanduser(blender_path))
@@ -118,6 +119,8 @@ class SpeciesAssetsConfiguration(PipelineStageConfiguration):
         self.match_max_delta_e = float(match_max_delta_e)
         self.variants = max(1, int(variants))
         self.tree_variants = max(1, int(tree_variants))
+        # Painted flower leaves no lighter than the photo's foliage median L* plus this; None: off.
+        self.leaf_max_over_photo_l = None if leaf_max_over_photo_l is None else float(leaf_max_over_photo_l)
         self.timeout_s = int(timeout_s)
         self.min_evidence = str(min_evidence)
         # Textured parts (pipeline/species/atlas.py): FLUX paints each species' head,
@@ -403,6 +406,12 @@ class SpeciesAssetsStage(PipelineStage):
                           "spike": 0.15}.get(form, 0.45)
         foliage = bucket_pal["foliage"] or bucket_pal["stem"] or bucket_pal["bloom"][:1]
         stem = bucket_pal["stem"] or foliage
+        if form == "broadleaf":
+            # The builder's broadleaf is a crown of leaf masses (r6), not the one shell
+            # the cached meshes were built with.
+            crown = "lobed"
+        else:
+            crown = None
         if form in ("broadleaf", "weeping") and foliage:
             # A broadleaf tree shows its trunk, and the crop's "stem" pixels are the
             # crown's own shade (a near-black green): bark, as dark as the foliage is.
@@ -417,6 +426,8 @@ class SpeciesAssetsStage(PipelineStage):
             "bloom_rgb": bloom, "foliage_rgb": foliage, "stem_rgb": stem,
             "density": str(species.get("density") or "patchy"), "variants": int(variants), "seed": int(seed),
         }
+        if crown:
+            entry["crown"] = crown
         # The Species Director's reading of the photographed plant replaces the form's
         # ratios (keys present only then, so an undirected entry keeps its cache hash).
         if measured and form in ("spike", "raceme", "seedhead"):
@@ -446,6 +457,50 @@ class SpeciesAssetsStage(PipelineStage):
         if head and frac:
             head_w = frac * float(head.get("aspect") or 0.5) * entry["height_m"]
             entry["width_m"] = round(min(max(entry["width_m"], head_w), 0.35 * entry["height_m"]), 3)
+
+    def _leaf_gains(self, entries: list[dict], photo) -> None:
+        """A flower's painted leaves no paler than the photograph's foliage: the atlas
+        painter returned Rainier's meadow leaves at L* 55-68 where the photo's greens sit
+        at 33, and the meadow read as a pale crop (the ring judge, r5). The gain is
+        written to the entry (so the cached mesh is rebuilt) and applied by the builder
+        inside the leaf part's rect only."""
+        if photo is None or self.config.leaf_max_over_photo_l is None:
+            return
+        try:
+            arr = np.asarray(photo.convert("RGB"), dtype=np.float32) / 255.0
+            lab = skcolor.rgb2lab(arr[arr.shape[0] // 2:]).reshape(-1, 3)
+            hue = np.degrees(np.arctan2(lab[:, 2], lab[:, 1]))
+            green = (hue > 95) & (hue < 150) & (np.hypot(lab[:, 1], lab[:, 2]) > 8)
+            if green.sum() < 500:
+                return
+            target = float(np.median(lab[green, 0])) + float(self.config.leaf_max_over_photo_l)
+        except Exception as exc:
+            self.log_warning(f"leaf gain: photo foliage not measured ({exc})")
+            return
+        for entry in entries:
+            if entry.get("form") not in ("spike", "raceme", "seedhead") or not entry.get("atlas"):
+                continue
+            rect = (entry.get("parts") or {}).get("leaf", {}).get("uv")
+            if not rect:
+                continue
+            try:
+                im = np.asarray(PILImage.open(entry["atlas"]).convert("RGBA"), dtype=np.float32) / 255.0
+                H, W = im.shape[:2]
+                u0, v0, u1, v1 = rect
+                cut = im[int(v0 * H):int(v1 * H), int(u0 * W):int(u1 * W)]
+                m = cut[..., 3] > 0.5
+                if m.sum() < 50:
+                    continue
+                L = float(skcolor.rgb2lab(cut[..., :3][m][None])[0][:, 0].mean())
+            except Exception:
+                continue
+            if L <= target:
+                continue
+            y = lambda l: ((l + 16.0) / 116.0) ** 3
+            gain = float(np.clip(y(target) / y(L), 0.4, 1.0))
+            entry["part_gain"] = {"leaf": round(gain, 3)}
+            self.log_info(f"  {entry['id']}: painted leaves L* {L:.0f} over the photo's foliage +"
+                          f"{self.config.leaf_max_over_photo_l:.0f} ({target:.0f}); leaf gain {gain:.2f}")
 
     @staticmethod
     def _entry_hash(entry: dict) -> str:
@@ -677,6 +732,7 @@ class SpeciesAssetsStage(PipelineStage):
                         self.log_info(f"  {entry['id']}: no atlas; flat palette")
             finally:
                 gen.close()
+        self._leaf_gains(entries, photo)
         built = self._build(entries)
         for entry in entries:
             key = entry["id"]

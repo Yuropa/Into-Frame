@@ -637,6 +637,31 @@ stages:
                                  # the Region Map stage's ground gate reject 100% of cells, so the
                                  # entire top-down region map came back as a single OTHER class.
 
+  # What lies behind the viewer and real detail for the half the photo never saw
+  # (pipeline/panorama/panorama_behind.py, panorama_detail.py), on the terrain panorama
+  # after its depth is calibrated: Panorama Behind repaints the ground band behind
+  # (|lon| > 95 deg, below 15 deg) with WorldGen's fill model from the Scene Plan's
+  # plan.behind; Panorama Detail adds FLUX.1-dev img2img detail (above a 6 px low-pass,
+  # around the horizon, outside the photographed cone). Off until the round-6 rerun from
+  # Panorama Behind enables them: enabling them makes every later stage of a cached run dirty.
+  - name: Panorama Behind
+    stage: PanoramaBehindStage
+    enabled: false
+    keys:
+      input: panorama_terrain
+      output: panorama_terrain
+
+  - name: Panorama Detail
+    stage: PanoramaDetailStage
+    enabled: false
+    strength: 0.4
+    yaw_step_deg: 45.0
+    pitches_deg: [0.0]
+    lowest_lat_deg: -20.0
+    keys:
+      input: panorama_terrain
+      output: panorama_terrain
+
   - name: Height Map
     stage: HeightMapStage
     # Panorama depth is equirectangular (radial distances); use spherical unprojection.
@@ -1412,6 +1437,12 @@ stages:
     # ground is the starburst. "flux" restores generated tiles for every region.
     tile_source: patch
     patch_tile_types: [ground, terrain, road, trail, snow]
+    # Then every repeating tile is regenerated as a sharp material swatch (FLUX.1-dev with the
+    # seamless-texture LoRA, a prompt naming the region's material in this kind of place) in the
+    # cut tile's photographed colour, and a wall material is made for the steep faces
+    # (pipeline/terrain/material_tiles.py): the cut tiles were soft, and their cross-faded seams
+    # repeated as a checker across every bank. "photo" keeps the cut tiles.
+    material_tiles: generated
     # Sample tiled layers stochastically in the shader (hex grid of random offsets)
     # so a 4 m tile never visibly repeats and the cross-fade bands disappear.
     stochastic_tiling: true
@@ -2321,8 +2352,9 @@ stages:
     classes: [flower, tree]
     max_members: 12              # crops measured per bucket palette
     match_max_delta_e: 20        # a bucket further than this from every species keeps its card (shrub fragments matched lousewort at 29, pasqueflower heads matched paintbrush at 25)
-    variants: 3                  # procedural variants per flower bucket (Scene Generation spreads instances over them)
-    tree_variants: 2
+    variants: 4                  # procedural variants per flower bucket (Scene Generation spreads instances over them)
+    tree_variants: 3             # 2 read as clones down a row of planes (the ring judge, r5); each is ~0.5 MB in the bundle
+    leaf_max_over_photo_l: 10    # painted flower leaves no paler than the photo's foliage median L* + this
     timeout_s: 600
     min_evidence: visible
     # The Species Director (pipeline/species/species_director.py): one vision call reads each plan species'
@@ -2404,6 +2436,16 @@ stages:
     plan_population_fill: true
     plan_population_density_m2: {dense: 6.0, patchy: 1.5, sparse: 0.5}
     plan_population_margin_deg: 20.0
+    # Species patches: each species' weight is multiplied by exp(drift x a smooth field) of
+    # these wavelengths; 1.0 at 2.5-8 m still read as one even mix (the ring judge, r5).
+    # The drifts are calibrated to keep each species' global share (plan_population.py); at
+    # 1.6 a species' nearest neighbours are its own about twice as often as in an even mix.
+    plan_population_drift: 1.6
+    plan_population_drift_wavelength_m: [4.0, 14.0]
+    # Clumps and clearings in the foreground fill: kept by exp(clump x field) (0: even).
+    plan_population_clump: 0.9
+    # A plant's lean from upright (sd, degrees) for species and reconstruction meshes.
+    vegetation_lean_deg: {flower: 7.0, tree: 2.0, bush: 4.0, plant: 5.0}
     # A species mesh stays geometry down to this many screen px (min_mesh_angular_px
     # gates reconstructions): a 0.4 m flower is a mesh to ~15 m, a 1.4 m band fir to 25 m,
     # and the runtime LOD (species_lod_mesh_screen_fraction) takes over beyond.
@@ -2662,6 +2704,19 @@ stages:
     min_evidence: visible
     far_clip_fraction: 0.95
     bearing_match_deg: 20.0      # an already placed mesh of the class this close on bearing means it exists
+
+  # A city river's built banks outside the photograph (pipeline/urban/urban_riverbank.py):
+  # the banks tracked along the terrain, a quay section swept along each one the plan calls
+  # a quay (coping, cobbled lower quay, retaining wall and parapet, upper quay with a street
+  # tree row, a street wall of mansard blocks), lamps, benches and bollards, a ramp where the
+  # photographed cone begins, and the bridge deck when the plan puts the camera on a bridge.
+  # Off for scenes that are not a city river (plan place/terrain/water).
+  - name: Urban Riverbank
+    stage: UrbanRiverbankStage
+    enabled: true
+    generate_textures: true      # FLUX.1-dev + seamless LoRA stone, paving and zinc (cache/urban-materials); false: drawn
+    lower_quay_m: 14.0
+    upper_rise_m: 5.5            # without a bridge deck to set the street level
 
   - name: Material Maps
     stage: MaterialMapsStage

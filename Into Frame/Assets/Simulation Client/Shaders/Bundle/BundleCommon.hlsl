@@ -25,6 +25,11 @@ float4   _IF_SunColourRaw;  // light.sunColor as given (water.glsl's sun_c, as t
 float4   _IF_Surf;          // motion.water: waveSpeedMs, swellPeriodS
 float4x4 _IF_BoatA;         // row i = boat i underway: x, z, heading x, heading z (GL)
 float4x4 _IF_BoatB;         // row i = length, beam, speed, on
+float4   _IF_Tone;          // FORMAT light.shadowTone: the shade's colour factor (lighting.glsl), w unused
+float4   _IF_Haze;          // FORMAT light.haze: the air's colour (linear rgb), w its 1/e distance (m)
+float4   _IF_SkyZen;        // FORMAT light.skyZenith: the sky overhead (linear; water.glsl's reflection)
+float4   _IF_SkyHor;        // FORMAT light.skyHorizon: the sky at the horizon
+float4   _IF_LmRect;        // FORMAT light.lightMap.rect: x0, z0, 1/width, 1/depth (GL frame)
 
 float3 IF_ToGL(float3 worldPos)
 {

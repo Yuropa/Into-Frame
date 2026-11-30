@@ -103,6 +103,9 @@ class HeightMapConfiguration(PipelineStageConfiguration):
         standing_pedestal_clear_frame: bool = True,
         standing_pedestal_clear_margin_deg: float = 3.0,
         standing_pedestal_clear_feather_deg: float = 10.0,
+        standing_terrace_behind: bool = False,
+        standing_terrace_slope: float = 0.02,
+        standing_terrace_feather_m: float = 12.0,
         standing_ring_m: tuple[float, float] = (7.0, 10.0),
         near_drop_floor_m: float = 0.5,
         near_drop_slope: float = 0.05,
@@ -298,6 +301,16 @@ class HeightMapConfiguration(PipelineStageConfiguration):
         self.standing_pedestal_clear_frame = bool(standing_pedestal_clear_frame)
         self.standing_pedestal_clear_margin_deg = float(standing_pedestal_clear_margin_deg)
         self.standing_pedestal_clear_feather_deg = float(standing_pedestal_clear_feather_deg)
+        # The ground an elevated viewer stands on goes on behind them. The pedestal alone
+        # is a knoll: on Shark Fin a 19 m mound in a beach-level pit, its rim a hood round
+        # the viewer and the outpainted cove's cliffs walling the pit. Outside the
+        # photographed frame (past the pedestal's own feather) and away from water, the
+        # ground is held at least at standing height, falling standing_terrace_slope per
+        # metre, and handed back to the measured ground over standing_terrace_feather_m
+        # where the measured ground rises above it.
+        self.standing_terrace_behind = bool(standing_terrace_behind)
+        self.standing_terrace_slope = float(standing_terrace_slope)
+        self.standing_terrace_feather_m = float(standing_terrace_feather_m)
         self.standing_ring_m = (float(standing_ring_m[0]), float(standing_ring_m[1]))
         # The ground within near_drop_radius_m may not fall below the camera's own
         # ground by more than near_drop_floor_m + near_drop_slope x distance. The
@@ -721,6 +734,7 @@ class HeightMapStage(PipelineStage):
                 # bottom quarter of the frame, a brown mound with the beach's picture
                 # stretched over it where the photograph has flat sand).
                 cleared = 0
+                cone, w = None, None
                 if cfg.standing_pedestal_clear_frame:
                     try:
                         from util.captured_cone import captured_cone_from_context
@@ -747,13 +761,47 @@ class HeightMapStage(PipelineStage):
                 lifted = within & (raised > measured)
                 height_array = np.where(lifted, raised, height_array).astype(height_array.dtype)
                 true_observed_array[within] = True
+                terraced = 0
+                if cfg.standing_terrace_behind and w is not None and region_type_mask is not None:
+                    # Behind = outside the frame's azimuths past the feather (w is the
+                    # frame weight from the cut-back above).
+                    behind = 1.0 - w
+                    terr = (target - cfg.standing_terrace_slope * np.maximum(rr - R0, 0.0)).astype(np.float32)
+                    cur = np.where(np.isfinite(height_array), height_array, terr)
+                    # Water stays water: type each cell along the ray to its point at the
+                    # current height (the region map has no cells this far out yet).
+                    tm3 = np.asarray(region_type_mask)
+                    th3, tw3 = tm3.shape
+                    lon3 = np.arctan2(xx, zz)
+                    lat3 = np.arctan2(np.minimum(cur, -1e-3), np.maximum(rr, 1e-3))
+                    row3 = np.clip(((0.5 - lat3 / np.pi) * (th3 - 1)).astype(np.intp), 0, th3 - 1)
+                    col3 = np.clip(((lon3 / (2.0 * np.pi) + 0.5) * (tw3 - 1)).astype(np.intp), 0, tw3 - 1)
+                    water3 = np.rint(tm3[row3, col3]).astype(np.int32) == int(_RT.WATER)
+                    from scipy.ndimage import binary_dilation, distance_transform_edt
+                    cell = grid_size / n
+                    water3 = binary_dilation(water3, iterations=max(1, int(round(4.0 / cell))))
+                    dw = distance_transform_edt(~water3) * cell
+                    away = np.clip(dw / max(cfg.standing_terrace_feather_m, 1e-6), 0.0, 1.0)
+                    a = (behind * away * (rr > R0)).astype(np.float32)
+                    a = a * a * (3.0 - 2.0 * a)
+                    up = np.maximum(cur, terr)
+                    new_h = cur * (1.0 - a) + up * a
+                    changed = np.isfinite(new_h) & (new_h > cur + 1e-3)
+                    terraced = int(changed.sum())
+                    band = (rr > 15.0) & (rr < 60.0)
+                    self.log_info(f"Standing terrace (15-60 m): behind {float(behind[band].mean()):.2f}, away-from-water "
+                                  f"{float(away[band].mean()):.2f}, weight {float(a[band].mean()):.2f}, water {float(water3[band].mean()):.2f}, "
+                                  f"raised by {float(np.nanmean((new_h - cur)[band])):.2f} m mean")
+                    height_array = np.where(changed, new_h, height_array).astype(height_array.dtype)
+                    true_observed_array[changed] = True
                 standing_pedestal = {"y": float(target), "flat_m": R0, "radius_m": float(R1)}
                 self.log_info(
                     f"Standing viewer: the ground {r0:.0f}-{r1:.0f} m out lies {ring_y:+.2f} m, {drop:.1f} m below eye "
                     f"height ({'%.0f%% water' % (100 * water_frac) if water_frac is not None else 'type unknown'}); "
                     f"a pedestal at {target:+.1f} m raised under the camera, flat to {R0:.0f} m and blended out by {R1:.0f} m "
                     f"({int(lifted.sum()):,} cell(s) lifted"
-                    + (f"; {cleared:,} cell(s) cut back to stay under the photographed frame" if cleared else "") + ")"
+                    + (f"; {cleared:,} cell(s) cut back to stay under the photographed frame" if cleared else "")
+                    + (f"; {terraced:,} cell(s) behind the frame held up as the terrace the viewer stands on" if terraced else "") + ")"
                 )
             elif np.isfinite(ring_y):
                 self.log_info(f"Standing viewer: the ground {r0:.0f}-{r1:.0f} m out lies {ring_y:+.2f} m, within {cfg.standing_min_drop_m:.0f} m of eye height")

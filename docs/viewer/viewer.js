@@ -8,6 +8,10 @@ import { XRControllerModelFactory } from 'three/addons/webxr/XRControllerModelFa
 const SCENES = { 'paris': 'Paris', 'shark-fin': 'Shark Fin', 'mount-rainier': 'Mount Rainier' };
 // The animated water's shader, shared with scripts/render-scene.py --animate.
 const WATER_GLSL = fetch(new URL('water.glsl', import.meta.url)).then((r) => (r.ok ? r.text() : null)).catch(() => null);
+// The scene's shade and air (lighting.glsl), shared with render-scene.py and Unity.
+const LIGHT_GLSL = fetch(new URL('lighting.glsl', import.meta.url)).then((r) => (r.ok ? r.text() : null)).catch(() => null);
+// The terrain's detail (terrain.glsl), shared with render-scene.py and Unity.
+const TERRAIN_GLSL = fetch(new URL('terrain.glsl', import.meta.url)).then((r) => (r.ok ? r.text() : null)).catch(() => null);
 const params = new URLSearchParams(location.search);
 const SHOT = params.get('shot') === '1';
 const $ = (id) => document.getElementById(id);
@@ -107,7 +111,127 @@ const U = {
   boatB: { value: new THREE.Matrix4().set(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) },
   sunL: { value: new THREE.Vector3(0, 1, 0) },            // toward the sun
   sunC: { value: new THREE.Vector3(1, 1, 1) },
+  // The scene light (manifest.light, lighting.glsl): the shade's tone, the air (rgb, 1/e metres).
+  ifTone: { value: new THREE.Vector3(1, 1, 1) },
+  // The sky's colour overhead and at the horizon (linear; water.glsl's reflection).
+  skyZen: { value: new THREE.Vector3(0.25, 0.35, 0.55) },
+  skyHor: { value: new THREE.Vector3(0.6, 0.65, 0.7) },
+  ifHaze: { value: new THREE.Vector4(0.8, 0.85, 0.9, 1e9) },
+  // light.lightMap: the ground's baked sun (r) and sky (g), top-down; rect x0, z0, 1/width, 1/depth.
+  ifLightMap: { value: null },
+  ifLmRect: { value: new THREE.Vector4(0, 0, 0, 0) },
 };
+
+// ── scene light ─────────────────────────────────────────────────────────────
+// lighting.glsl as render-scene.py draws it: a lit surface's light times
+// if_light_mod(tone, sun seen, sky seen, shadow map, photo) -- the first two baked on the
+// terrain layers (their _LIGHT attribute), the shadow map this viewer's own sun shadow, fitted
+// round the capture point -- and the air (if_haze) over what the renderer makes. three's own
+// darkening of the direct light in shadow is replaced (render-scene drops pyrender's): the
+// fitted light is mostly ambient, and in its shadows only the 1-30% sun share went.
+const LIGHT = { glsl: null, chunks: false };
+function patchLightChunks() {
+  if (LIGHT.chunks || !LIGHT.glsl) return;
+  const C = THREE.ShaderChunk;
+  const begin = C.lights_fragment_begin;
+  const at = begin.indexOf('directLight.color *= ( directLight.visible && receiveShadow ) ? getShadow( directionalShadowMap');
+  if (at < 0) { console.warn('three changed: the scene shade is not drawn'); LIGHT.glsl = null; return; }
+  const end = begin.indexOf(';', at) + 1;
+  const line = begin.slice(at, end);
+  C.lights_fragment_begin = 'float ifShadowLit = 1.0;\n' + begin.slice(0, at)
+    + '\n#ifdef IF_LIGHT\n' + line.replace('directLight.color *=', 'ifShadowLit *=') + '\n#else\n' + line + '\n#endif\n'
+    + begin.slice(end);
+  C.lights_fragment_end = C.lights_fragment_end + `
+#ifdef IF_LIGHT
+  {
+#ifdef IF_LIGHT_ATTR
+    vec3 ifL = vIfLight;
+#elif defined(IF_LIGHT_MAP)
+    vec3 ifL = vec3(1.0, 1.0, 0.0);
+    {
+      vec2 lq = (vIfWorld.xz - ifLmRect.xy) * ifLmRect.zw;
+      if (all(greaterThan(lq, vec2(0.0))) && all(lessThan(lq, vec2(1.0)))) ifL = vec3(texture2D(ifLightMap, lq).rg, 0.0);
+    }
+#else
+    vec3 ifL = vec3(1.0, 1.0, 0.0);
+#endif
+    vec3 ifM = mix(vec3(1.0), if_light_mod(ifTone, ifL.x, ifL.y, ifShadowLit, ifL.z), ifShade);
+    reflectedLight.directDiffuse *= ifM; reflectedLight.indirectDiffuse *= ifM;
+    reflectedLight.directSpecular *= ifM; reflectedLight.indirectSpecular *= ifM;
+  }
+#endif
+`;
+  LIGHT.chunks = true;
+}
+
+// A lit material drawn with the scene light. shade: how much of the shade it takes (0..1);
+// hazed: the air drawn over it; attr: its geometry carries _LIGHT; water: the water's own
+// colour (water.glsl) taken as it is, times the shade.
+function lightMaterial(m, opt = {}) {
+  if (!m || !LIGHT.glsl || !LIGHT.chunks || (m.userData && m.userData.ifLit)) return m;
+  if (!(m.isMeshStandardMaterial || m.isMeshLambertMaterial || m.isMeshPhongMaterial)) return m;
+  const prev = m.onBeforeCompile, prevKey = m.customProgramCacheKey;
+  const shade = Number(opt.shade ?? 0), hazed = !!opt.hazed, attr = !!opt.attr, water = !!opt.water;
+  const lmap = !attr && !!opt.lightmap && !!U.ifLightMap.value;
+  m.userData.ifLit = true;
+  m.onBeforeCompile = (sh, r) => {
+    if (prev) prev.call(m, sh, r);
+    sh.uniforms.ifTone = U.ifTone; sh.uniforms.ifHaze = U.ifHaze;
+    sh.uniforms.ifShade = { value: shade }; sh.uniforms.ifHazed = { value: hazed ? 1 : 0 };
+    if (attr) {
+      sh.vertexShader = '#define IF_LIGHT_ATTR\nattribute vec3 _light;\nvarying vec3 vIfLight;\n'
+        + sh.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\nvIfLight = _light;');
+    }
+    if (lmap) {
+      sh.uniforms.ifLightMap = U.ifLightMap; sh.uniforms.ifLmRect = U.ifLmRect;
+      sh.vertexShader = 'varying vec3 vIfWorld;\n' + sh.vertexShader.replace('#include <worldpos_vertex>',
+        '#include <worldpos_vertex>\n{ vec4 ifW = vec4(transformed, 1.0);\n#ifdef USE_INSTANCING\nifW = instanceMatrix * ifW;\n#endif\nvIfWorld = (modelMatrix * ifW).xyz; }');
+    }
+    sh.fragmentShader = '#define IF_LIGHT\n' + (attr ? '#define IF_LIGHT_ATTR\nvarying vec3 vIfLight;\n' : '')
+      + (lmap ? '#define IF_LIGHT_MAP\nvarying vec3 vIfWorld;\nuniform sampler2D ifLightMap;\nuniform vec4 ifLmRect;\n' : '')
+      + 'uniform vec3 ifTone;\nuniform vec4 ifHaze;\nuniform float ifShade;\nuniform float ifHazed;\n' + LIGHT.glsl + '\n'
+      + sh.fragmentShader.replace('#include <opaque_fragment>',
+        (water ? 'outgoingLight = diffuseColor.rgb * mix(vec3(1.0), if_light_mod(ifTone, 1.0, 1.0, ifShadowLit, 0.0), ifShade);\n' : '')
+        + 'if (ifHazed > 0.5) outgoingLight = if_haze(outgoingLight, length(vViewPosition), ifHaze);\n'
+        + '#include <opaque_fragment>');
+  };
+  m.customProgramCacheKey = () => `${prevKey ? prevKey.call(m) : ''}|light${attr ? 'A' : ''}${water ? 'W' : ''}${lmap ? 'M' : ''}`;
+  m.needsUpdate = true;
+  return m;
+}
+const lightAll = (mat, opt) => (Array.isArray(mat) ? mat.map((x) => lightMaterial(x, opt)) : lightMaterial(mat, opt));
+
+// ── terrain detail ──────────────────────────────────────────────────────────
+// terrain.glsl as render-scene.py draws it: the base terrain's bake keeps each tiled layer's
+// low frequencies and the detail texture (manifest.terrain.detail) brings the high ones back,
+// hex-tiled and triplanar, weighted by the layers' blend weights (_DETAILW). mode 1: the base
+// terrain (all of it); mode 2: an overlay textured from a photograph (the panorama layer),
+// which takes it only where its own texels are magnified on screen.
+function detailMaterial(m, mode, D) {
+  if (!m || !D || !D.glsl || !D.tex || !m.isMeshStandardMaterial || (m.userData && m.userData.ifDetail)) return m;
+  const prev = m.onBeforeCompile, prevKey = m.customProgramCacheKey;
+  m.userData.ifDetail = true;
+  m.onBeforeCompile = (sh, r) => {
+    if (prev) prev.call(m, sh, r);
+    sh.uniforms.tdMap = { value: D.tex };
+    sh.uniforms.tdParams = { value: new THREE.Vector3(mode, D.period, D.gain) };
+    sh.vertexShader = 'attribute vec4 _detailw;\nvarying vec3 vDetailW;\nvarying vec3 vTdPos;\n'
+      + sh.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\nvDetailW = _detailw.xyz;\nvTdPos = (modelMatrix * vec4(transformed, 1.0)).xyz;');
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', '#include <common>\nuniform sampler2D tdMap;\nuniform vec3 tdParams;\nvarying vec3 vDetailW;\nvarying vec3 vTdPos;\n'
+               + 'vec3 terrain_detail_tex(vec2 uv, vec2 dx, vec2 dy) { return textureGrad(tdMap, uv, dx, dy).rgb; }\n' + D.glsl)
+      .replace('#include <map_fragment>', `#include <map_fragment>
+#ifdef USE_MAP
+  {
+    float tdAmt = tdParams.x > 1.5 ? terrain_detail_amount(vMapUv, vec2(textureSize(map, 0))) : 1.0;
+    diffuseColor.rgb = terrain_detail(diffuseColor.rgb, vDetailW, vTdPos, cross(dFdx(vTdPos), dFdy(vTdPos)), tdAmt, tdParams.y, tdParams.z);
+  }
+#endif`);
+  };
+  m.customProgramCacheKey = () => `${prevKey ? prevKey.call(m) : ''}|td${mode}`;
+  m.needsUpdate = true;
+  return m;
+}
 
 let scene, camera, state = null, loadToken = 0;
 const clock = new THREE.Clock();
@@ -188,6 +312,28 @@ async function loadScene(slug) {
     // Sky first: it is what most of the screen shows.
     st.sky = await buildSky(base + (manifest.sky?.image || 'sky.jpg'), manifest.sky || {}, base);
     s.add(st.sky);
+    LIGHT.glsl = LIGHT.glsl || await LIGHT_GLSL;
+    if (params.get('light') !== '0') patchLightChunks();     // test: light=0 draws without the scene light
+    const lmInfo = manifest.light && manifest.light.lightMap;
+    U.ifLightMap.value = null;
+    if (lmInfo && lmInfo.image && Array.isArray(lmInfo.rect)) {
+      try {
+        const t = await loadTexture(base + lmInfo.image);
+        t.colorSpace = THREE.NoColorSpace; t.generateMipmaps = false;
+        t.minFilter = THREE.LinearFilter; t.magFilter = THREE.LinearFilter;
+        t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping; t.flipY = false; t.needsUpdate = true;
+        U.ifLightMap.value = t; U.ifLmRect.value.set(...lmInfo.rect);
+      } catch (e) { console.warn(`light map: ${e.message}`); }
+    }
+    const td = manifest.terrain && manifest.terrain.detail;
+    if (td && td.image) {
+      try {
+        const tex = await loadTexture(base + td.image);
+        tex.flipY = false; tex.colorSpace = THREE.NoColorSpace;      // data, not colour (FORMAT.md)
+        tex.wrapS = tex.wrapT = THREE.RepeatWrapping; tex.needsUpdate = true;
+        st.detail = { tex, glsl: await TERRAIN_GLSL, period: Number(td.periodM) || 4.0, gain: Number(td.gain ?? 1.0) };
+      } catch (e) { console.warn(`terrain detail: ${e.message}`); st.detail = null; }
+    }
     const env = await loadGLB(base + (manifest.env || 'env.glb'), bump('env'));
     prepareEnv(env.scene, st);
     s.add(env.scene);
@@ -353,6 +499,9 @@ function prepareEnv(root, st) {
         if (mat.map) mat.map.colorSpace = THREE.SRGBColorSpace;
         Object.assign(mat, blend, { side: THREE.FrontSide });
         mat.needsUpdate = true;
+        lightMaterial(mat, { shade: info.shade ?? 1, hazed: !!info.hazed, attr: !!o.geometry.attributes._light });
+        if (info.detail && o.geometry.attributes._detailw) detailMaterial(mat, Number(info.detail), st.detail);
+        o.receiveShadow = true;
       }
       o.renderOrder = order;
     } else if (info.unlit || role === 'backdrop' || role === 'treeline' || role === 'waterApron') {
@@ -361,6 +510,10 @@ function prepareEnv(root, st) {
     } else if (mat) {
       mat.side = THREE.FrontSide;
       if (mat.map) mat.map.colorSpace = THREE.SRGBColorSpace;
+      lightMaterial(mat, { shade: info.shade ?? 1, hazed: info.hazed ?? role === 'terrain', attr: !!o.geometry.attributes._light });
+      if (info.detail && o.geometry.attributes._detailw) detailMaterial(mat, Number(info.detail), st.detail);
+      o.receiveShadow = true;
+      o.castShadow = false;     // the ground's own shadows are baked (_LIGHT); the map is the objects'
     }
     if (role === 'terrain') st.terrain.push(o);
     o.frustumCulled = role !== 'backdrop';
@@ -380,14 +533,20 @@ function prepareWater(root, st, glsl, cone = null) {
     if (!o.isMesh) return;
     const geo = o.geometry;
     const kind = roleOf(o).kind || (o.userData && o.userData.kind) || (st.manifest.motion?.water?.kind) || 'river';
-    const m = unlitFrom(o.material, { side: THREE.DoubleSide });
+    let m = unlitFrom(o.material, { side: THREE.DoubleSide });
     if (!glsl || !m.map) { o.material = m; return; }
+    if (LIGHT.chunks) {
+      // Lambert for the sun's shadow map only: water.glsl's colour is drawn as it is (as the
+      // unlit material drew it), times the shade where something stands between it and the sun.
+      m = new THREE.MeshLambertMaterial({ map: m.map, side: THREE.DoubleSide, alphaTest: m.alphaTest, transparent: m.transparent });
+      o.receiveShadow = true;
+    }
     const n = geo.attributes.position.count;
     if (!geo.attributes._shore) geo.setAttribute('_shore', new THREE.BufferAttribute(new Float32Array(n).fill(400), 1));
     if (!geo.attributes._current) geo.setAttribute('_current', new THREE.BufferAttribute(new Float32Array(2 * n), 2));
     if (!geo.attributes._swell) geo.setAttribute('_swell', new THREE.BufferAttribute(new Float32Array(2 * n), 2));
     m.onBeforeCompile = (sh) => {
-      for (const k of ['animTime', 'wind', 'surf', 'boatA', 'boatB', 'sunL', 'sunC']) sh.uniforms[k] = U[k];
+      for (const k of ['animTime', 'wind', 'surf', 'boatA', 'boatB', 'sunL', 'sunC', 'skyZen', 'skyHor']) sh.uniforms[k] = U[k];
       sh.uniforms.coneMap = { value: cone ? cone.tex : m.map };
       sh.uniforms.coneRect = { value: new THREE.Vector4(...(cone ? cone.rect : [0, 0, 1, 1])) };
       sh.uniforms.coneOn = { value: cone ? 1.0 : 0.0 };
@@ -397,7 +556,7 @@ function prepareWater(root, st, glsl, cone = null) {
         .replace('#include <begin_vertex>', '#include <begin_vertex>\nvCurrent = _current; vShore = _shore; vSwell = _swell; vWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;');
       sh.fragmentShader = sh.fragmentShader
         .replace('#include <common>', '#include <common>\nuniform float animTime; uniform vec4 wind; uniform vec2 surf; uniform mat4 boatA; uniform mat4 boatB;\n'
-                 + 'uniform vec3 sunL; uniform vec3 sunC; uniform float isSea; varying vec2 vCurrent; varying float vShore; varying vec2 vSwell; varying vec3 vWPos;')
+                 + 'uniform vec3 sunL; uniform vec3 sunC; uniform vec3 skyZen; uniform vec3 skyHor; uniform float isSea; varying vec2 vCurrent; varying float vShore; varying vec2 vSwell; varying vec3 vWPos;')
         .replace('#include <map_pars_fragment>', '#include <map_pars_fragment>\n'
                  + 'uniform sampler2D coneMap; uniform vec4 coneRect; uniform float coneOn;\n'
                  + 'vec3 water_tex(vec2 uv, float bias) {\n'
@@ -412,11 +571,11 @@ function prepareWater(root, st, glsl, cone = null) {
         .replace('#include <map_fragment>', `
           #ifdef USE_MAP
             diffuseColor.rgb *= water_colour(vMapUv, vWPos, cameraPosition, vCurrent, vShore, vSwell, isSea, animTime,
-                                             wind, surf, boatA, boatB, normalize(sunL), sunC);
+                                             wind, surf, boatA, boatB, normalize(sunL), sunC, skyZen, skyHor);
           #endif`);
     };
     m.customProgramCacheKey = () => `water-${kind}-${cone ? 'cone' : 'plain'}`;
-    o.material = m;
+    o.material = m.isMeshLambertMaterial ? lightMaterial(m, { shade: roleOf(o).shade ?? 0.5, water: true }) : m;
   });
 }
 
@@ -530,7 +689,10 @@ function placeStatic(s, models, statics, st) {
     for (const { mesh, rel } of meshesOf(model)) {
       let material = Array.isArray(mesh.material) ? mesh.material.map(fixObjectMaterial) : fixObjectMaterial(mesh.material);
       if (sway) material = Array.isArray(material) ? material.map((m) => swayMaterial(m, sway)) : swayMaterial(material, sway);
+      material = lightAll(material, { shade: entry.shade ?? 0, hazed: entry.hazed ?? true, lightmap: (entry.shade ?? 0) > 0 });
       const im = new THREE.InstancedMesh(mesh.geometry, material, mats.length);
+      im.castShadow = entry.castShadow !== false && !entry.billboard && !key.endsWith('_card');
+      im.receiveShadow = (entry.shade ?? 0) > 0;
       for (let i = 0; i < mats.length; i++) {
         tmp.fromArray(mats[i]).multiply(rel);
         im.setMatrixAt(i, tmp);
@@ -650,7 +812,8 @@ async function addGrass(s, st, base, g) {
     const fade = { value: new THREE.Vector4(cam[0], 0, cam[2], 1e6) };
     const geo = grassTemplate(grp.blades, seg, g.bladeWidthM || 0.012, grp.near ? 7 : 11);
     const low = grp.near ? grassTemplate(g.bladesFar || 3, seg, g.bladeWidthM || 0.012, 11) : geo;
-    const im = new THREE.InstancedMesh(geo, grassMaterial(sway, fade), idx.length);
+    const im = new THREE.InstancedMesh(geo, lightMaterial(grassMaterial(sway, fade), { shade: 1, hazed: true, lightmap: true }), idx.length);
+    im.receiveShadow = true;
     const dist = new Float32Array(idx.length);
     idx.forEach((i, k) => {
       const x = f[4 * i], y = f[4 * i + 1], z = f[4 * i + 2], h = Math.max(f[4 * i + 3], 0.04);
@@ -699,7 +862,12 @@ function placeMovers(s, models, movers, st) {
     const model = models[mv.key];
     if (!model) continue;
     const obj = model.clone(true);
-    obj.traverse((o) => { if (o.isMesh) o.material = Array.isArray(o.material) ? o.material.map(fixObjectMaterial) : fixObjectMaterial(o.material); });
+    obj.traverse((o) => {
+      if (!o.isMesh) return;
+      o.material = Array.isArray(o.material) ? o.material.map(fixObjectMaterial) : fixObjectMaterial(o.material);
+      o.material = lightAll(o.material, { shade: 0, hazed: true });
+      o.castShadow = true;
+    });
     const holder = new THREE.Group();
     holder.add(obj);
     const b = mv.base || {};
@@ -776,8 +944,35 @@ function addLights(s, manifest) {
   const sunColor = new THREE.Color().setRGB(...(L.sunColor || [1, 0.97, 0.92]), THREE.LinearSRGBColorSpace);
   const sun = new THREE.DirectionalLight(sunColor, L.sunIntensity ?? 2.2);
   const dir = new THREE.Vector3().fromArray(L.sunDir || [0.4, 0.8, 0.3]).normalize();   // toward the sun
-  sun.position.copy(dir.multiplyScalar(100));
+  sun.position.copy(dir.clone().multiplyScalar(100));
   s.add(sun, sun.target);
+  // The scene light (lighting.glsl): the shade's tone, the air, and the sun's shadow map,
+  // fitted round the capture point (the walk stays within a few metres of it).
+  U.ifTone.value.fromArray(L.shadowTone || [1, 1, 1]);
+  U.skyZen.value.fromArray(L.skyZenith || [0.25, 0.35, 0.55]);
+  U.skyHor.value.fromArray(L.skyHorizon || [0.6, 0.65, 0.7]);
+  const hz = L.haze || {};
+  U.ifHaze.value.set(...(hz.color || [0.8, 0.85, 0.9]), Number(hz.scaleM) || 1e9);
+  if (params.get('haze') === '0') U.ifHaze.value.w = 1e9;            // test: no air
+  const small = /Mobi|Android|iPhone|iPad|Quest|OculusBrowser/i.test(navigator.userAgent);
+  renderer.shadowMap.enabled = !!(L.shadowTone && LIGHT.chunks) && params.get('shadows') !== '0';
+  if (renderer.shadowMap.enabled) {
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.shadowMap.autoUpdate = false;
+    renderer.shadowMap.needsUpdate = true;
+    const R = Math.min(Number(L.shadowRadiusM) || 60, small ? 35 : 60), D = 400;
+    const c = new THREE.Vector3().fromArray(manifest.camera?.position || [0, 0, 0]);
+    sun.castShadow = true;
+    sun.shadow.mapSize.set(small ? 1024 : 2048, small ? 1024 : 2048);
+    sun.position.copy(c).addScaledVector(dir, 0.5 * D);
+    sun.target.position.copy(c);
+    const sc = sun.shadow.camera;
+    sc.left = -R; sc.right = R; sc.top = R; sc.bottom = -R; sc.near = 0.1; sc.far = D;
+    sc.updateProjectionMatrix();
+    sun.shadow.bias = -0.0003;
+    sun.shadow.normalBias = 0.04 * R / 60;
+    sun.shadow.radius = 2;
+  }
   const amb = new THREE.Color().fromArray(L.ambient || [0.3, 0.32, 0.36]);   // linear
   s.add(new THREE.AmbientLight(amb, Math.PI));
   renderer.toneMapping = THREE.LinearToneMapping;     // exposure only, no curve
@@ -1100,6 +1295,8 @@ function renderOnce() {
   U.animTime.value = motionOn ? simTime : 0;
   if (state.movers.length) poseMovers(U.animTime.value);
   if (state.grass) grassBudget(state);
+  // The shadow map is drawn once; again each frame only while boats move through it.
+  if (renderer.shadowMap.enabled && state.movers.length && motionOn) renderer.shadowMap.needsUpdate = true;
   renderer.render(scene, camera);
 }
 

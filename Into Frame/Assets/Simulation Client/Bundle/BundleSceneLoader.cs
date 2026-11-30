@@ -5,6 +5,7 @@ using System.IO;
 using UnityEngine;
 using UnityEngine.Networking;
 using UnityEngine.Rendering;
+using UnityEngine.Rendering.Universal;
 
 /// <summary>
 /// Loads a scene bundle -- the one scene description the web viewer (docs/viewer/viewer.js)
@@ -54,7 +55,11 @@ public class BundleSceneLoader : MonoBehaviour
     public event Action<string> OnFailed;
 
     // ── state ──────────────────────────────────────────────────────────────────
-    class Batch { public Mesh mesh; public Material material; public Matrix4x4[][] chunks; public Bounds bounds; }
+    class Batch
+    {
+        public Mesh mesh; public Material material; public Matrix4x4[][] chunks; public Bounds bounds;
+        public ShadowCastingMode cast; public bool receive;     // the sun's shadow map (lighting.glsl)
+    }
     class Mover
     {
         public Transform holder;
@@ -69,7 +74,12 @@ public class BundleSceneLoader : MonoBehaviour
     readonly List<Batch> _batches = new();
     readonly List<Mover> _movers = new();
     readonly HashSet<UnityEngine.Object> _owned = new();
+    // The terrain detail (FORMAT "terrain.detail", docs/viewer/terrain.glsl): texture, period, gain.
+    Texture2D _detailTex;
+    float _detailPeriod = 4f, _detailGain = 1f;
     Material _previousSkybox;
+    float _previousShadowDistance = -1f;
+    Light _previousSun;
     bool _hidden;
     float _time;
     int _loadToken;
@@ -79,7 +89,10 @@ public class BundleSceneLoader : MonoBehaviour
         IdSunRad = Shader.PropertyToID("_IF_SunRadiance"), IdAmbient = Shader.PropertyToID("_IF_Ambient"),
         IdExposure = Shader.PropertyToID("_IF_Exposure"), IdSunDirGL = Shader.PropertyToID("_IF_SunDirGL"),
         IdSunRaw = Shader.PropertyToID("_IF_SunColourRaw"), IdSurf = Shader.PropertyToID("_IF_Surf"),
-        IdBoatA = Shader.PropertyToID("_IF_BoatA"), IdBoatB = Shader.PropertyToID("_IF_BoatB");
+        IdBoatA = Shader.PropertyToID("_IF_BoatA"), IdBoatB = Shader.PropertyToID("_IF_BoatB"),
+        IdTone = Shader.PropertyToID("_IF_Tone"), IdHaze = Shader.PropertyToID("_IF_Haze"),
+        IdSkyZen = Shader.PropertyToID("_IF_SkyZen"), IdSkyHor = Shader.PropertyToID("_IF_SkyHor"),
+        IdLightMap = Shader.PropertyToID("_IF_LightMap"), IdLmRect = Shader.PropertyToID("_IF_LmRect");
 
     void Start()
     {
@@ -106,6 +119,11 @@ public class BundleSceneLoader : MonoBehaviour
         _movers.Clear();
         if (_previousSkybox != null) RenderSettings.skybox = _previousSkybox;
         _previousSkybox = null;
+        if (_previousShadowDistance >= 0f && GraphicsSettings.currentRenderPipeline is UniversalRenderPipelineAsset urp)
+            urp.shadowDistance = _previousShadowDistance;
+        _previousShadowDistance = -1f;
+        RenderSettings.sun = _previousSun;
+        _previousSun = null;
         if (_hidden && hideWhileLoaded != null) foreach (var g in hideWhileLoaded) if (g != null) g.SetActive(true);
         _hidden = false;
     }
@@ -225,6 +243,48 @@ public class BundleSceneLoader : MonoBehaviour
         var cam = Camera.main;
         if (cam != null) cam.farClipPlane = Mathf.Max(cam.farClipPlane, BundleJson.F(BundleJson.Obj(manifest, "camera"), "far", 6000f));
 
+        // The terrain detail, before the environment that uses it.
+        _detailTex = null;
+        var td = BundleJson.Obj(BundleJson.Obj(manifest, "terrain"), "detail");
+        if (td != null && BundleJson.S(td, "image") != null)
+        {
+            byte[] db = null;
+            yield return Fetch(baseUrl + BundleJson.S(td, "image"), b => db = b);
+            if (token != _loadToken) yield break;
+            var dt = new Texture2D(2, 2, TextureFormat.RGBA32, true, true) { name = "terrain detail" };   // linear: data
+            if (db != null && dt.LoadImage(db, false))
+            {
+                dt.wrapMode = TextureWrapMode.Repeat;
+                dt.filterMode = FilterMode.Trilinear;
+                dt.anisoLevel = 16;
+                dt.Apply(true, true);
+                _owned.Add(dt);
+                _detailTex = dt;
+                _detailPeriod = BundleJson.F(td, "periodM", 4f);
+                _detailGain = BundleJson.F(td, "gain", 1f);
+            }
+        }
+
+        // The ground's baked sun and sky for the plants (FORMAT light.lightMap).
+        Shader.SetGlobalVector(IdLmRect, Vector4.zero);
+        var lmInfo = BundleJson.Obj(BundleJson.Obj(manifest, "light"), "lightMap");
+        var lmRect = lmInfo != null ? BundleJson.Floats(lmInfo, "rect") : null;
+        if (lmInfo != null && lmRect != null && lmRect.Length == 4 && BundleJson.S(lmInfo, "image") != null)
+        {
+            byte[] lb = null;
+            yield return Fetch(baseUrl + BundleJson.S(lmInfo, "image"), b => lb = b);
+            if (token != _loadToken) yield break;
+            var lm = new Texture2D(2, 2, TextureFormat.RGBA32, false, true) { name = "light map" };   // data: linear
+            if (lb != null && lm.LoadImage(lb, true))
+            {
+                lm.wrapMode = TextureWrapMode.Clamp;
+                lm.filterMode = FilterMode.Bilinear;
+                Shader.SetGlobalTexture(IdLightMap, lm);
+                Shader.SetGlobalVector(IdLmRect, new Vector4(lmRect[0], lmRect[1], lmRect[2], lmRect[3]));
+            }
+            _owned.Add(lm);
+        }
+
         // The environment, by role.
         yield return Fetch(baseUrl + BundleJson.S(manifest, "env", "env.glb"), b => bytes = b);
         if (token != _loadToken) yield break;   // a newer Load took over
@@ -332,6 +392,36 @@ public class BundleSceneLoader : MonoBehaviour
         Shader.SetGlobalVector(IdAmbient, new Vector4(amb[0], amb[1], amb[2], 0f));
         Shader.SetGlobalFloat(IdExposure, exposure);
 
+        // The scene light (docs/viewer/lighting.glsl; FORMAT light.shadowTone, haze,
+        // shadowRadiusM): the shade's tone and the air as globals, and a URP main light that casts
+        // the sun's shadow map round the viewer, as the web viewer's fitted one does. The bundle
+        // shaders take only its shadow from it; their light is the globals above.
+        var tone = BundleJson.Floats(L, "shadowTone");
+        Shader.SetGlobalVector(IdTone, tone != null ? new Vector4(tone[0], tone[1], tone[2], 0f) : new Vector4(1f, 1f, 1f, 0f));
+        var hz = BundleJson.Obj(L, "haze");
+        var hc = BundleJson.Floats(hz, "color") ?? new float[] { 0.8f, 0.85f, 0.9f };
+        Shader.SetGlobalVector(IdHaze, new Vector4(hc[0], hc[1], hc[2], BundleJson.F(hz, "scaleM", 1e9f)));
+        var sz = BundleJson.Floats(L, "skyZenith") ?? new float[] { 0.25f, 0.35f, 0.55f };
+        var sh = BundleJson.Floats(L, "skyHorizon") ?? new float[] { 0.6f, 0.65f, 0.7f };
+        Shader.SetGlobalVector(IdSkyZen, new Vector4(sz[0], sz[1], sz[2], 0f));
+        Shader.SetGlobalVector(IdSkyHor, new Vector4(sh[0], sh[1], sh[2], 0f));
+        var sunGo = new GameObject("sun");
+        sunGo.transform.SetParent(_root.transform, false);
+        sunGo.transform.rotation = Quaternion.LookRotation(-sunU);
+        var sun = sunGo.AddComponent<Light>();
+        sun.type = LightType.Directional;
+        sun.color = new Color(sc[0], sc[1], sc[2]);
+        sun.intensity = 1f;
+        sun.shadows = tone != null ? LightShadows.Soft : LightShadows.None;
+        sun.shadowStrength = 1f;
+        if (_previousSun == null) _previousSun = RenderSettings.sun;
+        RenderSettings.sun = sun;
+        if (tone != null && GraphicsSettings.currentRenderPipeline is UniversalRenderPipelineAsset urp)
+        {
+            if (_previousShadowDistance < 0f) _previousShadowDistance = urp.shadowDistance;
+            urp.shadowDistance = 1.5f * BundleJson.F(L, "shadowRadiusM", 60f);
+        }
+
         var motion = BundleJson.Obj(manifest, "motion");
         var w = BundleJson.Obj(motion, "wind");
         var wd = BundleJson.Floats(w, "dir") ?? new float[] { 0f, 1f };
@@ -410,19 +500,36 @@ public class BundleSceneLoader : MonoBehaviour
                 if (p.material.foliage) { m.EnableKeyword("_IF_FOLIAGE"); SetCull(m, true); }
                 else SetCull(m, false);
             }
-            Spawn(parent, p.name, p.mesh, m, role);
+            // The scene light (lighting.glsl): the shade it takes and the air over it, as the bundle
+            // says (render-scene's per-primitive mode); the baked _LIGHT when the mesh carries it.
+            bool lit = !m.IsKeywordEnabled("_IF_UNLIT");
+            bool ground = role == "terrain" || role == "terrainOverlay" || role == "wall" || role == "formation";
+            m.SetFloat("_IFShade", lit ? BundleJson.F(p.extras, "shade", ground ? 1f : 0f) : 0f);
+            m.SetFloat("_IFHazed", lit && BundleJson.B(p.extras, "hazed", role == "terrain") ? 1f : 0f);
+            if (p.mesh.HasVertexAttribute(VertexAttribute.TexCoord3)) m.EnableKeyword("_IF_LIGHT_ATTR");
+            // The terrain detail (terrain.glsl): 1 the base terrain, 2 an overlay drawn from a photograph.
+            int detailMode = BundleJson.I(p.extras, "detail", 0);
+            if (detailMode > 0 && lit && _detailTex != null && p.mesh.HasVertexAttribute(VertexAttribute.TexCoord4))
+            {
+                m.SetTexture("_DetailMap", _detailTex);
+                m.SetVector("_Detail", new Vector4(detailMode, _detailPeriod, _detailGain, 0f));
+                m.EnableKeyword("_IF_DETAIL");
+            }
+            // The ground's own shadows are baked (_LIGHT); the shadow map is the objects' alone.
+            Spawn(parent, p.name, p.mesh, m, role, ShadowCastingMode.Off, lit);
         }
     }
 
-    GameObject Spawn(Transform parent, string name, Mesh mesh, Material m, string tag = null)
+    GameObject Spawn(Transform parent, string name, Mesh mesh, Material m, string tag = null,
+                     ShadowCastingMode cast = ShadowCastingMode.Off, bool receive = false)
     {
         var go = new GameObject(name);
         go.transform.SetParent(parent, false);
         go.AddComponent<MeshFilter>().sharedMesh = mesh;
         var r = go.AddComponent<MeshRenderer>();
         r.sharedMaterial = m;
-        r.shadowCastingMode = ShadowCastingMode.Off;
-        r.receiveShadows = false;
+        r.shadowCastingMode = cast;
+        r.receiveShadows = receive;
         _owned.Add(mesh);
         if (tag == "terrain") go.AddComponent<MeshCollider>().sharedMesh = mesh;   // to stand and teleport on
         return go;
@@ -445,8 +552,9 @@ public class BundleSceneLoader : MonoBehaviour
                 m.SetTexture("_ConeTex", cone);
                 m.SetVector("_ConeRect", new Vector4(coneRect[0], coneRect[1], coneRect[2], coneRect[3]));
             }
+            m.SetFloat("_IFShade", BundleJson.F(p.extras, "shade", 0.5f));   // a boat's shadow on it
             _owned.Add(m);
-            Spawn(parent, p.name, p.mesh, m);
+            Spawn(parent, p.name, p.mesh, m, null, ShadowCastingMode.Off, true);
         }
     }
 
@@ -481,6 +589,10 @@ public class BundleSceneLoader : MonoBehaviour
             var world = new Matrix4x4[mats.Count];
             for (int i = 0; i < mats.Count; i++) world[i] = rootM * BundleGlb.ToUnity(BundleJson.Floats(mats[i], null));
             string swayKey = BundleJson.S(kv.Value, "sway");
+            float shade = BundleJson.F(kv.Value, "shade", 0f);
+            bool hazed = BundleJson.B(kv.Value, "hazed", true);
+            var cast = BundleJson.B(kv.Value, "castShadow", true) && !BundleJson.B(kv.Value, "billboard") && !kv.Key.EndsWith("_card")
+                ? ShadowCastingMode.On : ShadowCastingMode.Off;
             var sway = swayKey != null ? BundleJson.Obj(veg, swayKey) : null;
             foreach (var p in glb.pieces)
             {
@@ -491,13 +603,20 @@ public class BundleSceneLoader : MonoBehaviour
                     m.SetVector("_Sway", new Vector4(BundleJson.F(sway, "amplitudeRad", 0.05f), BundleJson.F(sway, "frequencyHz", 0.5f),
                                                      Mathf.Max(BundleJson.F(sway, "heightM", 1f), 0.05f), gust));
                 }
+                if (!m.IsKeywordEnabled("_IF_UNLIT"))
+                {
+                    m.SetFloat("_IFShade", shade); m.SetFloat("_IFHazed", hazed ? 1f : 0f);
+                    if (shade > 0f) m.EnableKeyword("_IF_LIGHT_MAP");    // a small plant: the ground's light where it stands
+                }
                 _owned.Add(p.mesh);
-                AddBatch(p.mesh, m, world, BundleJson.F(sway, "amplitudeRad", 0f) * Mathf.Max(BundleJson.F(sway, "heightM", 1f), 1f));
+                AddBatch(p.mesh, m, world, BundleJson.F(sway, "amplitudeRad", 0f) * Mathf.Max(BundleJson.F(sway, "heightM", 1f), 1f),
+                         cast, shade > 0f);
             }
         }
     }
 
-    void AddBatch(Mesh mesh, Material m, Matrix4x4[] world, float swayMargin)
+    void AddBatch(Mesh mesh, Material m, Matrix4x4[] world, float swayMargin,
+                  ShadowCastingMode cast = ShadowCastingMode.Off, bool receive = false)
     {
         var b = new Bounds(world[0].MultiplyPoint3x4(mesh.bounds.center), Vector3.zero);
         foreach (var w in world)
@@ -515,7 +634,7 @@ public class BundleSceneLoader : MonoBehaviour
             Array.Copy(world, s, c, 0, c.Length);
             chunks.Add(c);
         }
-        _batches.Add(new Batch { mesh = mesh, material = m, chunks = chunks.ToArray(), bounds = b });
+        _batches.Add(new Batch { mesh = mesh, material = m, chunks = chunks.ToArray(), bounds = b, cast = cast, receive = receive });
     }
 
     void PlaceMovers(Dictionary<string, BundleGlb> models, List<object> movers, Shader shader)
@@ -530,12 +649,17 @@ public class BundleSceneLoader : MonoBehaviour
             if (!cache.TryGetValue(key, out var mats))
             {
                 mats = new Material[glb.pieces.Count];
-                for (int i = 0; i < mats.Length; i++) mats[i] = ObjectMaterial(shader, glb, glb.pieces[i].material, $"{key} {glb.pieces[i].name}");
+                for (int i = 0; i < mats.Length; i++)
+                {
+                    mats[i] = ObjectMaterial(shader, glb, glb.pieces[i].material, $"{key} {glb.pieces[i].name}");
+                    if (!mats[i].IsKeywordEnabled("_IF_UNLIT")) mats[i].SetFloat("_IFHazed", 1f);   // the air over a boat
+                }
                 cache[key] = mats;
             }
             var holder = new GameObject(key).transform;
             holder.SetParent(parent, false);
-            for (int i = 0; i < glb.pieces.Count; i++) Spawn(holder, glb.pieces[i].name, glb.pieces[i].mesh, mats[i]);
+            for (int i = 0; i < glb.pieces.Count; i++)
+                Spawn(holder, glb.pieces[i].name, glb.pieces[i].mesh, mats[i], null, ShadowCastingMode.On, false);
             var b = BundleJson.Obj(mv, "base");
             var pos = BundleJson.Floats(b, "position") ?? new float[3];
             var rot = BundleJson.Floats(b, "rotationDeg") ?? new float[3];
@@ -580,8 +704,8 @@ public class BundleSceneLoader : MonoBehaviour
             var rp = new RenderParams(b.material)
             {
                 worldBounds = b.bounds,
-                shadowCastingMode = ShadowCastingMode.Off,
-                receiveShadows = false,
+                shadowCastingMode = b.cast,
+                receiveShadows = b.receive,
                 layer = _root.layer,
             };
             foreach (var c in b.chunks) Graphics.RenderMeshInstanced(rp, b.mesh, 0, c);

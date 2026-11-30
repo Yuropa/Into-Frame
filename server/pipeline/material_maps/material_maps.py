@@ -35,6 +35,20 @@ from scene.object import ObjectType
 SUMMARY_KEY = "material_maps_summary"
 
 
+def foliage_occlusion(vertices, floor: float = 0.4) -> "np.ndarray":
+    """Per-vertex occlusion for a cutout plant from where the vertex sits in the plant's
+    bounding ellipsoid (1 at its outline, `floor` at its centre) and how high it is
+    (the lowest fifth up to a further 25% darker): the crown-depth term game trees use."""
+    import numpy as np
+    v = np.asarray(vertices, dtype=np.float64)
+    lo, hi = v.min(axis=0), v.max(axis=0)
+    centre, half = (lo + hi) / 2.0, np.maximum((hi - lo) / 2.0, 1e-6)
+    r = np.clip(np.linalg.norm((v - centre) / half, axis=1), 0.0, 1.0)
+    depth = floor + (1.0 - floor) * r ** 1.5
+    height = np.clip((v[:, 1] - lo[1]) / max(hi[1] - lo[1], 1e-6) / 0.2, 0.0, 1.0)
+    return np.clip(depth * (0.75 + 0.25 * height), 0.0, 1.0)
+
+
 class MaterialMapsConfiguration(PipelineStageConfiguration):
     def __init__(
         self,
@@ -106,7 +120,15 @@ class MaterialMapsStage(PipelineStage):
                 continue
             cls = targets[key]
             ao = None
-            if len(tm.faces) >= cfg.min_faces_for_geometric_ao:
+            if str(getattr(material, "alphaMode", "") or "").upper() == "MASK":
+                # Cutout foliage: the depth renders below draw every leaf card as an
+                # opaque quad, so a dense crown occludes itself completely (Paris's
+                # lobed planes baked to 0.00 and drew black in the viewer and Unity,
+                # which apply occlusion to the ambient light). Occlusion by depth into
+                # the plant instead: open at its outline, darker toward its middle
+                # and its foot.
+                ao = foliage_occlusion(tm.vertices)
+            elif len(tm.faces) >= cfg.min_faces_for_geometric_ao:
                 ao = vertex_occlusion(tm.vertices, tm.faces, tm.vertex_normals,
                                       directions=cfg.ao_directions, resolution=cfg.ao_resolution)
                 if ao is None:

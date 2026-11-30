@@ -1,0 +1,448 @@
+"""Urban Riverbank: a city river's quays, upper quays, tree rows and street walls outside
+the photograph (server/pipeline/urban/urban_riverbank.py; geometry in riverbank.py,
+textures in materials.py).
+
+Runs when the scene plan reads the place as a city (or its banks as quays) and the
+terrain plan has a river channel. For each bank the plan calls a quay (water.bank_left
+/ bank_right; a city river's unspecified bank counts as one), it sweeps the quay along
+the tracked bank everywhere the photograph does not show, and, when the plan puts the
+camera on a bridge, builds the deck under it. The upper quay's level is the bridge
+deck's when there is one (the street the bridge carries), else the configured rise.
+
+Scene plants (trees, shrubs) standing inside the new upper quay or street wall are
+removed -- the dressing's own tree rows replace them; boats and everything else stay.
+
+Input   ContextKey.SCENE, SCENE_PLAN, TERRAIN_MESH, TERRAIN_PLAN, HEIGHT_MAP_PARAMS,
+        SPECIES_MESHES, INTRINSICS, INPUT, PANORAMA_REGION_TYPE_MAP_TERRAIN (for the built colour)
+Output  urban_* meshes, objects appended to ContextKey.SCENE, "urban_riverbank" record
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+from logging import Logger
+from pathlib import Path
+from typing import Any, Optional
+
+import numpy as np
+import trimesh
+from PIL import Image as PILImage
+
+from pipeline.pipeline_context import ContextKey, PipelineContext
+from pipeline.pipeline_stage import PipelineStage, PipelineStageConfiguration
+from pipeline.urban import materials as mat
+from pipeline.urban import riverbank as rb
+from scene.mesh import Mesh
+from scene.object import Object3D, vec3
+
+RECORD = "urban_riverbank"
+MARKER = "urban_riverbank_complete"
+CITY_WORDS = ("city", "urban", "town", "quay", "embankment", "harbour", "harbor", "canal", "dock", "port", "promenade")
+QUAY_WORDS = ("quay", "embankment", "wall", "promenade", "dock", "wharf", "bulkhead", "pier", "masonry", "stone")
+NATURAL_WORDS = ("beach", "natural", "grass", "reed", "forest", "wood", "meadow", "sand", "rock", "cliff", "marsh", "field")
+PLANT_PREFIXES = ("category_mesh_tree", "category_mesh_shrub", "category_mesh_bush", "category_mesh_hedge",
+                  "category_mesh_plant", "category_mesh_flower", "category_mesh_grass")
+ROOT = Path(__file__).resolve().parents[3]
+
+
+class UrbanRiverbankConfiguration(PipelineStageConfiguration):
+    def __init__(self, name: str, device, torch_dtype: Any, log: Logger, keys=None, seed: int = 0,
+                 generate_textures: bool = True, texture_steps: int = 28, texture_guidance: float = 3.5,
+                 lora_scale: float = 0.8, **geometry):
+        super().__init__(name, device, torch_dtype, log, keys, seed=seed)
+        self.generate_textures = bool(generate_textures)
+        self.texture_steps = int(texture_steps)
+        self.texture_guidance = float(texture_guidance)
+        self.lora_scale = float(lora_scale)
+        known = {f for f in rb.RiverbankConfig.__dataclass_fields__}
+        self.geometry = {k: (tuple(v) if isinstance(v, list) else v) for k, v in geometry.items() if k in known}
+
+
+def plan_triggers(plan: dict) -> tuple[bool, dict, str]:
+    """(dress?, {"left": kind, "right": kind}, why) from the scene plan's dict."""
+    place = plan.get("place") or {}
+    terrain = plan.get("terrain") or {}
+    water = plan.get("water") or {}
+    text = " ".join(str(x) for x in (place.get("kind"), place.get("name"), terrain.get("kind"), terrain.get("ground"))).lower()
+    kind = str(water.get("kind") or "").lower()
+    if kind not in ("river", "canal", "stream"):
+        return False, {}, f"water is '{kind or 'none'}', not a river"
+    banks = {}
+    for side in ("left", "right"):
+        b = str(water.get(f"bank_{side}") or "").lower()
+        if any(w in b for w in QUAY_WORDS):
+            banks[side] = "quay"
+        elif any(w in b for w in NATURAL_WORDS):
+            banks[side] = b or "natural"
+        else:
+            banks[side] = "quay" if any(w in text for w in CITY_WORDS) else (b or "unknown")
+    if not any(v == "quay" for v in banks.values()):
+        return False, banks, "no bank is a quay and the place is not a city"
+    return True, banks, f"place '{place.get('kind')}', banks {banks}"
+
+
+def _tree_keys(context: PipelineContext, scene) -> list[str]:
+    """Broadleaf species meshes for street trees: the plan's own trees, weeping forms excluded."""
+    species = context.input_object(ContextKey.SPECIES_MESHES) or {}
+    keys = []
+    for k, v in species.items():
+        if not k.startswith("category_mesh_tree_") or "variant_of" in v:
+            continue
+        form = str(v.get("form") or "").lower()
+        if any(w in form for w in ("weep", "conifer", "palm", "column")):
+            continue
+        keys.append(k)
+    placed = {o.mesh for o in scene.objects if o.mesh}
+    for k in list(keys):
+        for v in range(1, 4):
+            if f"{k}_v{v}" in placed:
+                keys.append(f"{k}_v{v}")
+    return sorted(set(keys))
+
+
+def _built_colour(context: PipelineContext) -> Optional[tuple]:
+    """Median colour of the photograph's built pixels (region type 'built'), for tinting
+    the generated stone; None when the photo shows none."""
+    try:
+        from util.captured_cone import captured_cone_from_context
+        tmap = context.input_depth(ContextKey.PANORAMA_REGION_TYPE_MAP_TERRAIN)
+        photo = context.input_image(ContextKey.INPUT)
+        if tmap is None or photo is None:
+            return None
+        t = np.asarray(tmap.depth if hasattr(tmap, "depth") else tmap)
+        h, w = t.shape[:2]
+        cc = captured_cone_from_context(context, w, h)
+        if cc is None:
+            return None
+        (u0, u1), (v0, v1) = cc.u_range, cc.v_range
+        sub = t[int(max(0, v0)):int(min(h, v1)), int(max(0, u0)):int(min(w, u1))]
+        img = np.asarray(photo.image.convert("RGB").resize((sub.shape[1], sub.shape[0])), dtype=np.float32)
+        built = sub.astype(int) == 5
+        if built.sum() < 200:
+            return None
+        return tuple(float(x) for x in np.median(img[built], axis=0))
+    except Exception:
+        return None
+
+
+def textured(tm: trimesh.Trimesh, image: PILImage.Image, roughness: float = 0.85) -> trimesh.Trimesh:
+    """The mesh with one base-colour texture; an RGBA image is a cut-out (glTF MASK)."""
+    from trimesh.visual.material import PBRMaterial
+    out = trimesh.Trimesh(tm.vertices, tm.faces, process=False)
+    cut = image.mode == "RGBA"
+    out.visual = trimesh.visual.TextureVisuals(
+        uv=np.asarray(tm.visual.uv),
+        material=PBRMaterial(baseColorTexture=image if cut else image.convert("RGB"), metallicFactor=0.0,
+                             roughnessFactor=roughness, doubleSided=True,
+                             alphaMode="MASK" if cut else None, alphaCutoff=0.5 if cut else None))
+    return out
+
+
+def scene_edit(scene, dressing: rb.Dressing, env_template, yaw: float, cam_xz: tuple[float, float],
+               tree_lods: dict, log=print) -> dict:
+    """Append the dressing to a Scene (scene.Scene), removing plants inside its footprints.
+    env_template: the terrain's Object3D (the dressing's meshes share its frame)."""
+    th = math.radians(yaw)
+    c, s = math.cos(th), math.sin(th)
+
+    def to_world(x, z):
+        return cam_xz[0] + x * c + z * s, cam_xz[1] - x * s + z * c
+
+    def to_local(wx, wz):
+        x, z = wx - cam_xz[0], wz - cam_xz[1]
+        return x * c - z * s, x * s + z * c
+
+    # Plants in the dressed bands.
+    removed = []
+    keep = []
+    for o in scene.objects:
+        key = o.mesh or ((o.lods or [{}])[0].get("mesh") if o.lods else "") or ""
+        if any(str(key).startswith(p) for p in PLANT_PREFIXES):
+            lx, lz = to_local(o.position["x"], o.position["z"])
+            inside = False
+            for fp in dressing.footprints:
+                if _in_band(fp, lx, lz, dressing):
+                    inside = True
+                    break
+            if inside:
+                removed.append(key)
+                continue
+        keep.append(o)
+    scene.objects = keep
+    # Environment meshes: one object each, in the terrain's frame.
+    for key in sorted(dressing.meshes):
+        if key in ("urban_lamp", "urban_bench", "urban_bollard"):
+            continue
+        obj = Object3D.mesh(key, float(env_template.position["x"]), float(env_template.position["y"]),
+                            float(env_template.position["z"]))
+        obj.name = key
+        obj.rotation = dict(env_template.rotation)
+        obj.scale = vec3(1.0, 1.0, 1.0)
+        scene.add_object(obj)
+    n_tree = n_prop = 0
+    for inst in dressing.instances:
+        wx, wz = to_world(inst.x, inst.z)
+        obj = Object3D.mesh(inst.key, wx, inst.y, wz)
+        obj.name = inst.key
+        obj.rotation = vec3(0.0, float(yaw + inst.heading_deg), 0.0)
+        if inst.kind == "tree":
+            base_h, lods = tree_lods.get(inst.key, (None, None))
+            sc = inst.scale / base_h if base_h else 1.0
+            obj.scale = vec3(sc, sc, sc)
+            if lods:
+                obj.lods = json.loads(json.dumps(lods))
+            n_tree += 1
+        else:
+            obj.scale = vec3(inst.scale, inst.scale, inst.scale)
+            n_prop += 1
+        scene.add_object(obj)
+    from collections import Counter
+    log(f"urban riverbank: {len(dressing.meshes)} meshes, {n_tree} street trees, {n_prop} props; "
+        f"removed {len(removed)} plants inside the new quays ({dict(Counter(removed))})")
+    return {"removed": removed, "trees": n_tree, "props": n_prop}
+
+
+def _in_band(fp, lx, lz, dressing) -> bool:
+    side, pa, pb, d0, d1, ia, ib = fp
+    for bl in dressing.bank_lines:
+        if bl["side"] != side:
+            continue
+        P = np.asarray(bl["points"], dtype=np.float64)[ia:ib + 1]
+        N = np.asarray(bl["normals"], dtype=np.float64)[ia:ib + 1]
+        k = int(np.argmin(np.hypot(P[:, 0] - lx, P[:, 1] - lz)))
+        rel = np.array([lx, lz]) - P[k]
+        d = float(rel @ N[k])
+        lat = abs(float(rel @ np.array([N[k, 1], -N[k, 0]])))
+        if d0 <= d <= d1 and lat <= 3.0:
+            return True
+    return False
+
+
+# (target hue degrees for the painted parts, saturation scale, white paint tint): a tour
+# boat's blue, a red, a dark green, a navy -- the liveries river boats wear.
+VESSEL_VARIANTS = [(212.0, 0.75, (0.97, 0.98, 1.0)), (150.0, 0.6, (0.98, 1.0, 0.97))]   # two: each is a model in the bundle
+
+
+def vessel_variant(mesh: Mesh, hue_deg: float, sat_scale: float, white_tint: tuple) -> Mesh:
+    """A copy of a vessel whose coloured parts (seats, canopies, hull bands) turn by hue_deg
+    and whose white paint takes a slight tint: a fleet of one reconstructed boat's clones
+    reads as one boat repeated (the ring judge, Paris r5)."""
+    from trimesh.visual.material import PBRMaterial
+    tm = mesh.mesh.copy()
+    src = tm.visual.material
+    img = src.baseColorTexture
+    if max(img.size) > 1024:        # a recoloured clone is never the hero: half the texture, a lighter bundle
+        img = img.resize((img.width * 1024 // max(img.size), img.height * 1024 // max(img.size)), PILImage.LANCZOS)
+    rgba = img.convert("RGBA")
+    a = np.asarray(rgba).copy()
+    hsv = np.asarray(rgba.convert("RGB").convert("HSV")).astype(np.int32)
+    sat, val = hsv[..., 1] / 255.0, hsv[..., 2] / 255.0
+    col = (sat > 0.25) & (val > 0.15)
+    hsv[..., 0] = np.where(col, int(round(hue_deg / 360.0 * 255)) % 256, hsv[..., 0])
+    hsv[..., 1] = np.where(col, (hsv[..., 1] * sat_scale).astype(np.int32), hsv[..., 1])
+    rgb = np.asarray(PILImage.fromarray(hsv.astype(np.uint8), "HSV").convert("RGB")).astype(np.float32)
+    white = (sat < 0.15) & (val > 0.6)
+    rgb[white] *= np.asarray(white_tint, dtype=np.float32)
+    a[..., :3] = np.clip(rgb, 0, 255).astype(np.uint8)
+    new = PILImage.fromarray(a, "RGBA" if img.mode == "RGBA" else "RGBA")
+    if img.mode != "RGBA":
+        new = new.convert("RGB")
+    tm.visual = trimesh.visual.TextureVisuals(
+        uv=tm.visual.uv,
+        material=PBRMaterial(baseColorTexture=new, metallicFactor=getattr(src, "metallicFactor", 0.0),
+                             roughnessFactor=getattr(src, "roughnessFactor", 0.8), doubleSided=getattr(src, "doubleSided", False),
+                             alphaMode=getattr(src, "alphaMode", None), alphaCutoff=getattr(src, "alphaCutoff", None),
+                             normalTexture=getattr(src, "normalTexture", None), occlusionTexture=getattr(src, "occlusionTexture", None),
+                             metallicRoughnessTexture=getattr(src, "metallicRoughnessTexture", None)))
+    return Mesh(tm)
+
+
+def vary_vessels(context: PipelineContext, scene, cone: rb.PhotoCone, yaw: float, cam_xz, log=print) -> dict:
+    """Clone variety for any vessel mesh placed three or more times: the instance that looks
+    largest in the photograph keeps its colours, the others take turns through
+    VESSEL_VARIANTS (new mesh keys `<key>_hue<k>`)."""
+    th = math.radians(yaw)
+    c, s_ = math.cos(th), math.sin(th)
+    by_key: dict[str, list] = {}
+    for o in scene.objects:
+        if o.mesh and re.match(r"category_mesh_boat_\d+$", o.mesh):
+            by_key.setdefault(o.mesh, []).append(o)
+    made = {}
+    for key, objs in by_key.items():
+        if len(objs) < 3:
+            continue
+        base = context.input_mesh(key)
+        if base is None or getattr(base.mesh.visual, "material", None) is None or base.mesh.visual.material.baseColorTexture is None:
+            continue
+        def apparent(o):
+            x, z = o.position["x"] - cam_xz[0], o.position["z"] - cam_xz[1]
+            lx, lz = x * c - z * s_, x * s_ + z * c
+            seen = bool(cone.contains(np.array([lx, o.position["y"], lz])))
+            return (seen, float(o.scale["y"]) / max(math.hypot(lx, lz), 1.0))
+        objs = sorted(objs, key=apparent, reverse=True)
+        variants = {}
+        for i, o in enumerate(objs[1:]):
+            k = i % len(VESSEL_VARIANTS)
+            vkey = f"{key}_hue{k}"
+            if vkey not in variants:
+                variants[vkey] = vessel_variant(base, *VESSEL_VARIANTS[k])
+                context.add_mesh(vkey, variants[vkey])
+            o.mesh = vkey
+            o.name = vkey
+        made[key] = {"instances": len(objs), "variants": sorted(variants)}
+        log(f"vessels: {key} x{len(objs)} -> kept the largest in the photograph, {len(objs) - 1} recoloured across {len(variants)} variants")
+    return made
+
+
+class UrbanRiverbankStage(PipelineStage):
+    @classmethod
+    def config_class(cls):
+        return UrbanRiverbankConfiguration
+
+    def __init__(self, config):
+        super().__init__(config)
+        self._gen = None
+
+    def _generator(self):
+        """FLUX.1-dev with the seamless-texture LoRA (the near plate's model), cached by prompt."""
+        cfg: UrbanRiverbankConfiguration = self.config
+        cache = ROOT / "cache" / "urban-materials"
+        cache.mkdir(parents=True, exist_ok=True)
+
+        def generate(prompt: str, size: int, seed: int) -> Optional[PILImage.Image]:
+            from pipeline.panorama.panorama_lora import PanoramaLoraType, lora_prompt_prefix, lora_prompt_suffix
+            from pipeline.terrain.pattern_texture import make_tileable
+            lora = PanoramaLoraType.FLUX_SEAMLESS_TEXTURE
+            full = f"{lora_prompt_prefix(lora)}{prompt}, seamless tileable texture, evenly lit, photorealistic{lora_prompt_suffix(lora)}"
+            h = hashlib.sha1(f"{full}|{size}|{seed}|{cfg.texture_steps}|{cfg.texture_guidance}|{cfg.lora_scale}".encode()).hexdigest()[:16]
+            path = cache / f"{h}.png"
+            if path.is_file():
+                return PILImage.open(path).convert("RGB")
+            if self._gen is None:
+                from pipeline.inpainting.inpainting import InPainting, InPaintingType
+                from util.device_utils import DeviceStrategy, preferred_device
+                device, dtype = preferred_device(DeviceStrategy.MEMORY)
+                self._gen = InPainting(device, dtype, InPaintingType.FLUX_DEV, lora_type=lora, lora_scale=cfg.lora_scale)
+            base = PILImage.new("RGB", (size, size), (128, 128, 128))
+            mask = PILImage.new("L", (size, size), 255)
+            img = self._gen.inpaint(input_image=base, mask_image=mask, temp_path=self.temp, prompt=full,
+                                    num_inference_steps=cfg.texture_steps, guidance_scale=cfg.texture_guidance,
+                                    strength=1.0, seed=seed)
+            img = make_tileable(img.convert("RGB"))
+            img.save(path)
+            return img
+        return generate
+
+    def clean_up(self):
+        if self._gen is not None:
+            try:
+                self._gen.close()
+            except Exception:
+                pass
+            self._gen = None
+        super().clean_up()
+
+    def run(self, context: PipelineContext) -> PipelineContext:
+        try:
+            return self._run(context)
+        except Exception as exc:     # a dressing failure must not cost the scene
+            import traceback
+            self.log_warning(f"Urban Riverbank failed, scene left as it was: {type(exc).__name__}: {exc}\n{traceback.format_exc()}")
+            context.add_object(RECORD, {"dressed": False, "why": f"error: {type(exc).__name__}: {exc}"})
+            context.add_object(MARKER, True)
+            return context
+
+    def _run(self, context: PipelineContext) -> PipelineContext:
+        cfg: UrbanRiverbankConfiguration = self.config
+        record: dict = {"dressed": False}
+        scene = context.input_scene(ContextKey.SCENE)
+        plan_obj = context.input_object(ContextKey.SCENE_PLAN) or {}
+        plan = plan_obj.get("plan", plan_obj) if isinstance(plan_obj, dict) else {}
+        tplan = context.input_object(ContextKey.TERRAIN_PLAN) or {}
+        terrain = context.input_mesh(ContextKey.TERRAIN_MESH)
+        ok, bank_kinds, why = plan_triggers(plan) if plan else (False, {}, "no scene plan")
+        if scene is None or terrain is None or not isinstance(tplan, dict) or tplan.get("water_y") is None:
+            ok, why = False, "no scene, terrain or river water level"
+        if not ok:
+            self.log_info(f"Not dressed: {why}")
+            record["why"] = why
+            context.add_object(RECORD, record)
+            context.add_object(MARKER, True)
+            return context
+        self.log_info(f"Dressing the riverbank: {why}")
+        gcfg = rb.RiverbankConfig(seed=cfg.seed, **cfg.geometry)
+        half = float((context.input_object(ContextKey.HEIGHT_MAP_PARAMS) or {}).get("grid_size_meters", 400.0)) / 2.0
+        H, g = rb.height_raster(terrain.mesh.vertices, half, gcfg.cell_m)
+        R = rb.Raster(H, g)
+        water_y = float(tplan["water_y"])
+        ch = tplan.get("channel") or {}
+        start = (float(ch.get("offset", 0.0)), 0.0)
+        banks = rb.track_banks(R, water_y, start, (float(ch.get("slope", 0.0)), 1.0), gcfg, log=self.log_info)
+        if len(banks) != 2:
+            self.log_info("Not dressed: the river's two banks could not be tracked")
+            record["why"] = "banks not tracked"
+            context.add_object(RECORD, record)
+            context.add_object(MARKER, True)
+            return context
+        from util.captured_cone import captured_cone_from_context
+        cc = captured_cone_from_context(context, 4096, 2048)
+        cam_y = float(scene.extrinsics.translation[1]) if scene.extrinsics is not None else 0.0
+        cone = rb.PhotoCone(cc.hfov_deg if cc else float(tplan.get("hfov_deg") or 60.0),
+                            cc.vfov_deg if cc else 45.0, cc.pitch_deg if cc else 0.0, cam_y, gcfg.cone_margin_deg)
+        on = str((plan.get("camera") or {}).get("on_structure") or "").lower()
+        deck_y = cam_y - float(scene.eye_height_meters or 1.8) if "bridge" in on else None
+        upper_y = deck_y - 0.4 if deck_y is not None else None
+        rng = np.random.default_rng(cfg.seed + 17)
+        tree_keys = _tree_keys(context, scene)
+        dressing = rb.build_riverbank(R, banks, cone, gcfg, bank_kinds, upper_y, tree_keys, rng, log=self.log_info)
+        for bl, b in zip(dressing.bank_lines, banks):
+            bl["normals"] = b.inland.round(4).tolist()
+        if deck_y is not None:
+            uy = upper_y if upper_y is not None else float(np.median(banks[0].top_y)) + gcfg.upper_rise_m
+            bm, bi = rb.build_camera_bridge(R, banks, deck_y, gcfg, cone, uy)
+            dressing.meshes.update(bm)
+            dressing.instances.extend(bi)
+            dressing.notes.append(f"the camera's bridge: deck at y {deck_y:.1f}")
+        for n in dressing.notes:
+            self.log_info("  " + n)
+        if not dressing.meshes:
+            record.update({"why": "nothing outside the photograph to dress", "notes": dressing.notes})
+            context.add_object(RECORD, record)
+            context.add_object(MARKER, True)
+            return context
+        dressing.meshes["urban_lamp"] = rb.lamp_mesh()
+        dressing.meshes["urban_bench"] = rb.bench_mesh()
+        dressing.meshes["urban_bollard"] = rb.bollard_mesh()
+        textures = mat.build_textures(self._generator() if cfg.generate_textures else None, seed=cfg.seed,
+                                      built_rgb=_built_colour(context), log=self.log_info)
+        rough = {"urban_asphalt": 0.95, "urban_road": 0.95, "urban_bridge_road": 0.95, "urban_zinc": 0.6, "urban_mansard": 0.6,
+                 "urban_lamp": 0.5, "urban_bollard": 0.5}
+        for key, tm in dressing.meshes.items():
+            img = textures.get(key) or textures["urban_ashlar"]
+            context.add_mesh(key, Mesh(textured(tm, img, rough.get(key, 0.85))))
+        # Trees: the species meshes' own height and a placed instance's LODs to copy.
+        tree_lods = {}
+        for k in tree_keys:
+            m = context.input_mesh(k)
+            h = float(m.mesh.extents[1]) if m is not None else None
+            lods = next((o.lods for o in scene.objects if o.mesh == k and o.lods), None)
+            tree_lods[k] = (h, lods)
+        terrain_obj = next((o for o in scene.objects if o.mesh == "terrain_mesh"), None)
+        tmpl = terrain_obj if terrain_obj is not None else Object3D.mesh("terrain_mesh", 0.0, 0.0, 0.0)
+        cam = scene.extrinsics.translation if scene.extrinsics is not None else (0.0, 0.0, 0.0)
+        stats = scene_edit(scene, dressing, tmpl, float(scene.skybox_rotation or 0.0), (float(cam[0]), float(cam[2])),
+                           tree_lods, log=self.log_info)
+        record["vessels"] = vary_vessels(context, scene, cone, float(scene.skybox_rotation or 0.0), (float(cam[0]), float(cam[2])),
+                                         log=self.log_info)
+        context.add_scene(ContextKey.SCENE, scene)
+        record.update({"dressed": True, "why": why, "notes": dressing.notes, "meshes": sorted(dressing.meshes),
+                       "trees": stats["trees"], "props": stats["props"], "removed_plants": len(stats["removed"]),
+                       "bank_lines": [{k: v for k, v in bl.items() if k != "normals"} for bl in dressing.bank_lines]})
+        context.add_object(RECORD, record)
+        context.add_object(MARKER, True)
+        return context
+
+    def has_expected_output(self, context: PipelineContext) -> bool:
+        return context.object(MARKER) is True

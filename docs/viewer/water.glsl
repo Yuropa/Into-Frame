@@ -4,7 +4,9 @@
 // water_colour(). Everything is in the renderer's world frame (metres; y up).
 // Host interface (render-scene, the viewer and Unity's generated copy all keep to it): the one
 // entry point water_colour(...) below, its per-vertex inputs current (vec2), shore (float) and
-// swell (vec2), and its uniforms passed as arguments (time, wind, surf, the boats' mat4s, sun).
+// swell (vec2), and its uniforms passed as arguments (time, wind, surf, the boats' mat4s, sun, and
+// the sky's colour at the zenith and at the horizon, linear RGB: manifest.light.skyZenith /
+// skyHorizon, scene_light.sky_colours).
 //
 // The photograph's broad shapes stay where they are -- its reflections, its foam and its
 // colour belong to places in the world -- while its fine ripples are carried along the
@@ -118,14 +120,21 @@ void wa_wakes(vec2 p, float t, mat4 A, mat4 B, inout vec2 slope, inout float foa
 
 float wa_lum(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 
+// The sky seen along d: its gradient from the horizon to the zenith.
+vec3 wa_sky(vec3 d, vec3 zen, vec3 hor) { return mix(hor, zen, sqrt(clamp(d.y, 0.0, 1.0))); }
+
+// Schlick's Fresnel for water (F0 0.02) at the cosine c between the normal and the eye.
+float wa_fresnel(float c) { return 0.02 + 0.98 * pow(1.0 - clamp(c, 0.0, 1.0), 5.0); }
+
 // The water's colour (linear RGB) at world position wpos, seen from campos.
 // vel: the current (m/s, world xz; at sea the swell's heading at a slow drift);
 // shore: metres to the nearest dry ground; swell = (the time a front takes to get here from
 // open water (s), how much the swell breaks here: 1 in the coast's surf zone, 0 offshore);
 // sea: 0/1; wind = (dir x, dir z, speed m/s, -); surf = (front speed m/s, period s);
-// sun_l: toward the sun; sun_c: its colour.
+// sun_l: toward the sun; sun_c: its colour; sky_zen, sky_hor: the sky's colour overhead and at the
+// horizon (linear).
 vec3 water_colour(vec2 uv, vec3 wpos, vec3 campos, vec2 vel, float shore, vec2 swell, float sea, float t,
-                  vec4 wind, vec2 surf, mat4 boatA, mat4 boatB, vec3 sun_l, vec3 sun_c) {
+                  vec4 wind, vec2 surf, mat4 boatA, mat4 boatB, vec3 sun_l, vec3 sun_c, vec3 sky_zen, vec3 sky_hor) {
     vec2 p = wpos.xz;
     vec3 v = normalize(campos - wpos);
     float dist = length(campos - wpos);
@@ -194,12 +203,15 @@ vec3 water_colour(vec2 uv, vec3 wpos, vec3 campos, vec2 vel, float shore, vec2 s
     vec3 hp = (h0 * wb + h1 * (1.0 - wb)) / sqrt(wb * wb + (1.0 - wb) * (1.0 - wb));
     vec3 photo = low + hp;
     vec3 base = (low + hp * hp_keep) * retime;
-    float grazing = 1.0 - clamp(v.y, 0.0, 1.0);
-    vec2 vxz = normalize(v.xz + vec2(1e-6));
-    float tilt = dot(slope, vxz);
-    base *= clamp(1.0 - tilt * (0.8 + 1.2 * grazing), 0.6, 1.5);
+    // A tilted facet reflects another part of the sky than the photograph's level water shows
+    // there: the change is added (Fresnel-weighted, the sky's gradient from the horizon to the
+    // zenith) -- turned toward the eye it shows the darker sky overhead and less of it, turned
+    // away the bright horizon at a grazing angle.
     vec3 n = normalize(vec3(-slope.x, 1.0, -slope.y));
     vec3 r = reflect(-v, n);
+    vec3 r0 = reflect(-v, vec3(0.0, 1.0, 0.0));
+    base += 0.8 * (wa_fresnel(dot(n, v)) * wa_sky(r, sky_zen, sky_hor) - wa_fresnel(v.y) * wa_sky(r0, sky_zen, sky_hor));
+    base = max(base, vec3(0.0));
     float glint = pow(max(dot(r, sun_l), 0.0), 350.0) * smoothstep(0.25, 0.75, wa_lum(low)) * smoothstep(400.0, 30.0, dist);
     base += sun_c * glint * 1.2;
     vec3 foam_c = clamp(mix(vec3(wa_lum(low)), low, 0.35) * 2.2 + 0.08, 0.0, 1.0);

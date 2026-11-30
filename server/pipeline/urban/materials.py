@@ -1,0 +1,488 @@
+"""Textures for the urban dressing (server/pipeline/urban/materials.py).
+
+Each material is one tileable image and the metres one repeat covers on the surface,
+which the riverbank geometry's UVs already assume (riverbank.py: the swept sections'
+u/v scales, a facade bay per texture repeat). Two sources:
+
+  * generated: FLUX.1-Fill with the seamless-texture LoRA (the Terrain Texture
+    Generation stage's own generator), prompted for the material and matched in colour
+    to the photograph's built pixels when there are any -- the stage passes a
+    `generate(prompt, size, seed)` callable;
+  * procedural: drawn here, deterministic, always available -- the fallback, and the
+    parts a diffusion model will not lay out on a grid (a facade bay whose window must
+    sit exactly in its repeat, a lamp's colour atlas).
+
+A facade bay is composed: a generated stone surface with the window, its frame,
+balcony and lintel drawn on top, so the windows land on the block's bays exactly and
+the texture repeats by bay and storey.
+"""
+from __future__ import annotations
+
+import math
+from typing import Callable, Optional
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFilter
+
+# metres one texture repeat covers (u, v), matching riverbank.py's UV scales
+TILE_M = {
+    "urban_ashlar": (3.2, 3.2), "urban_coping": (1.5, 1.5), "urban_cobbles": (1.5, 1.5),
+    "urban_flagstones": (4.0, 4.0), "urban_asphalt": (6.0, 6.0), "urban_plain": (4.0, 4.0),
+    "urban_zinc": (3.0, 3.0), "urban_bridge_deck": (4.0, 4.0), "urban_bridge_stone": (3.0, 3.0),
+}
+
+PROMPTS = {
+    "urban_ashlar": "frontal photograph of a weathered pale limestone ashlar retaining wall of a Paris river quay, large "
+                    "rectangular cut stone blocks in regular courses with thin mortar joints, subtle grime streaks",
+    "urban_coping": "frontal photograph of smooth dressed pale limestone blocks, long rectangular coping stones with fine "
+                    "joints, slightly weathered",
+    "urban_cobbles": "photograph from above of a Paris riverside quay paved with many small square granite setts, rows of "
+                     "ten centimetre grey and beige stones with tight sandy joints, worn flat by feet",
+    "urban_flagstones": "photograph from above of a Paris pavement, light grey asphalt sidewalk with a few square stone slabs, "
+                        "worn and clean",
+    "urban_asphalt": "photograph from above of dark grey city road asphalt, fine aggregate, faint patching, no markings",
+    "urban_plain": "frontal photograph of a pale cream limestone building wall, smooth ashlar blocks with fine joints",
+    "urban_zinc": "photograph of a grey-blue zinc roof with standing seams, Paris rooftop, slightly weathered",
+    "urban_stone_face": "frontal photograph of a cream Haussmann limestone building facade surface, smooth ashlar with very "
+                        "fine horizontal joints, no windows",
+}
+
+
+def _rng(seed: int) -> np.random.Generator:
+    return np.random.default_rng(1009 + seed)
+
+
+def _noise(h: int, w: int, rng: np.random.Generator, octaves=((64, 0.5), (16, 0.3), (4, 0.2))) -> np.ndarray:
+    """Tileable value noise in [-1, 1] (each octave a wrapped bicubic upsample)."""
+    out = np.zeros((h, w), dtype=np.float32)
+    for cells, amp in octaves:
+        g = rng.standard_normal((max(2, h // cells), max(2, w // cells))).astype(np.float32)
+        im = Image.fromarray(g, mode="F")
+        # wrap: tile 3x3, resize, crop the centre
+        big = np.tile(g, (3, 3))
+        im = Image.fromarray(big, mode="F").resize((w * 3, h * 3), Image.BICUBIC)
+        out += amp * np.asarray(im)[h:2 * h, w:2 * w]
+    return out / max(1e-6, np.abs(out).max())
+
+
+def _to_img(a: np.ndarray) -> Image.Image:
+    return Image.fromarray(np.clip(a, 0, 255).astype(np.uint8))
+
+
+def _blocks(size, courses, len_range, base, var, joint, joint_px, rng, offset=0.5, bevel=True):
+    """Coursed blocks filling a tileable square: per-block tone, darker joints."""
+    S = size
+    a = np.zeros((S, S, 3), dtype=np.float32)
+    ch = S / courses
+    yy = np.arange(S)
+    for c in range(courses):
+        y0, y1 = int(round(c * ch)), int(round((c + 1) * ch))
+        x = (offset * c * S / 3.0 + rng.uniform(0, S / 6)) % S
+        start = x
+        xs = []
+        acc = 0.0
+        while acc < S - 1e-6:
+            L = rng.uniform(*len_range) * S
+            if S - acc < len_range[0] * S * 1.5:
+                L = S - acc
+            xs.append((start + acc, L))
+            acc += L
+        for x0, L in xs:
+            tone = np.asarray(base, dtype=np.float32) * (1.0 + rng.uniform(-var, var)) + rng.uniform(-1.5, 1.5, 3)
+            cols = (np.arange(int(x0), int(x0 + L)) % S)
+            a[y0:y1][:, cols] = tone
+            # joints
+            jc = int(x0) % S
+            a[y0:y1, [(jc + k) % S for k in range(joint_px)]] = joint
+        a[y0:min(S, y0 + joint_px)] = joint
+    return a
+
+
+def procedural(key: str, seed: int = 0, size: int = 1024) -> Image.Image:
+    rng = _rng(seed + sum(map(ord, key)))
+    S = size
+    n = _noise(S, S, rng)
+    if key in ("urban_ashlar", "urban_bridge_stone"):
+        a = _blocks(S, 4, (0.28, 0.5), (196, 188, 168), 0.06, (128, 120, 104), 3, rng)
+        a += n[..., None] * 14
+        a *= (1.0 - 0.10 * np.clip(_noise(S, S, rng, ((8, 1.0),)), 0, 1))[..., None]
+    elif key == "urban_coping":
+        a = _blocks(S, 2, (0.45, 0.7), (182, 175, 160), 0.04, (130, 124, 110), 3, rng)
+        a += n[..., None] * 8
+    elif key == "urban_plain":
+        a = _blocks(S, 10, (0.15, 0.3), (214, 202, 178), 0.03, (176, 166, 146), 2, rng)
+        a += n[..., None] * 8
+    elif key == "urban_cobbles":
+        a = np.zeros((S, S, 3), dtype=np.float32) + (70, 68, 64)
+        rows, cols = 24, 16
+        ph, pw = S / rows, S / cols
+        img = _to_img(a)
+        d = ImageDraw.Draw(img)
+        for r in range(rows):
+            off = (r % 2) * pw / 2
+            for c in range(cols + 1):
+                x0 = c * pw + off + rng.uniform(-2, 2)
+                y0 = r * ph + rng.uniform(-1, 1)
+                g = rng.uniform(105, 160)
+                tone = (g * rng.uniform(0.95, 1.08), g * rng.uniform(0.95, 1.02), g * rng.uniform(0.88, 0.98))
+                for dx in (-S, 0):
+                    d.rounded_rectangle([x0 + dx + 2, y0 + 2, x0 + dx + pw - 2, y0 + ph - 2], radius=int(ph * 0.35),
+                                        fill=tuple(int(v) for v in tone))
+        a = np.asarray(img, dtype=np.float32) + n[..., None] * 10
+    elif key == "urban_flagstones":
+        a = _blocks(S, 6, (0.12, 0.22), (168, 166, 160), 0.05, (120, 118, 112), 2, rng, offset=0.0)
+        a += n[..., None] * 10
+    elif key in ("urban_asphalt", "urban_bridge_deck"):
+        a = np.zeros((S, S, 3), dtype=np.float32) + (86, 86, 88)
+        a += n[..., None] * 9 + rng.normal(0, 9, (S, S, 1))
+        speck = rng.uniform(size=(S, S)) < 0.012
+        a[speck] += rng.uniform(25, 60, (int(speck.sum()), 1))          # pale aggregate
+        a = np.asarray(_to_img(a).filter(ImageFilter.GaussianBlur(0.7)), dtype=np.float32)
+    elif key == "urban_zinc":
+        a = np.zeros((S, S, 3), dtype=np.float32) + (118, 126, 134)
+        seam = (np.arange(S) % (S // 6)) < 5
+        a[:, seam] = (150, 156, 162)
+        a += n[..., None] * 8
+    else:
+        a = np.zeros((S, S, 3), dtype=np.float32) + 128
+    return _to_img(a)
+
+
+def _stone_bg(size_px: tuple[int, int], tone, rng, stone: Optional[Image.Image] = None) -> np.ndarray:
+    w, h = size_px
+    if stone is not None:
+        st = stone.convert("RGB").resize((w, h), Image.LANCZOS)
+        a = np.asarray(st, dtype=np.float32)
+        a = a / max(a.reshape(-1, 3).mean(axis=0).mean(), 1.0) * np.mean(tone)
+        a = a * (np.asarray(tone) / np.mean(tone))
+        return a
+    a = np.zeros((h, w, 3), dtype=np.float32) + tone
+    a += _noise(h, w, rng, ((32, 0.6), (8, 0.4)))[..., None] * 8
+    # fine horizontal joints every 0.4 m
+    for y in range(0, h, max(4, h // 8)):
+        a[y:y + 2] *= 0.86
+    return a
+
+
+FACADE_BAYS = 3          # bays per facade texture repeat: windows differ within it
+
+
+def facade_column(variant: int, storeys: int, px_per_m: int = 110, stone: Optional[Image.Image] = None, seed: int = 0,
+                  bay_m: float = 3.4, storey_m: float = 3.2) -> Image.Image:
+    """One bay of a Haussmann street wall, every storey above the shops: the first floor
+    with balconettes, the second (the 'etage noble') and the top floor with a continuous
+    balcony, the others with a rail inside the window. Tiles by bay (u); v runs 0..1 from
+    the first floor to the cornice."""
+    rows = []
+    for k in range(storeys):
+        if k == 1 or k == storeys - 1:
+            style = "full"
+        elif k == 0:
+            style = "window"
+        else:
+            style = "rail"
+        bays = [facade_bay(variant, px_per_m=px_per_m, stone=stone, seed=seed + 31 * k + 7 * b, bay_m=bay_m,
+                           storey_m=storey_m, style=style, tall=1.08 if k == 1 else (0.92 if k == storeys - 1 else 1.0))
+                for b in range(FACADE_BAYS)]
+        W1, H1 = bays[0].size
+        row = Image.new("RGB", (W1 * FACADE_BAYS, H1))
+        for b, im in enumerate(bays):
+            row.paste(im, (b * W1, 0))
+        rows.append(row)
+    W, H = rows[0].size
+    out = Image.new("RGB", (W, H * storeys))
+    for k, im in enumerate(rows):
+        out.paste(im, (0, H * (storeys - 1 - k)))     # floor k from the bottom
+    return out
+
+
+def facade_bay(variant: int, px_per_m: int = 160, stone: Optional[Image.Image] = None, seed: int = 0,
+               bay_m: float = 3.4, storey_m: float = 3.2, style: Optional[str] = None, tall: float = 1.0) -> Image.Image:
+    """One bay of one storey of a six-storey Paris street wall: stone, a tall French window
+    with its frame, a wrought-iron balcony rail, a moulded surround and the storey's band.
+    Tiles by bay (u) and storey (v); the window sits in the middle so neighbours meet in
+    stone. v = 0 is the storey's floor (the image's bottom row)."""
+    rng = _rng(seed * 7 + variant)
+    tones = [(214, 200, 172), (200, 194, 182), (222, 208, 182)]
+    tone = tones[variant % 3]
+    W, H = int(bay_m * px_per_m), int(storey_m * px_per_m)
+    a = _stone_bg((W, H), tone, rng, stone)
+    img = _to_img(a)
+    d = ImageDraw.Draw(img)
+    m = px_per_m
+    ww, wh = 1.25 * m, min(2.3 * tall, storey_m - 0.55) * m
+    x0 = (W - ww) / 2
+    y_floor = H - 0.15 * m          # image rows grow downward; the storey's floor is near the bottom
+    y0 = y_floor - wh - 0.1 * m
+    # surround (slightly lighter moulding)
+    sur = tuple(int(min(255, c * 1.06)) for c in tone)
+    d.rectangle([x0 - 0.14 * m, y0 - 0.28 * m, x0 + ww + 0.14 * m, y_floor], fill=sur)
+    d.rectangle([x0 - 0.2 * m, y0 - 0.34 * m, x0 + ww + 0.2 * m, y0 - 0.24 * m], fill=tuple(int(c * 0.92) for c in tone))
+    # glass and frame: two casements with transoms
+    glass = (52, 62, 72)
+    d.rectangle([x0, y0, x0 + ww, y_floor - 0.02 * m], fill=(236, 232, 222))
+    fw = 0.06 * m
+    for cx in (x0 + fw, x0 + ww / 2 + fw / 2):
+        cw = ww / 2 - 1.5 * fw
+        for (a0, a1) in ((y0 + fw, y0 + wh * 0.33), (y0 + wh * 0.33 + fw, y0 + wh * 0.66), (y0 + wh * 0.66 + fw, y_floor - fw)):
+            f = rng.uniform(0.85, 1.25)
+            g = tuple(int(c * f) for c in glass)
+            d.rectangle([cx, a0, cx + cw, a1], fill=g)
+            # a sky reflection streak in the upper panes
+            if a0 < y0 + wh * 0.4:
+                d.polygon([(cx + cw * 0.1, a1), (cx + cw * 0.5, a0), (cx + cw * 0.7, a0), (cx + cw * 0.3, a1)],
+                          fill=tuple(int(min(255, c * 1.6 + 20)) for c in g))
+    # Curtains in some windows, drawn inside the glass: pale panels at the casements' outer edges.
+    if rng.uniform() < 0.55:
+        lv = rng.uniform(195, 232)
+        cur = (int(lv), int(lv * 0.97), int(lv * 0.9))         # white to cream
+        cw2 = ww * rng.uniform(0.14, 0.24)
+        d.rectangle([x0 + fw, y0 + fw, x0 + fw + cw2, y_floor - fw], fill=cur)
+        d.rectangle([x0 + ww - fw - cw2, y0 + fw, x0 + ww - fw, y_floor - fw], fill=cur)
+    # balcony: railing across the window's lower 0.95 m (every second variant a full-width balcony)
+    rail_top = y_floor - 0.95 * m
+    style = style or ("full" if variant == 1 else "window")
+    full = style == "full"
+    bx0, bx1 = (0, W) if full else ((x0 - 0.18 * m, x0 + ww + 0.18 * m) if style == "window" else (x0, x0 + ww))
+    if full:
+        # the balcony's stone slab and its shadow under it
+        d.rectangle([0, y_floor - 0.02 * m, W, y_floor + 0.12 * m], fill=tuple(int(c * 0.86) for c in tone))
+    iron = (32, 32, 34)
+    d.rectangle([bx0, rail_top, bx1, rail_top + 0.05 * m], fill=iron)
+    d.rectangle([bx0, y_floor - 0.08 * m, bx1, y_floor], fill=tuple(int(c * 0.8) for c in tone))
+    step = 0.11 * m
+    x = bx0 + step / 2
+    while x < bx1:
+        d.line([(x, rail_top), (x, y_floor - 0.08 * m)], fill=iron, width=max(2, int(0.018 * m)))
+        x += step
+    # scrollwork: a band of small circles under the top rail
+    x = bx0 + step
+    while x < bx1 - step / 2:
+        r = 0.035 * m
+        d.ellipse([x - r, rail_top + 0.12 * m - r, x + r, rail_top + 0.12 * m + r], outline=iron, width=max(1, int(0.012 * m)))
+        x += step * 2
+    # storey band at the floor line
+    d.rectangle([0, H - 0.08 * m, W, H], fill=tuple(int(c * 0.9) for c in tone))
+    # weathering: a faint darkening under the sill
+    out = np.asarray(img, dtype=np.float32)
+    shade = np.ones((H, W), dtype=np.float32)
+    ys = int(y_floor)
+    shade[ys:min(H, ys + int(0.4 * m)), int(x0):int(x0 + ww)] *= np.linspace(0.9, 1.0, min(H, ys + int(0.4 * m)) - ys)[:, None]
+    out *= shade[..., None]
+    return _to_img(out).filter(ImageFilter.GaussianBlur(0.6))
+
+
+def shopfront_bay(px_per_m: int = 120, stone: Optional[Image.Image] = None, seed: int = 0,
+                  bay_m: float = 3.4, height_m: float = 4.4, awning: int = 0) -> Image.Image:
+    """One ground-floor bay: rusticated stone pier and a dark shop window or doorway, an
+    awning in one of a few colours across the bay."""
+    rng = _rng(seed + 11)
+    W, H = int(bay_m * px_per_m), int(height_m * px_per_m)
+    m = px_per_m
+    tone = (206, 194, 168)
+    a = _stone_bg((W, H), tone, rng, stone)
+    # rustication: deep horizontal grooves every 0.45 m
+    for y in range(0, H, int(0.45 * m)):
+        a[y:y + 4] *= 0.7
+    img = _to_img(a)
+    d = ImageDraw.Draw(img)
+    x0, x1 = 0.35 * m, W - 0.35 * m
+    top = 0.9 * m
+    d.rectangle([x0, top, x1, H], fill=(28, 30, 32))
+    # glazing with interior hints
+    for k in range(3):
+        gx0 = x0 + 0.08 * m + k * (x1 - x0 - 0.16 * m) / 3
+        gx1 = gx0 + (x1 - x0 - 0.16 * m) / 3 - 0.06 * m
+        g = rng.uniform(40, 85)
+        col = (int(g * 1.05), int(g), int(g * 0.92))           # a dim, warm-neutral interior
+        d.rectangle([gx0, top + 0.15 * m, gx1, H - 0.5 * m], fill=col)
+        d.polygon([(gx0 + 10, H - 0.5 * m), (gx0 + (gx1 - gx0) * 0.5, top + 0.15 * m), (gx0 + (gx1 - gx0) * 0.7, top + 0.15 * m),
+                   (gx0 + (gx1 - gx0) * 0.2, H - 0.5 * m)], fill=tuple(int(min(255, c * 1.5 + 25)) for c in col))
+    awn = [None, (120, 32, 32), (28, 60, 46), (36, 44, 78)][awning % 4]
+    if awn is None:
+        # no awning: a sign band in dark paint with a fanlight above the door
+        d.rectangle([x0, top - 0.05 * m, x1, top + 0.3 * m], fill=(40, 46, 44))
+        return img.filter(ImageFilter.GaussianBlur(0.5))
+    d.polygon([(x0 - 0.1 * m, top - 0.05 * m), (x1 + 0.1 * m, top - 0.05 * m), (x1 + 0.1 * m, top + 0.55 * m),
+               (x0 - 0.1 * m, top + 0.55 * m)], fill=awn)
+    for k in range(int((x1 - x0) / (0.25 * m))):
+        if k % 2:
+            xx = x0 + k * 0.25 * m
+            d.rectangle([xx, top - 0.05 * m, xx + 0.25 * m, top + 0.55 * m], fill=tuple(int(c * 1.25) for c in awn))
+    d.rectangle([0, 0, W, 0.12 * m], fill=tuple(int(c * 0.85) for c in tone))
+    return img.filter(ImageFilter.GaussianBlur(0.5))
+
+
+def mansard_bay(px_per_m: int = 120, seed: int = 0, bay_m: float = 3.4, slope_m: float = 3.9,
+                zinc: Optional[Image.Image] = None) -> Image.Image:
+    """One bay of a mansard's steep face: grey-blue zinc with standing seams and a dormer
+    window with a small pediment. v = 0 at the eaves (the image's bottom row)."""
+    rng = _rng(seed + 23)
+    W, H = int(bay_m * px_per_m), int(slope_m * px_per_m)
+    m = px_per_m
+    if zinc is not None:
+        a = np.asarray(zinc.convert("RGB").resize((W, H), Image.LANCZOS), dtype=np.float32)
+    else:
+        a = np.zeros((H, W, 3), dtype=np.float32) + (112, 120, 130)
+        for x in range(0, W, int(0.45 * m)):
+            a[:, x:x + 3] = (146, 152, 160)
+        a += _noise(H, W, rng, ((16, 1.0),))[..., None] * 6
+    img = _to_img(a)
+    d = ImageDraw.Draw(img)
+    dw, dh = 1.1 * m, 1.6 * m
+    x0 = (W - dw) / 2
+    y1 = H - 0.35 * m
+    y0 = y1 - dh
+    stone = (214, 204, 182)
+    d.rectangle([x0 - 0.12 * m, y0, x0 + dw + 0.12 * m, y1], fill=stone)
+    d.polygon([(x0 - 0.22 * m, y0), (x0 + dw / 2, y0 - 0.45 * m), (x0 + dw + 0.22 * m, y0)], fill=stone)
+    d.rectangle([x0 + 0.08 * m, y0 + 0.1 * m, x0 + dw - 0.08 * m, y1 - 0.08 * m], fill=(40, 46, 54))
+    d.line([(x0 + dw / 2, y0 + 0.1 * m), (x0 + dw / 2, y1 - 0.08 * m)], fill=(225, 222, 214), width=max(2, int(0.04 * m)))
+    d.line([(x0 + 0.08 * m, y0 + dh * 0.4), (x0 + dw - 0.08 * m, y0 + dh * 0.4)], fill=(225, 222, 214), width=max(2, int(0.04 * m)))
+    # gutter at the eaves
+    d.rectangle([0, H - 0.12 * m, W, H], fill=(96, 100, 106))
+    return img
+
+
+def road_markings(asphalt: Image.Image, width_m: float = 14.0, tile_m: float = 6.0, px_per_m: int = 96) -> Image.Image:
+    """A roadway one texture wide: u along (repeats every tile_m), v across the whole
+    width (0..1, no repeat): white edge lines and a dashed centre line on the asphalt."""
+    W, H = int(tile_m * px_per_m), int(width_m * px_per_m)
+    base = np.asarray(asphalt.convert("RGB").resize((W, W), Image.LANCZOS), dtype=np.float32)
+    a = np.tile(base, (int(math.ceil(H / W)), 1, 1))[:H]
+    paint = np.array([214, 212, 204], dtype=np.float32)
+    def band(v0, v1, x0=0, x1=W):
+        r0, r1 = int(H - v1 * H), int(H - v0 * H)
+        a[r0:r1, x0:x1] = a[r0:r1, x0:x1] * 0.25 + paint * 0.75
+    lw = 0.13 / width_m
+    band(0.5 / width_m, 0.5 / width_m + lw)
+    band(1 - 0.5 / width_m - lw, 1 - 0.5 / width_m)
+    band(0.5 - lw / 2, 0.5 + lw / 2, 0, W // 2)
+    return _to_img(a)
+
+
+def railing(px_per_m: int = 160, panel_m: float = 1.2, height_m: float = 0.73) -> Image.Image:
+    """One 1.2 m panel of a cast-iron railing, RGBA (alpha cuts it out): a heavy top rail,
+    a bottom rail and a mid rail, square balusters with a collar, posts at the panel ends.
+    Straight members only: rings and scrolls alias into jagged cut-outs at a distance.
+    The iron is dark green-grey with a lit upper edge on each member. v = 0 at the curb."""
+    W, H = int(panel_m * px_per_m), int(height_m * px_per_m)
+    a = np.zeros((H, W, 4), dtype=np.uint8)
+    iron = np.array([44, 54, 50], dtype=np.float32)
+    m = px_per_m
+    def put(x0, y0, x1, y1, shade=1.0):
+        x0, x1 = max(0, int(x0)), min(W, int(x1))
+        y0, y1 = max(0, int(y0)), min(H, int(y1))
+        if x1 <= x0 or y1 <= y0:
+            return
+        g = np.linspace(1.25, 0.8, x1 - x0)[None, :, None] * shade    # rounded: lit on one side
+        a[y0:y1, x0:x1, :3] = np.clip(iron * g, 0, 255).astype(np.uint8)
+        a[y0:y1, x0:x1, 3] = 255
+    t = 0.05 * m
+    put(0, 0, W, t * 1.3, 1.15)                       # top rail (image row 0 is the top)
+    put(0, H - t, W, H)                                # bottom rail
+    put(0, 0.3 * H, W, 0.3 * H + t * 0.6)              # mid rail
+    n = 10
+    for k in range(n):
+        x = (k + 0.5) * W / n
+        put(x - t * 0.35, 0, x + t * 0.35, H)
+        put(x - t * 0.6, 0.62 * H, x + t * 0.6, 0.62 * H + t * 0.7, 1.1)   # collar
+    put(0, 0, t * 0.9, H, 1.05)                        # post at the panel end
+    return Image.fromarray(a, "RGBA")
+
+
+def prop_atlas(key: str) -> Image.Image:
+    """Colour atlases the prop meshes' UVs point into."""
+    S = 64
+    a = np.zeros((S, S, 3), dtype=np.uint8)
+    if key == "urban_lamp":
+        a[:, : S // 2] = (34, 44, 38)          # Paris lamp-post green-black
+        a[:, S // 2: 3 * S // 4] = (40, 40, 40)
+        a[:, 3 * S // 4:] = (236, 226, 196)    # lantern glass, lit pale
+    elif key == "urban_bench":
+        a[:, : S // 2] = (36, 40, 38)
+        a[:, S // 2:] = (124, 88, 54)          # wood slats
+    elif key == "urban_bollard":
+        a[:] = (30, 32, 34)
+    return Image.fromarray(a)
+
+
+def tint_match(img: Image.Image, target_rgb: Optional[tuple], strength: float = 0.6) -> Image.Image:
+    """Move an image's brightness toward target_rgb's (the photograph's built pixels), keeping
+    its own hue: the built pixels mix stone with foliage and sky glare, and a full colour
+    match turned the limestone green (r6 dev)."""
+    if target_rgb is None:
+        return img
+    a = np.asarray(img.convert("RGB"), dtype=np.float32)
+    lum = float((a.reshape(-1, 3) @ np.array([0.299, 0.587, 0.114])).mean())
+    tl = float(np.asarray(target_rgb, dtype=np.float32) @ np.array([0.299, 0.587, 0.114]))
+    gain = float(np.clip((tl / max(lum, 1.0)) ** strength, 0.75, 1.15))
+    return _to_img(a * gain)
+
+
+def slabs(grain: Optional[Image.Image], size: int = 1024, seed: int = 0, tone=(176, 172, 164), rows: int = 5,
+          len_range=(0.18, 0.32)) -> Image.Image:
+    """Paving slabs laid out here (no repeats inside the tile) with a generated stone's grain:
+    each slab a crop of the grain at its own offset and tone, darker worn joints."""
+    rng = _rng(seed + 401)
+    if grain is not None:
+        g = np.asarray(grain.convert("L").resize((size, size), Image.LANCZOS), dtype=np.float32)
+        g = (g - g.mean()) / max(g.std(), 1e-3)
+    else:
+        g = _noise(size, size, rng, ((128, 0.25), (32, 0.35), (8, 0.25), (2, 0.15))) * 2.2
+        g += rng.normal(0, 0.35, (size, size))
+    layout = _blocks(size, rows, len_range, tone, 0.05, (96, 94, 90), 3, rng, offset=0.0)
+    joint = np.all(np.abs(layout - np.array([96, 94, 90])) < 1, axis=-1)
+    shift = np.roll(np.roll(g, int(rng.integers(size)), 0), int(rng.integers(size)), 1)
+    a = layout + (0.5 * g + 0.5 * shift)[..., None] * 9.0
+    a[joint] = a[joint] * 0.55 + 30
+    a *= (1.0 - 0.06 * np.clip(_noise(size, size, rng, ((4, 1.0),)), 0, 1))[..., None]
+    return _to_img(a).filter(ImageFilter.GaussianBlur(0.6))
+
+
+def build_textures(generate: Optional[Callable[[str, int, int], Optional[Image.Image]]] = None,
+                   seed: int = 0, built_rgb: Optional[tuple] = None, log: Callable[[str], None] = print) -> dict:
+    """{mesh key: PIL image} for every urban mesh key. `generate(prompt, size, seed)` makes a
+    seamless material (None: procedural only)."""
+    gen: dict[str, Optional[Image.Image]] = {}
+    if generate is not None:
+        # Asphalt and zinc stay drawn: FLUX gave rubber tiles and a corrugated roof with artefacts.
+        for key in ("urban_ashlar", "urban_coping", "urban_cobbles", "urban_flagstones", "urban_plain", "urban_stone_face"):
+            try:
+                gen[key] = generate(PROMPTS[key], 1024, seed + len(gen))
+                if gen[key] is not None:
+                    log(f"urban texture {key}: generated")
+            except Exception as exc:     # a failed generation falls back to the drawn texture
+                log(f"urban texture {key}: generation failed ({type(exc).__name__}: {exc}); procedural")
+                gen[key] = None
+    out = {}
+    for key in ("urban_ashlar", "urban_coping", "urban_cobbles", "urban_flagstones", "urban_asphalt", "urban_plain", "urban_zinc"):
+        img = gen.get(key) or procedural(key, seed)
+        if key in ("urban_ashlar", "urban_coping", "urban_plain"):
+            img = tint_match(img, built_rgb, 0.5)
+        out[key] = img
+    # Paving: slabs laid out procedurally over generated stone grain (FLUX's own flagstones
+    # repeated inside the image, a visible grid on the bridge footway).
+    out["urban_flagstones"] = slabs(None, seed=seed)
+    # The river face below the coping: the same masonry, darker and greener toward the water line.
+    qa = np.asarray(out["urban_ashlar"].convert("RGB"), dtype=np.float32)
+    rows = np.linspace(0.0, 1.0, qa.shape[0])[:, None, None]          # 0 top .. 1 bottom of one repeat
+    out["urban_quaywall"] = _to_img(qa * (0.80 - 0.14 * rows) * np.array([0.98, 1.0, 0.97]))
+    out["urban_road"] = road_markings(out["urban_asphalt"])
+    out["urban_bridge_road"] = road_markings(out["urban_asphalt"], width_m=14.9)
+    out["urban_bridge_walk"] = out["urban_flagstones"]
+    out["urban_bridge_stone"] = out["urban_ashlar"]
+    out["urban_bridge_railing"] = railing()
+    out["urban_balcony_rail"] = railing(height_m=0.95)
+    stone = gen.get("urban_stone_face")
+    if stone is not None:
+        stone = tint_match(stone, built_rgb, 0.5)
+    for v in range(3):
+        for n in (5, 6):
+            out[f"urban_facade_{v}_{n}"] = facade_column(v, n, stone=stone, seed=seed)
+    for k in range(3):
+        out[f"urban_shopfront_{k}"] = shopfront_bay(stone=stone, seed=seed + 5 * k, awning=k)
+    out["urban_mansard"] = mansard_bay(seed=seed, zinc=gen.get("urban_zinc"))
+    for k in ("urban_lamp", "urban_bench", "urban_bollard"):
+        out[k] = prop_atlas(k)
+    return out

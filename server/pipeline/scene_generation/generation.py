@@ -97,6 +97,9 @@ class SceneGenerationConfiguration(PipelineStageConfiguration):
         plan_population_density_m2: dict[str, float] | None = None,
         plan_population_margin_deg: float = 20.0,
         plan_population_drift: float = 1.0,
+        plan_population_drift_wavelength_m: tuple = (2.5, 8.0),
+        plan_population_clump: float = 0.0,
+        vegetation_lean_deg: dict | None = None,
         plan_population_jitter_m: float = 0.12,
         species_min_mesh_angular_px: float = 40.0,
     ):
@@ -128,6 +131,11 @@ class SceneGenerationConfiguration(PipelineStageConfiguration):
         # A species is dealt in drifts a few metres across rather than plant by plant
         # (plan_population.SpeciesDrifts; 0 deals every plant on its own).
         self.plan_population_drift = float(plan_population_drift)
+        self.plan_population_drift_wavelength_m = tuple(float(v) for v in plan_population_drift_wavelength_m)
+        # Strength of the foreground fill's density field (0: an even spread).
+        self.plan_population_clump = float(plan_population_clump)
+        # Standard deviation of a plant's lean from upright, per class (degrees).
+        self.vegetation_lean_deg = {str(k).lower(): float(v) for k, v in (vegetation_lean_deg or {}).items()}
         # ...and moved up to this far off the painter's grid (relabel_population).
         self.plan_population_jitter_m = float(plan_population_jitter_m)
         # A species mesh (one plant, a few hundred faces, its own card beyond the
@@ -1416,7 +1424,9 @@ class SceneGenerationStage(PipelineStage):
 
             if self.config.plan_population and plan is not None and species_info:
                 from pipeline.scene_generation.plan_population import SpeciesDrifts, relabel_population
-                drifts = SpeciesDrifts(self.seed, strength=self.config.plan_population_drift)
+                drifts = SpeciesDrifts(self.seed, strength=self.config.plan_population_drift,
+                                       wavelength_m=self.config.plan_population_drift_wavelength_m)
+                clumps = SpeciesDrifts(self.seed + 1, strength=self.config.plan_population_clump, wavelength_m=(2.0, 6.0))
                 yaw_rad = math.radians(float(scene.skybox_rotation or 0.0))
                 half_fov = self._captured_half_fov_deg(context)
 
@@ -1483,7 +1493,7 @@ class SceneGenerationStage(PipelineStage):
                             (float(camera_xz[0]), float(camera_xz[1])), self.config.plan_population_near_m,
                             bf_max, cone_fraction, pcls, np.random.default_rng((self.seed, 29)),
                             ok_ground=ok_ground, density_table=self.config.plan_population_density_m2,
-                            drifts=drifts,
+                            drifts=drifts, clumps=clumps,
                         )
                         for meta in filled:
                             context.add_object(f"metadata_{object_count}", meta)
@@ -2520,7 +2530,16 @@ class SceneGenerationStage(PipelineStage):
                             else:
                                 self.log_info(f"  object {idx} ({cls}): not fitted to its cut-out in the photograph")
                     else:
-                        mesh_obj.set_rotation(0.0, float(rng.uniform(0.0, 360.0)), 0.0)
+                        lean = self.config.vegetation_lean_deg.get(cls, 0.0) if not using_card else 0.0
+                        if lean > 0.0:
+                            # No two plants stand quite plumb (the ring judge, r5: cloned
+                            # firs, flowers in rows): a lean about the plant's base, which
+                            # the species meshes stand on.
+                            lrng = np.random.default_rng((self.seed, idx, 31))
+                            lx, lz = (float(np.clip(v, -2.5 * lean, 2.5 * lean)) for v in lrng.normal(0.0, lean, 2))
+                            mesh_obj.set_rotation(lx, float(rng.uniform(0.0, 360.0)), lz)
+                        else:
+                            mesh_obj.set_rotation(0.0, float(rng.uniform(0.0, 360.0)), 0.0)
                     mesh_obj.set_scale(scale_x, scale_y, scale_z)
                     if always_mesh and not using_card:
                         ext = category_mesh.mesh.bounds[1] - category_mesh.mesh.bounds[0]

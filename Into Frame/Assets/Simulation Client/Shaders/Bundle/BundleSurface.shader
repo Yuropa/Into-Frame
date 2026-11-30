@@ -17,6 +17,10 @@ Shader "IntoFrame/Bundle/Surface"
         [Enum(UnityEngine.Rendering.BlendMode)] _DstBlend ("Dst Blend", Float) = 0
         _OffsetFactor ("Depth Offset Factor", Float) = 0
         _OffsetUnits ("Depth Offset Units", Float) = 0
+        _IFShade ("Scene shade taken (0..1, lighting.glsl)", Float) = 0
+        _IFHazed ("Air drawn over it (0/1)", Float) = 0
+        _DetailMap ("Terrain detail (linear data, REPEAT)", 2D) = "gray" {}
+        _Detail ("Terrain detail (mode, period m, gain, 0)", Vector) = (0, 4, 1, 0)
     }
     SubShader
     {
@@ -43,9 +47,27 @@ Shader "IntoFrame/Bundle/Surface"
             #pragma multi_compile_local _ _IF_VERTEX_COLOR
             #pragma multi_compile_local _ _ALPHATEST_ON
             #pragma multi_compile_local _ _IF_OCCLUSION
+            #pragma multi_compile_local _ _IF_LIGHT_ATTR _IF_LIGHT_MAP
+            #pragma multi_compile_local _ _IF_DETAIL
+            // The sun's shadow map round the viewer (URP's main light; the loader makes one).
+            #pragma multi_compile _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE
+            #pragma multi_compile_fragment _ _SHADOWS_SOFT
 
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Shadows.hlsl"
             #include "BundleCommon.hlsl"
+            #include "LightingCommon.hlsl"
+
+            TEXTURE2D(_IF_LightMap); SAMPLER(sampler_IF_LightMap);   // the ground's baked sun (r) and sky (g)
+            
+            // FORMAT light.lightMap: the ground's baked sun and sky seen where a plant stands (1, 1 outside).
+            float2 IF_LightMapAt(float3 worldPos)
+            {
+                float3 g = IF_ToGL(worldPos);
+                float2 q = (g.xz - _IF_LmRect.xy) * _IF_LmRect.zw;
+                if (_IF_LmRect.z <= 0.0 || any(q <= 0.0) || any(q >= 1.0)) return float2(1.0, 1.0);
+                return SAMPLE_TEXTURE2D_LOD(_IF_LightMap, sampler_IF_LightMap, float2(q.x, 1.0 - q.y), 0).rg;
+            }
 
             TEXTURE2D(_BaseMap); SAMPLER(sampler_BaseMap);
             TEXTURE2D(_OcclusionMap); SAMPLER(sampler_OcclusionMap);
@@ -55,7 +77,19 @@ Shader "IntoFrame/Bundle/Surface"
                 float  _Cutoff;
                 float4 _Sway;
                 float  _Cull, _ZWrite, _SrcBlend, _DstBlend, _OffsetFactor, _OffsetUnits;
+                float  _IFShade, _IFHazed;
+                float4 _Detail;
+                float4 _BaseMap_TexelSize;
             CBUFFER_END
+
+            // The terrain detail (docs/viewer/terrain.glsl, translated to TerrainCommon.hlsl): the
+            // host's sampler of the bundle's detail texture (linear data, REPEAT).
+            TEXTURE2D(_DetailMap); SAMPLER(sampler_DetailMap);
+            float3 terrain_detail_tex(float2 uv, float2 dx, float2 dy)
+            {
+                return SAMPLE_TEXTURE2D_GRAD(_DetailMap, sampler_DetailMap, uv, dx, dy).rgb;
+            }
+            #include "TerrainCommon.hlsl"
 
             struct Attributes
             {
@@ -63,6 +97,8 @@ Shader "IntoFrame/Bundle/Surface"
                 float3 normalOS   : NORMAL;
                 float2 uv         : TEXCOORD0;
                 float4 color      : COLOR;
+                float3 light      : TEXCOORD3;      // the bundle's _LIGHT: sun seen, sky seen, photo
+                float3 detailw    : TEXCOORD4;      // the bundle's _DETAILW: the detail layers' weights
                 UNITY_VERTEX_INPUT_INSTANCE_ID
             };
 
@@ -72,6 +108,9 @@ Shader "IntoFrame/Bundle/Surface"
                 float2 uv         : TEXCOORD0;
                 float3 normalWS   : TEXCOORD1;
                 float4 color      : COLOR;
+                float3 positionWS : TEXCOORD2;
+                float3 light      : TEXCOORD3;
+                float3 detailw    : TEXCOORD4;
                 UNITY_VERTEX_OUTPUT_STEREO
             };
 
@@ -88,6 +127,15 @@ Shader "IntoFrame/Bundle/Surface"
                 o.normalWS = TransformObjectToWorldNormal(i.normalOS);
                 o.uv = i.uv;
                 o.color = i.color;
+                o.positionWS = ws;
+                o.detailw = i.detailw;
+            #if defined(_IF_LIGHT_ATTR)
+                o.light = i.light;
+            #elif defined(_IF_LIGHT_MAP)
+                o.light = float3(IF_LightMapAt(ws), 0.0);   // where the plant stands
+            #else
+                o.light = float3(1.0, 1.0, 0.0);
+            #endif
                 return o;
             }
 
@@ -99,6 +147,14 @@ Shader "IntoFrame/Bundle/Surface"
                 c.rgb = IF_SrgbToLinear(c.rgb);      // stored sRGB, filtered as stored (render-scene)
             #endif
                 c *= _BaseColor;
+            #if defined(_IF_DETAIL)
+                // The base terrain's bake holds its tiles' low frequencies; the detail brings the
+                // high ones back (mode 1), or fills in where an overlay's own texels are magnified
+                // (mode 2), as render-scene and the viewer do.
+                float tdAmt = _Detail.x > 1.5 ? terrain_detail_amount(i.uv, _BaseMap_TexelSize.zw) : 1.0;
+                c.rgb = terrain_detail(c.rgb, i.detailw, i.positionWS, cross(ddx(i.positionWS), ddy(i.positionWS)),
+                                       tdAmt, _Detail.y, _Detail.z);
+            #endif
                 float ao = 1.0;
             #if defined(_IF_OCCLUSION)
                 ao = SAMPLE_TEXTURE2D(_OcclusionMap, sampler_OcclusionMap, i.uv).r;
@@ -119,8 +175,95 @@ Shader "IntoFrame/Bundle/Surface"
             #else
                 float3 rgb = IF_Light(c.rgb, n, false, ao);
             #endif
+                // The scene light (docs/viewer/lighting.glsl, as render-scene and the viewer): the
+                // shade from the baked sun and sky and this sun's shadow map, then the air.
+                float shadowLit = 1.0;
+            #if defined(_MAIN_LIGHT_SHADOWS) || defined(_MAIN_LIGHT_SHADOWS_CASCADE)
+                shadowLit = MainLightRealtimeShadow(TransformWorldToShadowCoord(i.positionWS));
+            #endif
+                rgb *= lerp(float3(1.0, 1.0, 1.0), if_light_mod(_IF_Tone.rgb, i.light.x, i.light.y, shadowLit, i.light.z), _IFShade);
+                if (_IFHazed > 0.5) rgb = if_haze(rgb, distance(_WorldSpaceCameraPos, i.positionWS), _IF_Haze);
             #endif
                 return half4(rgb * _IF_Exposure, c.a);
+            }
+            ENDHLSL
+        }
+
+        // Casting into the sun's shadow map: the same sway and cutout as the forward pass.
+        Pass
+        {
+            Name "ShadowCaster"
+            Tags { "LightMode" = "ShadowCaster" }
+            ZWrite On
+            ZTest LEqual
+            ColorMask 0
+            Cull [_Cull]
+
+            HLSLPROGRAM
+            #pragma target 3.5
+            #pragma vertex ShadowVert
+            #pragma fragment ShadowFrag
+            #pragma multi_compile_instancing
+            #pragma multi_compile_local _ _IF_SWAY
+            #pragma multi_compile_local _ _ALPHATEST_ON
+
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Shadows.hlsl"
+            #include "BundleCommon.hlsl"
+
+            float3 _LightDirection;     // set by URP for the shadow pass
+
+            TEXTURE2D(_BaseMap); SAMPLER(sampler_BaseMap);
+            CBUFFER_START(UnityPerMaterial)
+                float4 _BaseMap_ST;
+                float4 _BaseColor;
+                float  _Cutoff;
+                float4 _Sway;
+                float  _Cull, _ZWrite, _SrcBlend, _DstBlend, _OffsetFactor, _OffsetUnits;
+                float  _IFShade, _IFHazed;
+                float4 _Detail;
+                float4 _BaseMap_TexelSize;
+            CBUFFER_END
+
+            struct SAttributes
+            {
+                float4 positionOS : POSITION;
+                float3 normalOS   : NORMAL;
+                float2 uv         : TEXCOORD0;
+                UNITY_VERTEX_INPUT_INSTANCE_ID
+            };
+            struct SVaryings
+            {
+                float4 positionCS : SV_POSITION;
+                float2 uv         : TEXCOORD0;
+            };
+
+            SVaryings ShadowVert(SAttributes i)
+            {
+                SVaryings o = (SVaryings)0;
+                UNITY_SETUP_INSTANCE_ID(i);
+                float3 ws = TransformObjectToWorld(i.positionOS.xyz);
+            #if defined(_IF_SWAY)
+                ws = IF_Sway(ws, TransformObjectToWorld(float3(0, 0, 0)), i.positionOS.xyz, _Sway);
+            #endif
+                float3 nws = TransformObjectToWorldNormal(i.normalOS);
+                float4 cs = TransformWorldToHClip(ApplyShadowBias(ws, nws, _LightDirection));
+            #if UNITY_REVERSED_Z
+                cs.z = min(cs.z, UNITY_NEAR_CLIP_VALUE);
+            #else
+                cs.z = max(cs.z, UNITY_NEAR_CLIP_VALUE);
+            #endif
+                o.positionCS = cs;
+                o.uv = i.uv;
+                return o;
+            }
+
+            half4 ShadowFrag(SVaryings i) : SV_Target
+            {
+            #if defined(_ALPHATEST_ON)
+                clip(SAMPLE_TEXTURE2D(_BaseMap, sampler_BaseMap, i.uv).a * _BaseColor.a - _Cutoff);
+            #endif
+                return 0;
             }
             ENDHLSL
         }

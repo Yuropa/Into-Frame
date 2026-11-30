@@ -258,9 +258,10 @@ def _attrs(glb: GLB, prim, flip_v=True, extra: dict | None = None, normals: bool
 
 class _Prim:
     """A primitive's arrays, indexed."""
-    def __init__(self, positions, normals, texcoord_0, indices, texcoord_1=None, color_0=None, material=None):
+    def __init__(self, positions, normals, texcoord_0, indices, texcoord_1=None, color_0=None, material=None, weights_0=None):
         self.positions, self.normals, self.texcoord_0, self.indices = positions, normals, texcoord_0, indices
         self.texcoord_1, self.color_0, self.material = texcoord_1, color_0, material
+        self.weights_0 = weights_0      # the scene light baked per vertex (render-scene's _light, the bundle's _LIGHT)
 
 
 def _smooth_normals(pos: np.ndarray, tri: np.ndarray) -> np.ndarray:
@@ -277,7 +278,7 @@ def _indexed(prim, keep_normals: bool) -> _Prim:
     facets; the terrain and the backdrops take smooth normals, a third of the size)."""
     if prim.indices is not None:
         return _Prim(prim.positions, prim.normals, prim.texcoord_0, np.asarray(prim.indices).reshape(-1, 3),
-                     prim.texcoord_1, prim.color_0, prim.material)
+                     prim.texcoord_1, prim.color_0, prim.material, getattr(prim, "_light", None))
     cols = [np.asarray(prim.positions, dtype=np.float32)]
     for a in (prim.texcoord_0, prim.texcoord_1, prim.color_0):
         if a is not None:
@@ -290,7 +291,38 @@ def _indexed(prim, keep_normals: bool) -> _Prim:
     pick = lambda a: None if a is None else np.asarray(a, dtype=np.float32)[first]  # noqa: E731
     pos = pick(prim.positions)
     normals = pick(prim.normals) if keep_normals else _smooth_normals(pos, tri)
-    return _Prim(pos, normals, pick(prim.texcoord_0), tri, pick(prim.texcoord_1), pick(prim.color_0), prim.material)
+    return _Prim(pos, normals, pick(prim.texcoord_0), tri, pick(prim.texcoord_1), pick(prim.color_0), prim.material,
+                 pick(getattr(prim, "_light", None)))
+
+
+def _light_attr(glb: "GLB", w) -> dict:
+    """The scene light baked per vertex (render-scene's _light: sun seen, sky seen, photo) as
+    the bundle's _LIGHT (VEC3), for docs/viewer/lighting.glsl; {} without one."""
+    if w is None:
+        return {}
+    return {"_LIGHT": glb.accessor(np.ascontiguousarray(np.asarray(w, dtype=np.float32)[:, :3]), "VEC3")}
+
+
+def _light_extras(prim) -> dict:
+    """How lighting.glsl treats the primitive (render-scene's `_if`): shade (0..1, how much of
+    the scene's shade it takes) and hazed (the air drawn over it)."""
+    mode = getattr(prim, "_if", None)
+    if mode is None:
+        return {}
+    return {"shade": round(float(mode[0]), 3), "hazed": bool(mode[1] > 0.5)}
+
+
+def _light_manifest(light: dict | None) -> dict:
+    """manifest.light's scene-light block (docs/viewer/lighting.glsl): the shade tone, the air,
+    the radius of the sun shadow map round the viewer."""
+    if not light:
+        return {}
+    h = light.get("haze") or {}
+    return {"shadowTone": [round(float(v), 4) for v in light["tone"]],
+            "haze": {"color": [round(float(v), 4) for v in h.get("color", (0.8, 0.85, 0.9))], "scaleM": round(float(h.get("scaleM", 1e9)), 1),
+                     "evidence": h.get("evidence")},
+            "shadowRadiusM": float(light.get("shadowRadiusM", 60.0)),
+            **({"skyZenith": light["sky"][0], "skyHorizon": light["sky"][1]} if light.get("sky") else {})}
 
 
 def _cone_image(context, image, args, path: Path) -> dict | None:
@@ -339,6 +371,7 @@ def main() -> int:
                     help="degrees round the photographed cone carried at the photograph's resolution (0: no cone patches)")
     ap.add_argument("--budget-mb", type=float, default=40.0)
     ap.add_argument("--walk-radius", type=float, default=3.0)
+    ap.add_argument("--material", type=Path, default=None, help="a splat material dir to use for the terrain (render-scene --material)")
     args = ap.parse_args()
 
     rs = _renderer()
@@ -359,7 +392,7 @@ def main() -> int:
 
     # The renderer's options as render-scene sets them by default, with its exposure-fit block.
     ns = argparse.Namespace(run_dir=run_dir, scene=scene_path, no_grass=True, only="", exclude="", env_exclude=None,
-                            flat_terrain=False, material=None, terrain_texture=2048, pano_uv="baked", sun_scale=2.0,
+                            flat_terrain=False, material=args.material, terrain_texture=2048, pano_uv="baked", sun_scale=2.0,
                             ambient=0.45, exposure=1.0, animate=10.0, sun_az_el=None, no_fit=False,
                             ambient_tint=None, object_gain=1.0, object_gains={})
     fit = (scene.get("lighting") or {}).get("fit")
@@ -460,7 +493,10 @@ def main() -> int:
             poses = prim.poses if prim.poses is not None else np.eye(4)[None]
             mats = [pose @ p for p in poses]
             sw = rs.kind_key(key) if getattr(prim, "_sway", None) is not None and rs.kind_key(key) in vegetation else None
-            entry = static.setdefault(key, {"matrices": [], "sway": sw, "castShadow": not bool(getattr(node.mesh, "no_shadow", False)),
+            entry = static.setdefault(key, {"matrices": [], "sway": sw,
+                                            "castShadow": ktype != "billboard" and not bool(getattr(node.mesh, "no_shadow", False)),
+                                            **({"shade": round(float(prim._if[0]), 3), "hazed": bool(prim._if[1] > 0.5)}
+                                               if getattr(prim, "_if", None) is not None else {}),
                                             "billboard": ktype == "billboard"})
             entry["matrices"] += [[round(float(v), 5) for v in m.T.ravel()] for m in mats]
             continue
@@ -487,7 +523,7 @@ def main() -> int:
             wdesc = _mat_desc(prim.material, max_size=args.env_texture)
             water.node(water.mesh(_attrs(water, ip, extra=extra, normals=False), ip.indices,
                                   water.material(wdesc), "water"),
-                       "water", pose, {"role": "water", "kind": wk})
+                       "water", pose, {"role": "water", "kind": wk, **_light_extras(prim)})
             water_cone = _cone_image(context, wdesc["image"], args, out / "water_cone.jpg")
             if water_cone:
                 log(f"water: cone patch {water_cone.pop('_size')} px at uv {water_cone['rect']}")
@@ -503,8 +539,9 @@ def main() -> int:
             # photograph's resolution inside the cone (util.captured_cone.sharpen_strip),
             # a few hundred rows tall; kept at that width, not the sphere's 4096.
             desc["maxSize"] = args.strip_texture
-        env.node(env.mesh(_attrs(env, ip, normals=not desc["unlit"]), ip.indices, env.material(desc), name), name, pose,
-                 {"role": role, "unlit": bool(desc["unlit"])})
+        env.node(env.mesh(_attrs(env, ip, normals=not desc["unlit"], extra=_light_attr(env, ip.weights_0)), ip.indices,
+                          env.material(desc), name), name, pose,
+                 {"role": role, "unlit": bool(desc["unlit"]), **_light_extras(prim)})
 
     # The terrain, and its overlays sharing its vertices: render-scene draws each overlay on
     # the terrain's own vertices pulled a hair toward the camera (x0.998, x0.999), indexed
@@ -514,6 +551,20 @@ def main() -> int:
     params = context.input_object(ContextKey.HEIGHT_MAP_PARAMS) or {}
     half = float(params.get("grid_size_meters", 200.0)) / 2.0
     shared = None
+    # The terrain detail (render-scene.terrain_detail_texture, docs/viewer/terrain.glsl).
+    detail = getattr(builder, "_detail", None)
+    detail_w = None
+    terrain_block = None
+    if detail is not None:
+        try:
+            detail["image"].convert("RGB").save(out / "terrain_detail.jpg", "JPEG", quality=90, subsampling=0, optimize=True)
+        except OSError:
+            # libjpeg's optimiser runs out of its buffer on a large image ("Suspension
+            # not allowed here"); the same image without it.
+            detail["image"].convert("RGB").save(out / "terrain_detail.jpg", "JPEG", quality=90, subsampling=0)
+        terrain_block = {"detail": {"image": "terrain_detail.jpg", "periodM": round(float(detail["period"]), 5),
+                                    "gain": round(float(detail["gain"]), 4)}}
+        log(f"terrain detail: {detail['image'].size[0]} px, period {detail['period']:.2f} m")
     if terrain is not None:
         tnode, tprim, tpose = terrain
         full = [o for o in overlays if o[1].indices is not None and o[1].color_0 is not None
@@ -546,8 +597,26 @@ def main() -> int:
             uv = np.stack([(-tpos[:, 0] + half) / (2.0 * half), (tpos[:, 2] + half) / (2.0 * half)], axis=-1).astype(np.float32)
             a = {"POSITION": env.accessor(tpos, "VEC3", minmax=True), "NORMAL": env.accessor(nrm, "VEC3"),
                  "TEXCOORD_0": env.accessor(uv, "VEC2")}
+            if getattr(tprim, "_light", None) is not None:
+                # The corners' baked light onto the shared vertices.
+                wl = np.ones((len(tpos), 3), dtype=np.float32); wl[:, 2] = 0.0
+                wc = np.asarray(tprim._light, dtype=np.float32)
+                if tprim.indices is not None:
+                    wc = wc[np.asarray(tprim.indices).ravel()]
+                wl[idx] = wc
+                a.update(_light_attr(env, wl))
+            textra = {}
+            if detail is not None:
+                # The terrain detail's layer weights at each vertex (docs/viewer/terrain.glsl);
+                # the bundle's x is the server's -x.
+                # (normalized bytes, a fourth padding the element to four bytes as glTF asks)
+                dwv = np.zeros((len(tpos), 4), dtype=np.uint8)
+                dwv[:, :3] = np.clip(np.rint(detail["weights"](-tpos[:, 0], tpos[:, 2]) * 255.0), 0, 255)
+                a["_DETAILW"] = detail_w = env.accessor(dwv, "VEC4")
+                textra["detail"] = 1
             shared = (a["POSITION"], a["NORMAL"], len(tpos))
-            env.node(env.mesh(a, tri, env.material(desc), "terrain"), "terrain", tpose, {"role": "terrain", "unlit": False})
+            env.node(env.mesh(a, tri, env.material(desc), "terrain"), "terrain", tpose,
+                     {"role": "terrain", "unlit": False, **_light_extras(tprim), **textra})
         else:
             ip = _indexed(tprim, keep_normals=False)
             env.node(env.mesh(_attrs(env, ip), ip.indices, env.material(desc), "terrain"), "terrain", tpose,
@@ -583,13 +652,26 @@ def main() -> int:
             desc["maxSize"] = args.strip_texture
             desc["clamp"] = True
             log(f"panorama layer: cone patch {desc['image'].shape[1]}x{desc['image'].shape[0]} px over {len(np.asarray(ip.indices).reshape(-1, 3))} faces")
+        dextra = {}
+        if getattr(prim, "_detail", None) is not None:
+            # COLOR_0 rgb carries render-scene's detail weights (terrain.glsl), not a tint: the
+            # bundle gives them their own attribute (the terrain's, shared) and keeps a white tint.
+            colour = colour.copy(); colour[:, :3] = 1.0
+            if detail_w is not None and shared is not None and a.get("POSITION") == shared[0]:
+                a["_DETAILW"] = detail_w
+                dextra["detail"] = 2
         a["COLOR_0"] = env.accessor(np.clip(np.rint(colour * 255.0), 0, 255).astype(np.uint8), "VEC4")
-        extras = {"role": "terrainOverlay", "unlit": bool(desc["unlit"]), "overlayOrder": order}
+        a.update(_light_attr(env, getattr(ip, "weights_0", None) if isinstance(ip, _Prim) else getattr(prim, "_light", None)))
+        extras = {"role": "terrainOverlay", "unlit": bool(desc["unlit"]), "overlayOrder": order, **_light_extras(prim), **dextra}
         if cone:
             extras["conePatch"] = True
         env.node(env.mesh(a, ip.indices, env.material(desc), f"terrain_overlay_{order}"), f"terrain_overlay_{order}", pose, extras)
 
     total = env.save(out / "env.glb")
+    if terrain_block is not None:
+        total += (out / "terrain_detail.jpg").stat().st_size
+    elif (out / "terrain_detail.jpg").exists():
+        (out / "terrain_detail.jpg").unlink()
     if water is not None:
         total += water.save(out / "water.glb")
     if water_cone:
@@ -683,6 +765,7 @@ def main() -> int:
         "models": models,
         "instances": "instances.json",
         "grass": grass,
+        "terrain": terrain_block,
         "motion": {
             "wind": {"dir": [round(-math.sin(wd), 6), round(math.cos(wd), 6)], "speedMs": max(float(wind.get("speedMs", 2.0)), 0.5),
                      "gustiness": float(wind.get("gustiness", 0.4))},
@@ -694,8 +777,18 @@ def main() -> int:
         },
         "light": {"sunDir": [round(float(v), 6) for v in d * mirror], "sunColor": [round(v, 4) for v in rgb],
                   "sunIntensity": round(float(sun.get("intensity") or 1.0) * float(ns.sun_scale), 4),
-                  "ambient": [round(float(v), 5) for v in builder._ambient()], "exposure": 1.0},
+                  "ambient": [round(float(v), 5) for v in builder._ambient()], "exposure": 1.0,
+                  **_light_manifest(getattr(builder, "light", None))},
     }
+    lmap = (getattr(builder, "light", None) or {}).get("lightMap")
+    if lmap is not None:
+        # The ground's baked sun and sky (render-scene's light map) for the plants and the grass.
+        a = np.clip(np.asarray(lmap[0]) * 255.0 + 0.5, 0, 255).astype(np.uint8)
+        PILImage.fromarray(np.concatenate([a, np.zeros(a.shape[:2] + (1,), np.uint8)], axis=-1), "RGB").save(out / "light_map.png", optimize=True)
+        total += (out / "light_map.png").stat().st_size
+        manifest["light"]["lightMap"] = {"image": "light_map.png", "rect": [round(float(v), 7) for v in lmap[1]]}
+    elif (out / "light_map.png").exists():
+        (out / "light_map.png").unlink()
     manifest["bytes"] = int(total)
     (out / "manifest.json").write_text(json.dumps(manifest, indent=1))
     mb = (total + (out / "manifest.json").stat().st_size) / 2 ** 20

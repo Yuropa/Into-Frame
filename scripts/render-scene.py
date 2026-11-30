@@ -131,7 +131,7 @@ def cutout_shader_dir() -> str:
     emis = "    emissive *= srgb_to_linear(texture(material.emissive_texture, uv_0)).rgb;"
     if emis in text and "void main()" in text:
         text = text.replace("uniform vec3 ambient_light;", "uniform vec3 ambient_light;\nuniform float anim_time;\nuniform float flow_period;\n"
-                            "uniform vec2 surf;\nuniform vec4 wind;\nuniform mat4 boat_a;\nuniform mat4 boat_b;")
+                            "uniform vec2 surf;\nuniform vec4 wind;\nuniform mat4 boat_a;\nuniform mat4 boat_b;\nuniform vec3 if_sky_zen;\nuniform vec3 if_sky_hor;")
         text = text.replace("    color *= color_multiplier;", "    if (!(material.emissive_factor.b > 1.0002 && material.emissive_factor.b < 1.0012)) color *= color_multiplier;")
         glsl = (ROOT / "docs" / "viewer" / "water.glsl").read_text()
         text = text.replace("void main()", "#ifdef HAS_EMISSIVE_TEX\n"
@@ -148,10 +148,33 @@ def cutout_shader_dir() -> str:
                             "#endif\n"
                             "        emissive *= water_colour(uv_0, frag_position, cam_pos, (color_multiplier.gb - 0.5) * 4.0,\n"
                             "                                 color_multiplier.r * 400.0, swell, material.emissive_factor.b > 1.0006 ? 1.0 : 0.0,\n"
-                            "                                 anim_time, wind, surf, boat_a, boat_b, sun_l, sun_c);\n"
+                            "                                 anim_time, wind, surf, boat_a, boat_b, sun_l, sun_c, if_sky_zen, if_sky_hor);\n"
                             "    } else {\n" + emis + "\n    }\n#else\n" + emis + "\n#endif")
     else:
         print("warning: pyrender's mesh.frag changed; the water animation patch did not apply", flush=True)
+    # Terrain detail: docs/viewer/terrain.glsl, the code the web viewer and Unity run. On the
+    # primitives that set td (td.x 1 the base terrain, 2 an overlay textured from a photograph,
+    # which takes the detail only where its own texels are magnified; td.y the period, m; td.z
+    # the gain): the emissive slot holds the detail texture (emissive factor 0, so it adds no
+    # light) and COLOR_0 rgb the layers' weights (not a tint; its alpha stays the overlay's).
+    bc = "    base_color = base_color * srgb_to_linear(texture(material.base_color_texture, uv_0));"
+    cm = "    if (!(material.emissive_factor.b > 1.0002 && material.emissive_factor.b < 1.0012)) color *= color_multiplier;"
+    if bc in text and cm in text and "void main()" in text:
+        text = text.replace("uniform vec3 ambient_light;", "uniform vec3 ambient_light;\nuniform vec3 td;", 1)
+        glsl_t = (ROOT / "docs" / "viewer" / "terrain.glsl").read_text()
+        text = text.replace("\nvoid main()", "\n#ifdef HAS_EMISSIVE_TEX\n"
+                            "vec3 terrain_detail_tex(vec2 uv, vec2 dx, vec2 dy) { return textureGrad(material.emissive_texture, uv, dx, dy).rgb; }\n"
+                            + glsl_t + "\n#endif\n\nvoid main()", 1)
+        text = text.replace(bc, bc + "\n#ifdef HAS_EMISSIVE_TEX\n#ifdef COLOR_0_LOC\n"
+                            "    if (td.x > 0.5) {\n"
+                            "        float td_amt = td.x > 1.5 ? terrain_detail_amount(uv_0, vec2(textureSize(material.base_color_texture, 0))) : 1.0;\n"
+                            "        vec3 td_n = cross(dFdx(frag_position), dFdy(frag_position));\n"
+                            "        base_color.rgb = terrain_detail(base_color.rgb, color_multiplier.rgb, frag_position, td_n, td_amt, td.y, td.z);\n"
+                            "    }\n#endif\n#endif", 1)
+        text = text.replace(cm, "    if (td.x > 0.5) color.a *= color_multiplier.a;\n    else" + cm[3:], 1)
+    else:
+        print("warning: pyrender's mesh.frag changed; the terrain detail patch did not apply", flush=True)
+    text = _light_patch(text)
     frag.write_text(text)
     # Plants bend in the wind (--animate): every vertex above its instance's origin is
     # pushed downwind by the bend angle times its height (quadratic up the stem, so the
@@ -197,10 +220,127 @@ def cutout_shader_dir() -> str:
     }
     gl_Position = P * V * wp;
     frag_position = wp.xyz;""")
+        vt = _light_patch_vert(vt)
         vert.write_text(vt)
     else:
         print("warning: pyrender's mesh.vert changed; the sway patch did not apply", flush=True)
     return str(dst)
+
+
+# ── scene light: docs/viewer/lighting.glsl ───────────────────────────────────────
+# The fitted sun + ambient reproduce the photograph's sunlit look; the shade comes on top, the
+# same in the viewer and Unity: a surface's colour times if_light_mod(tone, sun_vis, sky_vis,
+# shadow_lit, photo) -- the baked visibility of the sun and the sky on the terrain layers
+# (server/util/scene_light.TerrainLight, packed in TEXCOORD_1 here, the bundle's _LIGHT), this
+# renderer's own sun shadow map fitted round the camera (shadow_lit; pyrender's darkening of
+# the direct light alone is dropped: at the fitted light's 1-30% sun share it barely showed),
+# the scene's shade tone (scene_light.shadow_tone) -- then the air (if_haze) on what the
+# renderer makes. Per primitive (`_if` = (shade strength, hazed)): the terrain's tiled layers
+# (1, 1), the panorama layer and its cone patch (1, 0; photo in _LIGHT.z), small plants and
+# grass (1, 1), the other objects (0, 1: their textures carry their own shading), the water
+# (0.5, 0), the backdrops and everything unlit (0, 0).
+LIGHT = {"tone": (1.0, 1.0, 1.0), "haze": (0.8, 0.85, 0.9, 1.0e9), "fit": None,
+         "sky": ((0.25, 0.35, 0.55), (0.6, 0.65, 0.7))}     # the sky's zenith and horizon colour (water.glsl)
+SHADOW_FIT = {"centre": None, "radius": 60.0, "depth": 400.0}
+
+
+def _light_patch(text: str) -> str:
+    glsl = (ROOT / "docs" / "viewer" / "lighting.glsl").read_text()
+    shadow_line = ("            directional_lights[i].shadow_map,\n            nl\n        );\n"
+                   "        res = res * (1.0 - shadow);")
+    marker = "    frag_color = clamp(vec4(pow(color.xyz, vec3(1.0/2.2)), color.a * base_color.a), 0.0, 1.0);"
+    outside = "    if (light_coords.z > 1.0) {\n        shadow = 0.0;\n    }"
+    bias = "    float bias = max(0.001 * (1.0 - nl), 0.0001) / proj_coords.w;"
+    if not all(s in text for s in (shadow_line, marker, outside, bias, "void main()")):
+        print("warning: pyrender's mesh.frag changed; the scene-light patch did not apply", flush=True)
+        return text
+    text = text.replace("uniform vec3 ambient_light;", "uniform vec3 ambient_light;\nuniform vec3 if_tone;\nuniform vec4 if_haze_p;\n"
+                        "uniform vec3 if_mode;\nuniform vec2 if_sbias;\nuniform sampler2D if_lightmap;\nuniform vec4 if_lm_rect;\n"
+                        "float if_shadow_lit = 1.0;", 1)
+    text = text.replace("\nvoid main()", "\n" + glsl + "\nvoid main()", 1)
+    # The fitted map covers a box round the camera: nothing past its sides is shadowed by it
+    # (the terrain's own shade there is baked), faded over its outer 8%.
+    text = text.replace(outside, outside + "\n    vec2 e = min(light_coords.xy, 1.0 - light_coords.xy);\n"
+                        "    shadow *= clamp(min(e.x, e.y) / 0.04, 0.0, 1.0);", 1)
+    text = text.replace(bias, "    float bias = max(if_sbias.x * (1.0 - nl), if_sbias.y) / proj_coords.w;", 1)
+    text = text.replace(shadow_line, shadow_line.replace("        res = res * (1.0 - shadow);", "        if_shadow_lit *= 1.0 - shadow;"), 1)
+    # The baked light rides in TEXCOORD_1 (pyrender never uploads WEIGHTS_0): x = sun seen +
+    # 2 x round(photo x 255), y = sky seen; if_mode.z says the primitive carries it.
+    text = text.replace(marker, "    if (if_mode.x > 0.0) {\n        vec3 if_l = vec3(1.0, 1.0, 0.0);\n#ifdef TEXCOORD_1_LOC\n"
+                        "        if (if_mode.z > 0.5 && if_mode.z < 1.5) { float q = floor(uv_1.x / 2.0); if_l = vec3(uv_1.x - 2.0 * q, uv_1.y, q / 255.0); }\n#endif\n"
+                        "        if (if_mode.z > 1.5) { vec2 lq = (frag_position.xz - if_lm_rect.xy) * if_lm_rect.zw;\n"
+                        "            if (all(greaterThan(lq, vec2(0.0))) && all(lessThan(lq, vec2(1.0)))) if_l = vec3(texture(if_lightmap, lq).rg, 0.0); }\n"
+                        "        color.xyz *= mix(vec3(1.0), if_light_mod(if_tone, if_l.x, if_l.y, if_shadow_lit, if_l.z), if_mode.x);\n    }\n"
+                        "    if (if_mode.y > 0.5) color.xyz = if_haze(color.xyz, length(cam_pos - frag_position), if_haze_p);\n"
+                        + marker, 1)
+    return text
+
+
+def _light_patch_vert(vt: str) -> str:
+    return vt
+
+
+def _patch_shadow_fit() -> None:
+    """The directional light's shadow map fitted to a box round the camera (SHADOW_FIT), not
+    to the whole scene: pyrender spans the grid and the shell to 500 m with one 2048 map, half
+    a metre a texel, which drew a tree's shadow as a blot and a boat's not at all."""
+    from pyrender.renderer import Renderer
+    from pyrender.light import DirectionalLight
+    if getattr(Renderer, "_fit_patched", False):
+        return
+    original = Renderer._get_light_cam_matrices
+
+    def _get_light_cam_matrices(self, scene, light_node, flags):
+        c = SHADOW_FIT.get("centre")
+        if c is None or not isinstance(light_node.light, DirectionalLight):
+            return original(self, scene, light_node, flags)
+        pose = scene.get_pose(light_node).copy()
+        R, D = float(SHADOW_FIT["radius"]), float(SHADOW_FIT["depth"])
+        pose[:3, 3] = np.asarray(c, dtype=np.float64) + pose[:3, 2] * (0.5 * D)
+        cam = pyrender.OrthographicCamera(xmag=R, ymag=R, znear=0.1, zfar=D)
+        return np.linalg.inv(pose), cam.get_projection_matrix()
+
+    Renderer._get_light_cam_matrices = _get_light_cam_matrices
+    Renderer._fit_patched = True
+
+
+def light_uniforms(primitive) -> list:
+    """The scene-light uniforms for one primitive (see LIGHT)."""
+    mode = tuple(getattr(primitive, "_if", None) or (0.0, 0.0)) + (
+        (1.0,) if getattr(primitive, "_light", None) is not None else (2.0,) if getattr(primitive, "_lm", False) else (0.0,))
+    lm = LIGHT.get("lightmap")
+    R, D = float(SHADOW_FIT["radius"]), float(SHADOW_FIT["depth"])
+    texel = 2.0 * R / 2048.0
+    return [("if_tone", np.asarray(LIGHT["tone"], dtype=np.float32)),
+            ("if_haze_p", np.asarray(LIGHT["haze"], dtype=np.float32)),
+            ("if_mode", np.asarray(mode, dtype=np.float32)),
+            # depth bias (in the map's 0..1 depth): 3 texels' worth of slope, at least half a texel
+            ("if_sbias", np.asarray((3.0 * texel / D, 0.5 * texel / D), dtype=np.float32)),
+            ("if_sky_zen", np.asarray(LIGHT["sky"][0], dtype=np.float32)),
+            ("if_sky_hor", np.asarray(LIGHT["sky"][1], dtype=np.float32)),
+            ("if_lm_rect", np.asarray(lm[1] if lm is not None else (0.0, 0.0, 0.0, 0.0), dtype=np.float32))]
+
+
+def _bind_light_map(program) -> None:
+    """The light map (LIGHT["lightmap"]) on texture unit 14 for a program that samples it."""
+    lm = LIGHT.get("lightmap")
+    if lm is None:
+        return
+    from OpenGL import GL
+    if LIGHT.get("lm_tex") is None:
+        a = np.clip(np.asarray(lm[0]) * 255.0 + 0.5, 0, 255).astype(np.uint8)
+        a = np.ascontiguousarray(np.concatenate([a, np.zeros(a.shape[:2] + (2,), np.uint8)], axis=-1))
+        tid = GL.glGenTextures(1)
+        GL.glBindTexture(GL.GL_TEXTURE_2D, tid)
+        GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA8, a.shape[1], a.shape[0], 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, a)
+        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR)
+        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_LINEAR)
+        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, GL.GL_CLAMP_TO_EDGE)
+        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_T, GL.GL_CLAMP_TO_EDGE)
+        LIGHT["lm_tex"] = tid
+    GL.glActiveTexture(GL.GL_TEXTURE0 + 14)
+    GL.glBindTexture(GL.GL_TEXTURE_2D, LIGHT["lm_tex"])
+    program.set_uniform("if_lightmap", 14)
 
 
 # The animation clock and the per-primitive sway the patched shaders read; set by
@@ -224,13 +364,19 @@ def _patch_anim_uniforms() -> None:
                             ("sway_on", float(getattr(primitive, "_sway_mode", 1.0)) if sw is not None else 0.0),
                             ("sway", np.asarray(sw if sw is not None else (0.0, 0.0, 1.0, 0.0), dtype=np.float32)),
                             ("wind", np.asarray(ANIM["wind"], dtype=np.float32)),
+                            ("td", np.asarray(getattr(primitive, "_detail", None) or (0.0, 1.0, 1.0), dtype=np.float32)),
                             # Four boats' wakes, one per column (set_uniform transposes).
                             ("boat_a", np.ascontiguousarray(np.asarray(ANIM["boat_a"], dtype=np.float32).T)),
-                            ("boat_b", np.ascontiguousarray(np.asarray(ANIM["boat_b"], dtype=np.float32).T))):
+                            ("boat_b", np.ascontiguousarray(np.asarray(ANIM["boat_b"], dtype=np.float32).T))) + tuple(light_uniforms(primitive)):
             try:
                 program.set_uniform(name, value)
             except ValueError:
                 pass      # not in this program (depth passes, a define that drops it)
+        if getattr(primitive, "_lm", False):
+            try:
+                _bind_light_map(program)
+            except ValueError:
+                pass
         return original(self, primitive, pose, program, flags)
 
     Renderer._bind_and_draw_primitive = bind_and_draw
@@ -394,6 +540,17 @@ WALL_STEEP_NY = 0.5          # |normal.y| below this (steeper than 60 degrees)
 WALL_FRINGE_NY = 0.85        # and the faces sharing a vertex with one, up to here: the
                              # grid's diagonals cut the wall's top and foot into teeth
 WALL_TILE_M = (4.0, 8.0)     # the wall texture's width and height on the face (m)
+WALL_GEN_M = 3.0             # a generated wall material's repeat on the face (m)
+
+
+def tinted_wall(tile: PILImage.Image, tint) -> PILImage.Image:
+    """A generated wall material moved to the photographed walls' mean colour (Lab), its own
+    variation kept."""
+    from skimage.color import rgb2lab, lab2rgb
+    a = rgb2lab(np.asarray(tile.convert("RGB"), dtype=np.float64) / 255.0)
+    t = rgb2lab(np.clip(np.asarray(tint, dtype=np.float64), 0.0, 1.0)[None, None, :])[0, 0]
+    a = a - a.reshape(-1, 3).mean(axis=0) + t
+    return PILImage.fromarray((np.clip(lab2rgb(a), 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8), "RGB")
 WALL_PX_PER_M = 128
 # The same test as TerrainTextureGenerationStage's _is_urban_scene (its module
 # imports the diffusion stack): a caption naming a city lays its walls in courses.
@@ -478,7 +635,8 @@ def wall_texture(tint, ashlar: bool, wet: bool, seed: int = 7) -> PILImage.Image
 
 def bake_terrain_texture(splat, height_map: np.ndarray, half: float, size: int,
                          height_blend_sharpness: float = 4.0,
-                         pano_uv_at=None, skip_equirect: bool = False) -> PILImage.Image:
+                         pano_uv_at=None, skip_equirect: bool = False, lowpass: bool = None,
+                         cone: dict | None = None) -> PILImage.Image:
     """TerrainSplat.shader evaluated on a top-down grid: blend maps at the grid UV,
     tiled layers at uv * tile_factor, the equirect layer at the panorama UV the
     mesh carries (TEXCOORD_1, what Unity samples; `pano_uv_at(X, Z) -> (u, v)`
@@ -535,7 +693,16 @@ def bake_terrain_texture(splat, height_map: np.ndarray, half: float, size: int,
             tex[..., 3] = 1.0
         else:
             tf = float(layer.tile_factor)
-            tex = sample(layer.tile, U * tf, V * tf, wrap=True)
+            # A tile repeating every few metres sampled every ~20 cm aliases (Paris's checker,
+            # Rainier's pale curved streaks): its low frequencies only, the detail comes back per
+            # fragment (docs/viewer/terrain.glsl, terrain_detail_texture).
+            if TERRAIN_DETAIL["on"] if lowpass is None else lowpass:
+                # ... laid with hex tiling, as terrain.glsl lays the detail: the low frequencies
+                # of a tile (a soft blotch, a seam) would still repeat every few metres.
+                src = _tile_lowpass(layer.tile, layer.tile.size[0] * tf / size)
+                tex = hex_sample(lambda img_, u_, v_: sample(img_, u_, v_, wrap=True), src, U * tf, V * tf)
+            else:
+                tex = sample(layer.tile, U * tf, V * tf, wrap=True)
         texs.append(tex)
         biased.append(weights[i] * np.power(tex[..., 3] + 1e-4, height_blend_sharpness))
     total = sum(biased) + 1e-4
@@ -566,8 +733,23 @@ def bake_terrain_texture(splat, height_map: np.ndarray, half: float, size: int,
         raw = sum(biased[i] for i in base) if base else np.zeros((size, size), dtype=np.float32)
         tiled_total = raw + 1e-4
         albedo = np.zeros((size, size, 3), dtype=np.float32)
-        for i in base:
-            albedo += texs[i][..., :3] * macro_mod * (biased[i] / tiled_total)[..., None]
+        if TERRAIN_DETAIL["on"] and macro is not None and strength > 0.0:
+            # The tiles carry the photographed colour of their region already (they are
+            # coloured from it), so multiplying the macro map over them tinted twice -- the
+            # pale bands and dark blotches on Paris's banks -- and outside the photographed
+            # cone the macro map is only each region's fill colour, flat polygons with hard
+            # edges. Inside the cone the photograph's low frequencies replace the tiles'; outside
+            # it the tiles stand, varied by a world-space noise (macro variation).
+            for i in base:
+                albedo += texs[i][..., :3] * (biased[i] / tiled_total)[..., None]
+            m = sample(macro, U, V, wrap=False)[..., :3]
+            trust = np.clip(strength, 0.0, 1.0) * (cone_trust(X, Y, Z, cone) if cone else np.ones(X.shape, np.float32))
+            t = np.broadcast_to(np.asarray(trust, dtype=np.float32), X.shape)[..., None]
+            albedo = albedo * (1.0 - t) + m * t
+            albedo = albedo * macro_variation(X, Z)[..., None]
+        else:
+            for i in base:
+                albedo += texs[i][..., :3] * macro_mod * (biased[i] / tiled_total)[..., None]
         # Where no tiled layer has weight (the panorama's or the plate's alone) the
         # renormalised sum is black, and the overlays drawn over it are not opaque
         # everywhere (their weights fall off, their vertex alpha is interpolated):
@@ -622,9 +804,12 @@ def bake_terrain_pbr(splat, height_map: np.ndarray, half: float, size: int,
             tex_a = np.ones((size, size), dtype=np.float32)
         else:
             tf = float(layer.tile_factor)
-            tex_a = sample(layer.tile, U * tf, V * tf, wrap=True)[..., 3]
+            lp = (lambda img: _tile_lowpass(img, img.size[0] * tf / size)) if TERRAIN_DETAIL["on"] else (lambda img: img)
+            smp = (lambda img_: hex_sample(lambda a_, u_, v_: sample(a_, u_, v_, wrap=True), lp(img_), U * tf, V * tf)) \
+                if TERRAIN_DETAIL["on"] else (lambda img_: sample(img_, U * tf, V * tf, wrap=True))
+            tex_a = smp(layer.tile)[..., 3]
             if getattr(layer, "pbr", None) is not None:
-                pbr = sample(layer.pbr, U * tf, V * tf, wrap=True)
+                pbr = smp(layer.pbr)
             else:
                 pbr = np.zeros((size, size, 4), dtype=np.float32); pbr[..., :2] = 0.5; pbr[..., 2] = 1.0
         b = w * np.power(tex_a + 1e-4, height_blend_sharpness)
@@ -636,6 +821,146 @@ def bake_terrain_pbr(splat, height_map: np.ndarray, half: float, size: int,
     occ = np.repeat(acc[..., 2:3], 3, axis=-1)
     to_img = lambda a: PILImage.fromarray((a.clip(0, 1) * 255.0 + 0.5).astype(np.uint8), "RGB")
     return to_img(normal), to_img(occ)
+
+
+def hex_sample(sample, img, u: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """img sampled at (u, v) (tile periods) with hex tiling, as terrain.glsl's td_hex: each
+    hexagonal patch takes the tile at its own offset, the three patches round a point blended
+    so the contrast about the tile's mean stays (no quarter turns: low frequencies only)."""
+    st_x, st_y = u * 3.4641016, v * 3.4641016
+    sk_x, sk_y = st_x - 0.57735027 * st_y, 1.15470054 * st_y
+    bx, by = np.floor(sk_x), np.floor(sk_y)
+    fx, fy = sk_x - bx, sk_y - by
+    z = 1.0 - fx - fy
+    s_ = (z < 0.0).astype(np.float64)
+    s2 = 2.0 * s_ - 1.0
+    ws = [-z * s2, s_ - fy * s2, s_ - fx * s2]
+    verts = [(bx + s_, by + s_), (bx + s_, by + 1.0 - s_), (bx + 1.0 - s_, by + s_)]
+    ws = [w ** 3 for w in ws]
+    tot = ws[0] + ws[1] + ws[2]
+    ws = [w / tot for w in ws]
+    mean = np.asarray(img.convert("RGBA"), dtype=np.float32).reshape(-1, 4).mean(axis=0) / 255.0
+    acc = 0.0
+    for w, (vx, vy) in zip(ws, verts):
+        h = np.mod(np.sin(vx * 127.1 + vy * 311.7) * 43758.5453, 1.0)
+        g = np.mod(np.sin(vx * 269.5 + vy * 183.3) * 43758.5453, 1.0)
+        acc = acc + w[..., None] * (sample(img, u + h, v + g) - mean)
+    norm = np.sqrt(ws[0] ** 2 + ws[1] ** 2 + ws[2] ** 2)[..., None]
+    return (mean + acc / norm).astype(np.float32)
+
+
+def cone_trust(X: np.ndarray, Y: np.ndarray, Z: np.ndarray, cone: dict) -> np.ndarray:
+    """1 where a terrain point (grid metres, the camera at the origin, +Z the photo's
+    direction) is seen in the photograph, 0 outside, feathered over `feather` degrees."""
+    lon = np.degrees(np.arctan2(X, Z))
+    lat = np.degrees(np.arctan2(Y, np.sqrt(X ** 2 + Z ** 2) + 1e-6))
+    f = float(cone.get("feather", 3.0))
+    def ss(e):
+        t = np.clip((e + f) / (2.0 * f), 0.0, 1.0)
+        return t * t * (3.0 - 2.0 * t)
+    a = ss(float(cone["hfov"]) / 2.0 - np.abs(lon))
+    b = ss(float(cone["vfov"]) / 2.0 - np.abs(lat + float(cone.get("pitch", 0.0))))
+    return (a * b).astype(np.float32)
+
+
+def macro_variation(X: np.ndarray, Z: np.ndarray, amount: float = 0.10, seed: int = 11) -> np.ndarray:
+    """A gentle world-space brightness variation (two octaves of value noise, ~7 m and ~25 m),
+    so a region's tiles do not lie flat over tens of metres."""
+    from scipy.ndimage import map_coordinates as mc
+    rng = np.random.default_rng(seed)
+    out = np.ones(X.shape, dtype=np.float32)
+    for cell, amp in ((7.0, amount), (25.0, amount)):
+        n = rng.random((256, 256)).astype(np.float32)
+        # grid-wrap (scipy's "wrap" jumps at coordinate 0 with a cubic spline: a cross through
+        # the grid's centre), offset to positive coordinates
+        out += amp * (mc(n, [Z / cell + 512.0, X / cell + 512.0], order=3, mode="grid-wrap") - 0.5) * 2.0
+    return out
+
+
+# Terrain detail (docs/viewer/terrain.glsl): the base bake keeps each tiled layer's low
+# frequencies (_tile_lowpass, at the bake's texel), and the high frequencies come back per
+# fragment from a detail texture -- one channel per tiled layer, its luminance over its own
+# low-pass (0.5 = no change) -- laid with hex tiling and triplanar projection, weighted by the
+# layers' blend weights at each vertex (COLOR_0 rgb here, the bundle's _DETAILW). The same
+# texture, weights and numbers go into the web bundle (export-web-scene) and Unity.
+TERRAIN_DETAIL = {"on": os.environ.get("RENDER_TERRAIN_DETAIL", "1") != "0", "gain": float(os.environ.get("RENDER_TERRAIN_DETAIL_GAIN", "1.0")), "size": 1024}
+_LOWPASS_CACHE: dict = {}
+
+
+def _tile_lowpass(tile: PILImage.Image, px_per_texel: float) -> PILImage.Image:
+    """The tile blurred to what a bake texel covering px_per_texel of its pixels can hold
+    (wrapping, so it still tiles)."""
+    sigma = 0.6 * float(px_per_texel)
+    if sigma < 0.75:
+        return tile
+    key = (id(tile), round(sigma, 2))
+    hit = _LOWPASS_CACHE.get(key)
+    if hit is not None and hit[0] is tile:
+        return hit[1]
+    from scipy.ndimage import gaussian_filter
+    arr = np.asarray(tile.convert("RGBA"), dtype=np.float32)
+    out = np.stack([gaussian_filter(arr[..., c], sigma, mode="wrap") for c in range(4)], axis=-1)
+    img = PILImage.fromarray(np.clip(out + 0.5, 0, 255).astype(np.uint8), "RGBA")
+    _LOWPASS_CACHE[key] = (tile, img)
+    return img
+
+
+def detail_layers(splat) -> list[int]:
+    """The tiled layers the base bake draws (not the panorama, not the near-ground plate),
+    at most three: the detail texture's channels."""
+    return [i for i, l in enumerate(splat.layers) if not l.equirect and getattr(l, "macro", True)][:3]
+
+
+def terrain_detail_texture(splat, half: float, bake_size: int):
+    """(RGB image, period m, layer indices): each detail layer's linear luminance over its
+    low-pass at the bake's texel (the frequencies the bake leaves out), / 2, one channel each,
+    resampled to one common period (the finest layer's repeat)."""
+    from scipy.ndimage import gaussian_filter
+    idx = detail_layers(splat)
+    if not idx:
+        return None
+    size = int(TERRAIN_DETAIL["size"])
+    tf_ref = max(float(splat.layers[i].tile_factor) for i in idx)
+    period = 2.0 * half / tf_ref
+    sigma = 0.6 * size * tf_ref / float(bake_size)       # the bake's texel in detail pixels
+    out = np.full((size, size, 3), 0.5, dtype=np.float32)
+    for c, i in enumerate(idx):
+        layer = splat.layers[i]
+        tile = layer.tile.convert("RGB")
+        own = 2.0 * half / float(layer.tile_factor)       # this layer's repeat (m)
+        if own > period * 1.01:
+            # A coarser layer: the part of its tile one common period covers.
+            w = max(8, int(round(tile.size[0] * period / own)))
+            tile = tile.crop((0, 0, w, w))
+        tile = tile.resize((size, size), PILImage.LANCZOS)
+        a = np.asarray(tile, dtype=np.float32) / 255.0
+        lin = np.where(a <= 0.04045, a / 12.92, ((a + 0.055) / 1.055) ** 2.4)
+        lum = lin @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+        low = gaussian_filter(lum, sigma, mode="wrap")
+        out[..., c] = np.clip(lum / np.maximum(low, 1e-3), 0.0, 2.0) * 0.5
+    img = PILImage.fromarray(np.clip(out * 255.0 + 0.5, 0, 255).astype(np.uint8), "RGB")
+    return img, period, idx
+
+
+def terrain_detail_weights(splat, half: float, x: np.ndarray, z: np.ndarray, idx: list[int]) -> np.ndarray:
+    """The detail layers' blend weights at world (x, z) (server frame, m), renormalised over
+    the layers the base bake draws (it renormalises over them too): N x 3."""
+    base = [i for i, l in enumerate(splat.layers) if not l.equirect and getattr(l, "macro", True)]
+    u = ((np.asarray(x, dtype=np.float64) + half) / (2.0 * half)).clip(0.0, 1.0)
+    v = ((np.asarray(z, dtype=np.float64) + half) / (2.0 * half)).clip(0.0, 1.0)
+    w = {}
+    for i in base:
+        bm = splat.blend_maps[i // 4] if i // 4 < len(splat.blend_maps) else None
+        if bm is None:
+            w[i] = np.zeros(len(u)); continue
+        arr = np.asarray(bm.convert("RGBA"), dtype=np.float32)[..., i % 4] / 255.0
+        h, wd = arr.shape
+        w[i] = map_coordinates(arr, [v * (h - 1), u * (wd - 1)], order=1, mode="nearest")
+    total = sum(w.values()) if w else np.zeros(len(u))
+    out = np.zeros((len(u), 3), dtype=np.float32)
+    for c, i in enumerate(idx):
+        out[:, c] = np.where(total > 1e-4, w.get(i, 0.0) / np.maximum(total, 1e-4), 1.0 / max(len(idx), 1))
+    return out
 
 
 def baked_pano_uv_sampler(vertices: np.ndarray, uv: np.ndarray):
@@ -1367,6 +1692,8 @@ class SceneBuilder:
                 if baked is not None:
                     tex, uv = baked
                     steep = steep_faces(tm.vertices, tm.faces)
+                    if steep.any() and getattr(self, "_wall_ashlar", False) and getattr(getattr(self, "_splat", None), "wall_tile", None) is not None:
+                        steep = self._wall_foot(tm, steep, pose)      # a built quay's foot; a cove's beach stays beach
                     if steep.any() and getattr(self, "_wall_tint", None) is not None:
                         wall = self._wall_mesh(tm, steep, pose)
                         node = ps.add(pyrender.Mesh.from_trimesh(to_gl(wall[0]), material=wall[1], smooth=False),
@@ -1433,6 +1760,24 @@ class SceneBuilder:
                 mat = material_for(tm, unlit=bool(o.get("unlit")) or os.environ.get("RENDER_UNLIT_ENV") == "1")
             else:
                 mat = material_for(tm)
+            if name == "terrain" and getattr(self, "_detail", None) is not None and isinstance(getattr(tm, "visual", None), trimesh.visual.TextureVisuals):
+                # The base with the detail (terrain.glsl): faceted as from_trimesh(smooth=False)
+                # draws it, its corners carrying the layers' weights in COLOR_0.
+                self._with_detail(mat)
+                g = to_gl(tm)
+                F = np.asarray(g.faces)
+                dw = self._detail["weights"](np.asarray(tm.vertices)[:, 0], np.asarray(tm.vertices)[:, 2])
+                col = np.concatenate([dw, np.ones((len(dw), 1), np.float32)], axis=1)
+                prim = pyrender.Primitive(positions=np.asarray(g.vertices, np.float32)[F].reshape(-1, 3),
+                                          normals=np.repeat(np.asarray(g.face_normals, np.float32), 3, axis=0),
+                                          texcoord_0=np.asarray(tm.visual.uv, np.float32)[F].reshape(-1, 2),
+                                          color_0=col[F].reshape(-1, 4), material=mat,
+                                          poses=np.array([_MIRROR @ pose @ _MIRROR]))
+                prim._detail = (1.0, self._detail["period"], self._detail["gain"])
+                node = ps.add(pyrender.Mesh(primitives=[prim]))
+                self.wire_nodes[node] = WIRE_COLOURS["terrain"]
+                stats["env"] += 1
+                continue
             node = ps.add(pyrender.Mesh.from_trimesh(to_gl(tm), material=mat, poses=np.array([_MIRROR @ pose @ _MIRROR]), smooth=False))
             if name in ("water", "water_apron"):
                 self.anim_tags[node] = "water"
@@ -1471,6 +1816,8 @@ class SceneBuilder:
                 )
                 if otm is not pano_tm:
                     prim._cone_patch = True       # the exporter writes it as the last overlay
+                if getattr(self, "_detail", None) is not None and getattr(omat, "emissiveTexture", None) is not None:
+                    prim._detail = (2.0, self._detail["period"], self._detail["gain"])
                 ps.add(pyrender.Mesh(primitives=[prim]), pose=gl_pose)
             self._pano_node = None
         if terrain_pose is not None and not self.args.no_grass:
@@ -1501,6 +1848,7 @@ class SceneBuilder:
                     self.anim_tags[gnode] = "veg"
                 stats["grass_tufts"] = int(grass.metadata["tufts"])
         self._add_sun(ps)
+        self._bake_light(ps, camera_pos)
         return ps, stats
 
     def _grass_tufts(self) -> dict | None:
@@ -1602,6 +1950,7 @@ class SceneBuilder:
             print(f"terrain material overridden from {self.args.material}: {[l.name for l in splat.layers]}")
         hm = self.context.input_depth(ContextKey.HEIGHT_MAP)
         params = self.context.input_object(ContextKey.HEIGHT_MAP_PARAMS) or {}
+        self._splat = splat
         self._pano_pass = None
         self._plate_passes = []
         self._terrain_pbr = None
@@ -1616,7 +1965,16 @@ class SceneBuilder:
             # Pass 1 bakes only the tiled layers (panorama weight zeroed, so the
             # remainder is what the tiles paint); pass 2 draws the panorama layer
             # through TEXCOORD_1 with its blend weight as a vertex colour.
-            tex = bake_terrain_texture(splat, hm.depth.astype(np.float32), half, int(self.args.terrain_texture), skip_equirect=True)
+            self._detail = None
+            if TERRAIN_DETAIL["on"]:
+                d = terrain_detail_texture(splat, half, int(self.args.terrain_texture))
+                if d is not None:
+                    self._detail = {"image": d[0], "period": float(d[1]), "layers": d[2], "gain": float(TERRAIN_DETAIL["gain"]),
+                                    "weights": lambda x, z, _s=splat, _h=half, _i=d[2]: terrain_detail_weights(_s, _h, x, z, _i)}
+                    self.log(f"  terrain: detail texture {d[0].size[0]} px, period {d[1]:.2f} m, layers "
+                             f"{[splat.layers[i].name for i in d[2]]} (docs/viewer/terrain.glsl)")
+            tex = bake_terrain_texture(splat, hm.depth.astype(np.float32), half, int(self.args.terrain_texture), skip_equirect=True,
+                                       cone=self._photo_cone(splat))
             self._terrain_pbr = bake_terrain_pbr(splat, hm.depth.astype(np.float32), half, int(self.args.terrain_texture))
             self._pano_pass = self._panorama_pass_mesh(splat, terrain, half)
             self._plate_passes = self._plate_pass_meshes(splat, terrain, half)
@@ -1667,6 +2025,17 @@ class SceneBuilder:
             src = "the macro map's mean"
         caption = self.context.input_object(ContextKey.INPUT_CAPTION)
         words = set(re.findall(r"[a-z]+", str(caption or "").lower()))
+        if getattr(splat, "wall_tile", None) is not None:
+            # A generated wall material is lit by the renderer; the photographed steep faces
+            # carry their own shade (Paris's quay walls in the shadow of the bank): their
+            # colour kept, their lightness lifted toward the ground tiles' (within 85%).
+            base = [l for l in splat.layers if not l.equirect and getattr(l, "macro", True)]
+            if base:
+                g = np.mean([np.asarray(l.tile.convert("RGB").resize((64, 64)), dtype=np.float64).reshape(-1, 3).mean(axis=0) / 255.0
+                             for l in base], axis=0)
+                lum = lambda c: float(np.dot(c, [0.2126, 0.7152, 0.0722]))
+                lift = max(1.0, 0.85 * lum(g) / max(lum(np.asarray(tint, dtype=np.float64)), 1e-3))
+                tint = np.clip(np.asarray(tint, dtype=np.float64) * min(lift, 2.0), 0.0, 1.0)
         self._wall_tint = np.asarray(tint, dtype=np.float64)
         self._wall_ashlar = bool(words & URBAN_WORDS)
         self.log(f"  terrain: {int(steep.sum())} steep faces drawn as a side-projected "
@@ -1684,6 +2053,27 @@ class SceneBuilder:
             return None
         pose = self._env_pose("water")
         return float(np.median((np.asarray(tm.vertices) @ pose[:3, :3].T + pose[:3, 3])[:, 1]))
+
+    def _wall_foot(self, tm: trimesh.Trimesh, steep: np.ndarray, pose: np.ndarray) -> np.ndarray:
+        """The steep faces and the shallow foot below them down to the water: a quay wall's
+        last half metre above the waterline lies at a gentler slope in the height map and was
+        textured as the bank's paving, a pale sawtooth strip between the wall and the river.
+        Faces lying wholly within 1 m of the water level and sharing a vertex with the wall
+        (two rings out) are drawn as the wall."""
+        wl = self._water_level()
+        if wl is None:
+            return steep
+        f = np.asarray(tm.faces)
+        y = (np.asarray(tm.vertices) @ pose[:3, :3].T + pose[:3, 3])[:, 1]
+        low = y[f].max(axis=1) < wl + 1.0
+        out = steep.copy()
+        for _ in range(2):
+            on = np.zeros(len(y), dtype=bool)
+            on[f[out].ravel()] = True
+            out |= low & on[f].any(axis=1)
+        if out.sum() > steep.sum():
+            self.log(f"  terrain: {int(out.sum() - steep.sum())} faces at the waterline's foot drawn with the wall")
+        return out
 
     def _wall_mesh(self, tm: trimesh.Trimesh, steep: np.ndarray, pose: np.ndarray):
         """The steep faces on their own vertices, box-mapped: u along the wall's run
@@ -1703,10 +2093,17 @@ class SceneBuilder:
         wl = self._water_level()
         base = wl if wl is not None else float(world[:, 1].min())
         horiz = np.where(np.repeat(along_x, 3), world[:, 0], world[:, 2])
-        uv = np.stack([horiz / WALL_TILE_M[0], (world[:, 1] - base) / WALL_TILE_M[1]], axis=-1)
+        gen = getattr(getattr(self, "_splat", None), "wall_tile", None)
+        if gen is not None:
+            # Terrain Texture Generation's wall material (material_tiles.wall_tile), square,
+            # WALL_GEN_M a repeat, in the photographed walls' tint.
+            uv = np.stack([horiz / WALL_GEN_M, (world[:, 1] - base) / WALL_GEN_M], axis=-1)
+            tex = tinted_wall(gen, self._wall_tint)
+        else:
+            uv = np.stack([horiz / WALL_TILE_M[0], (world[:, 1] - base) / WALL_TILE_M[1]], axis=-1)
+            tex = wall_texture(self._wall_tint, ashlar=self._wall_ashlar, wet=wl is not None)
         wall = trimesh.Trimesh(vertices=tri.reshape(-1, 3), faces=np.arange(len(tri) * 3).reshape(-1, 3), process=False)
         wall.visual = trimesh.visual.TextureVisuals(uv=uv)
-        tex = wall_texture(self._wall_tint, ashlar=self._wall_ashlar, wet=wl is not None)
         return wall, material_for(wall, image=tex, double_sided=False, roughness=0.9)
 
     def _plate_pass_meshes(self, splat, terrain, half: float):
@@ -1716,6 +2113,8 @@ class SceneBuilder:
         alpha is weight / (1 - panorama weight) because the panorama overlay is
         drawn over this one."""
         out = []
+        if os.environ.get("RENDER_PLATE", "1") == "0":
+            return out
         pano_i = next((i for i, l in enumerate(splat.layers) if l.equirect), None)
         v = np.asarray(terrain.mesh.vertices)
         u = (v[:, 0] + half) / (2.0 * half)
@@ -1941,9 +2340,23 @@ class SceneBuilder:
         # vertex colours, so weights set there were silently dropped and the
         # overlay drew at full opacity everywhere (the near ground then showed
         # the raw panorama smear that Unity, honouring the weight, does not).
+        dw = self._detail["weights"](v[:, 0], v[:, 2]) if getattr(self, "_detail", None) else None
+        cone = self._photo_cone(splat)
+        if TERRAIN_DETAIL["on"] and cone is not None and getattr(splat, "wall_tile", None) is not None:
+            # A steep face the photograph never saw (a cliff behind the viewer) took the
+            # outpainted panorama, smeared down it; there the wall material (Terrain Texture
+            # Generation's wall tile, in the photographed walls' tint) shows instead, the
+            # panorama left at a quarter for its broad colour.
+            ny = np.abs(np.asarray(terrain.mesh.vertex_normals)[:, 1])
+            steep = np.clip((0.75 - ny) / 0.3, 0.0, 1.0)
+            unseen = 1.0 - cone_trust(v[:, 0], v[:, 1], v[:, 2], cone)
+            w = w * (1.0 - 0.75 * steep * unseen)
         pano_tm.metadata["pano_weight"] = np.stack([np.ones_like(w), np.ones_like(w), np.ones_like(w), w], axis=-1).astype(np.float32)
+        if dw is not None:
+            pano_tm.metadata["pano_weight"][:, :3] = dw      # the detail weights (terrain.glsl), not a tint
         tile = splat.layers[layer_index].tile
         mat = material_for(pano_tm, image=tile, double_sided=False, roughness=0.95, blend=True)
+        self._with_detail(mat)
         # The photographed cone at the photograph's resolution, super-resolved, as an overlay
         # of its own over this one (pano_cone_patch: the web bundle draws the same patch).
         self._pano_patch = None
@@ -1964,12 +2377,38 @@ class SceneBuilder:
                     m = patch["m"]
                     ptm.metadata["cone_m"] = m
                     ptm.metadata["pano_weight"] = np.stack([np.ones_like(m), np.ones_like(m), np.ones_like(m), m], axis=-1).astype(np.float32)
+                    if dw is not None:
+                        ptm.metadata["pano_weight"][:, :3] = dw
                     pmat = material_for(ptm, image=PILImage.fromarray(patch["image"]), double_sided=False, roughness=0.95, blend=True)
+                    self._with_detail(pmat)
                     from pyrender.constants import GLTF
                     pmat.baseColorTexture.sampler = pyrender.Sampler(wrapS=GLTF.CLAMP_TO_EDGE, wrapT=GLTF.CLAMP_TO_EDGE)
                     self._pano_patch = (ptm, pmat)
                     self.log(f"  terrain: panorama layer's cone patch {patch['image'].shape[1]}x{patch['image'].shape[0]} px over {len(faces)} faces")
         return pano_tm, mat
+
+    def _photo_cone(self, splat) -> dict | None:
+        """The photographed cone for the bake (cone_trust): its angular size and pitch."""
+        try:
+            from util.captured_cone import captured_cone_from_context
+            pano = next((l.tile for l in splat.layers if l.equirect), None)
+            w, h = pano.size if pano is not None else (4096, 2048)
+            c = captured_cone_from_context(self.context, w, h)
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"  terrain: no photographed cone ({exc}); the macro map trusted everywhere")
+            return None
+        return None if c is None else {"hfov": c.hfov_deg, "vfov": c.vfov_deg, "pitch": c.pitch_deg, "feather": 3.0}
+
+    def _with_detail(self, mat) -> None:
+        """The detail texture in the material's emissive slot (factor 0: no light added), for
+        terrain.glsl (see cutout_shader_dir)."""
+        d = getattr(self, "_detail", None)
+        if d is None or mat is None:
+            return
+        from pyrender.constants import GLTF
+        mat.emissiveTexture = pyrender.Texture(source=np.asarray(d["image"]), source_channels="RGB",
+                                               sampler=pyrender.Sampler(wrapS=GLTF.REPEAT, wrapT=GLTF.REPEAT))
+        mat.emissiveFactor = np.zeros(3)
 
     def _ambient(self):
         sky = self._sky_mean()
@@ -2010,6 +2449,191 @@ class SceneBuilder:
         intensity = float(sun.get("intensity") or 1.0) * float(self.args.sun_scale)
         ps.add(pyrender.DirectionalLight(color=rgb, intensity=intensity), pose=pose)
         self.log(f"  sun: toward {np.round(d, 3)}, intensity {intensity:.2f}")
+
+    # Off unless RENDER_SCENE_LIGHT=1: the round-6 A/B judged it level on all three scenes (+7.6 MB each).
+    # ── scene light (see LIGHT, docs/viewer/lighting.glsl) ──
+    def _bake_light(self, ps: pyrender.Scene, camera_pos) -> None:
+        """The shade tone and the air for this scene (LIGHT), the sun shadow map fitted round
+        the camera (SHADOW_FIT), and the terrain layers' baked sun and sky visibility (each
+        receiving primitive's _light: sun_vis, sky_vis, photo; drawn from TEXCOORD_1), with every primitive's
+        light mode (`_if`). Kept on self.light for the exporter."""
+        if os.environ.get("RENDER_SCENE_LIGHT", "0") != "1":
+            self.light = None
+            return
+        from util import scene_light as SL
+        sun_node = next((n for n in ps.light_nodes if isinstance(n.light, pyrender.DirectionalLight)), None)
+        if sun_node is None:
+            self.light = None
+            return
+        sun_gl = ps.get_pose(sun_node)[:3, 2].astype(np.float64)
+        cam_gl = np.array([-float(camera_pos[0]), float(camera_pos[1]), float(camera_pos[2])])
+        tone = SL.shadow_tone(self.scene, self._ambient(), SL.plan_cloudiness(self.context))
+        if getattr(self, "_haze", None) is None:
+            self._haze = SL.fit_haze(self.context, self.scene, log=self.log)
+        LIGHT["tone"] = tuple(float(v) for v in tone)
+        LIGHT["haze"] = (*[float(v) for v in self._haze["color"]], float(self._haze["scaleM"]))
+        if getattr(self, "_sky_cols", None) is None:
+            try:
+                sky = self.context.input_panorama(self.scene.get("skybox") or "panorama_sky")
+                self._sky_cols = SL.sky_colours(sky.image)
+            except Exception as e:  # noqa: BLE001
+                self.log(f"  light: sky colours by default ({e})")
+                self._sky_cols = LIGHT["sky"]
+        LIGHT["sky"] = self._sky_cols
+        SHADOW_FIT["centre"] = cam_gl
+        kinds = {v: k for k, v in WIRE_COLOURS.items()}
+        movers = {id(m[0]) for m in getattr(self, "mover_nodes", [])}
+        cone_m = None
+        patch = getattr(self, "_pano_patch", None)
+        if patch is not None:
+            cone_m = np.asarray(patch[0].metadata.get("cone_m"), dtype=np.float64)
+        sun_c, sky_c, terr_c, recv = [], [], [], []
+
+        def world(node, prim):
+            pose = ps.get_pose(node)
+            poses = prim.poses if prim.poses is not None else np.eye(4)[None]
+            return [pose @ p for p in poses]
+
+        def caster(node, prim):
+            return pyrender.Primitive(positions=np.asarray(prim.positions, dtype=np.float32),
+                                      indices=None if prim.indices is None else np.asarray(prim.indices),
+                                      poses=np.stack(world(node, prim)), mode=prim.mode)
+
+        for node in ps.mesh_nodes:
+            kind = kinds.get(self.wire_nodes.get(node))
+            keyed = self.key_nodes.get(node)
+            for prim in node.mesh.primitives:
+                tex = getattr(prim.material, "baseColorTexture", None)
+                if id(node) in movers:
+                    prim._if = (0.0, 1.0)                      # a boat: hazed, its own shading
+                    continue
+                if keyed is not None:
+                    k, key = keyed
+                    small = bool(getattr(node.mesh, "no_shadow", False))
+                    prim._if = (1.0, 1.0) if small else (0.0, 1.0)
+                    prim._lm = small                           # the ground's baked light where it stands
+                    if k in ("mesh", "mesh_unlit") and not key.endswith("_card"):
+                        (sky_c if small else sun_c).append(caster(node, prim))
+                    elif k in ("mesh", "mesh_unlit"):
+                        sky_c.append(caster(node, prim))
+                    if k == "mesh_unlit":
+                        prim._if = (0.0, 0.0)
+                    if k == "billboard":
+                        node.mesh.no_shadow = True             # a flat photo cutout: it would cast a slab
+                    continue
+                if kind in ("terrain", "wall", "formation"):
+                    # The ground's own shadows are baked (soft, the whole terrain); the shadow map
+                    # round the camera is the objects' alone, in every renderer.
+                    node.mesh.no_shadow = True
+                if kind in ("terrain", "wall"):
+                    terr_c.append(caster(node, prim))
+                    prim._if = (1.0, 1.0)
+                    recv.append((node, prim, 0.0))
+                elif kind == "formation":
+                    terr_c.append(caster(node, prim))
+                    prim._if = (1.0, 0.0)
+                    recv.append((node, prim, "cone"))
+                elif kind == "water":
+                    prim._if = (0.5, 0.0)
+                elif kind in ("backdrop",):
+                    prim._if = (0.0, 0.0)
+                elif kind is None and prim.color_0 is not None and tex is None:
+                    prim._if = (1.0, 1.0)                      # the grass field
+                    prim._lm = True
+                elif kind is None and prim.color_0 is not None:
+                    src = getattr(tex, "source", None)
+                    pano = src is not None and src.shape[1] >= 1.8 * src.shape[0]
+                    if getattr(prim, "_cone_patch", False):
+                        prim._if = (1.0, 0.0)
+                        recv.append((node, prim, 1.0))
+                    elif pano:
+                        prim._if = (1.0, 0.0)
+                        recv.append((node, prim, cone_m if cone_m is not None and len(cone_m) == len(prim.positions) else "cone"))
+                    else:
+                        prim._if = (1.0, 1.0)                  # a near-ground plate layer
+                        recv.append((node, prim, 0.0))
+        # How far to bake: the terrain's reach from the camera, at most 900 m.
+        reach = 50.0
+        pts_all, nrm_all, slices = [], [], []
+        for node, prim, photo in recv:
+            T = world(node, prim)[0]
+            P = np.asarray(prim.positions, dtype=np.float64) @ T[:3, :3].T + T[:3, 3]
+            N = (np.asarray(prim.normals, dtype=np.float64) @ T[:3, :3].T) if prim.normals is not None else None
+            reach = max(reach, float(np.percentile(np.hypot(P[:, 0] - cam_gl[0], P[:, 2] - cam_gl[2]), 99.5)))
+            slices.append((prim, photo, len(pts_all) and sum(len(p) for p in pts_all), len(P)))
+            pts_all.append(P); nrm_all.append(N if N is not None else np.tile([0.0, 1.0, 0.0], (len(P), 1)))
+        if not recv:
+            self.light = None
+            return
+        P = np.concatenate(pts_all); N = np.concatenate(nrm_all)
+        # One sample per position to the centimetre (the overlays repeat the terrain's vertices).
+        q = np.round(P * 50.0).astype(np.int64)
+        uq, first, inv = np.unique(q, axis=0, return_index=True, return_inverse=True)
+        inv = inv.ravel()
+        radius = float(min(reach + 20.0, 900.0))
+        el = math.degrees(math.asin(float(np.clip(sun_gl[1] / np.linalg.norm(sun_gl), -1.0, 1.0))))
+        tshade = SL.terrain_shade(el)
+        key = SL.bake_key(P[first], *[c.poses.reshape(-1, 16)[:, 12:15] for c in sun_c[:64]],
+                          extra=f"v3|{np.round(sun_gl, 4)}|{radius:.1f}|{len(terr_c)}|{len(sun_c)}|{len(sky_c)}|{tshade:.3f}")
+        t0 = time.time()
+        hit = SL.CACHE / f"{key}.vis.npz"
+        if hit.exists():
+            z = np.load(hit)
+            sv, kv0 = z["sun"].astype(np.float64), z["sky"].astype(np.float64)
+            lm, lm_rect = z["lm"], [float(v) for v in z["lm_rect"]]
+        else:
+            tl = SL.TerrainLight(terr_c, sun_c, sky_c, sun_gl, cam_gl, radius, key=key, log=self.log, terrain_shade=tshade)
+            sv, kv0 = tl.sun_vis(P[first], N[first]), tl.sky_vis(P[first], N[first])
+            lm, lm_rect = tl.light_map(1024)
+            np.savez_compressed(hit, sun=sv.astype(np.float32), sky=kv0.astype(np.float32), lm=lm, lm_rect=np.asarray(lm_rect))
+        LIGHT["lightmap"] = (lm, lm_rect)
+        LIGHT["lm_tex"] = None
+        # Attached shade: a face turned from the sun is in its own shadow (a cliff's far side).
+        nd = (N[first] / np.maximum(np.linalg.norm(N[first], axis=1, keepdims=True), 1e-9)) @ (sun_gl / np.linalg.norm(sun_gl))
+        sv = (sv * np.clip((nd + 0.02) / 0.14, 0.0, 1.0) ** 2 * (3.0 - 2.0 * np.clip((nd + 0.02) / 0.14, 0.0, 1.0)))[inv]
+        kv = kv0[inv]
+        cone_dir = None
+        for prim, photo, start, n in slices:
+            s = slice(start, start + n)
+            if isinstance(photo, str):
+                if cone_dir is None:
+                    cone_dir = self._cone_weight_fn(cam_gl)
+                ph = cone_dir(P[s])
+            else:
+                ph = np.broadcast_to(np.asarray(photo, dtype=np.float64), (n,))
+            if prim.texcoord_1 is not None:
+                continue                  # TEXCOORD_1 taken: no baked light on this one
+            prim._light = np.stack([sv[s], kv[s], ph], axis=-1).astype(np.float32)
+            prim.texcoord_1 = np.stack([sv[s] + 2.0 * np.round(ph * 255.0), kv[s]], axis=-1).astype(np.float32)
+            prim._buf_flags = None        # pyrender caches its attribute layout; TEXCOORD_1 changes it
+        self.light = {"tone": [round(float(v), 4) for v in tone], "haze": self._haze, "sunGl": sun_gl.tolist(),
+                      "sky": [[round(float(v), 4) for v in c] for c in LIGHT["sky"]],
+                      "radius": radius, "shadowRadiusM": float(SHADOW_FIT["radius"]), "lightMap": (lm, lm_rect),
+                      "terrainShade": round(tshade, 3)}
+        self.log(f"  light: tone {np.round(tone, 3)}, haze {np.round(self._haze['color'], 3)} / {self._haze['scaleM']:.0f} m, "
+                 f"baked {len(first)} points to {radius:.0f} m in {time.time() - t0:.1f} s "
+                 f"(sun seen {float(sv.mean()):.2f}, sky {float(kv.mean()):.2f})")
+
+    def _cone_weight_fn(self, cam_gl):
+        """World points (GL frame) -> how much of the photographed cone they lie in (1 a degree
+        inside its edge, 0 outside), seen from the capture point."""
+        from util.captured_cone import captured_cone_from_context
+        cone = captured_cone_from_context(self.context, 3600, 1800)
+        if cone is None:
+            return lambda pts: np.zeros(len(pts))
+        u0, u1 = cone.u_range; v0, v1 = cone.v_range
+        yaw = math.radians(float(self.scene.get("skyboxRotation") or 0.0))
+
+        def f(pts):
+            d = np.asarray(pts, dtype=np.float64) - cam_gl
+            x, y, z = -d[:, 0], d[:, 1], d[:, 2]               # the server frame
+            lon = np.degrees(np.arctan2(x, z) - yaw)
+            lat = np.degrees(np.arctan2(y, np.hypot(x, z)))
+            u = (lon / 360.0 + 0.5) * 3600.0
+            v = (0.5 - lat / 180.0) * 1800.0
+            e = np.minimum(np.minimum(u - u0, u1 - u) / 10.0, np.minimum(v - v0, v1 - v) / 10.0)
+            return np.clip(e, 0.0, 1.0)
+        return f
 
 
 # ── shadows: small vegetation casts none ─────────────────────────────────────────
@@ -2461,6 +3085,7 @@ def main() -> int:
     yaw = float(scene.get("skyboxRotation") or 0.0)
 
     _patch_shadow_pass()
+    _patch_shadow_fit()
     _patch_anisotropy()
     renderer = pyrender.OffscreenRenderer(width, height)
     renderer._renderer._program_cache = ShaderProgramCache(shader_dir=cutout_shader_dir())
@@ -2468,8 +3093,8 @@ def main() -> int:
 
     builder = SceneBuilder(context, scene, args, log)
     results = {}
+    _patch_anim_uniforms()      # also the terrain detail's per-primitive td
     if args.animate > 0:
-        _patch_anim_uniforms()
         motion = scene.get("motion") or {}
         wind = motion.get("wind") or {}
         wd = math.radians(float(wind.get("directionDeg", 0.0)))

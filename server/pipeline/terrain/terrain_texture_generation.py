@@ -374,6 +374,13 @@ class TerrainTextureGenerationConfiguration(PipelineStageConfiguration):
         # calls in this stage (Pass 1 fallback, Pass 2, seam-fix) run on plain
         # FLUX.1-Fill-dev with no LoRA loaded at all (not just zero-weighted).
         use_lora: bool = True,
+        # "generated": every repeating tile regenerated as a sharp material swatch in its
+        # photographed colour, plus a wall material for the steep faces
+        # (pipeline/terrain/material_tiles.py); "photo": the tiles as cut and painted above.
+        material_tiles: str = "photo",
+        material_lora_scale: float = 0.8,
+        material_steps: int = 28,
+        material_guidance: float = 3.5,
         # Debug: save every intermediate image of the generation process (reference patch,
         # Pass 1 canvas/mask/result, Pass 2 raw/seam-fixed/sharpened/final) per region to
         # self.temp/texture_generation/, so each step can be inspected. No-op unless
@@ -697,6 +704,10 @@ class TerrainTextureGenerationConfiguration(PipelineStageConfiguration):
         self.color_transfer_strength = color_transfer_strength
         self.lora_scale = lora_scale
         self.use_lora = use_lora
+        self.material_tiles = str(material_tiles)
+        self.material_lora_scale = float(material_lora_scale)
+        self.material_steps = int(material_steps)
+        self.material_guidance = float(material_guidance)
         self.debug_save_steps = debug_save_steps
         self.use_pattern_texture = use_pattern_texture
         self.pattern_certainty_threshold = pattern_certainty_threshold
@@ -977,7 +988,12 @@ class TerrainTextureGenerationStage(PipelineStage):
             self._close_supersampler()
             self._close_captioner()
 
+        if cfg.material_tiles == "generated":
+            tiles, wall = self._generated_material_tiles(context, cfg, tiles, tile_factors)
+        else:
+            wall = None
         material = self._build_material(context, cfg, present_types, tiles, region_map_depth, tile_factors)
+        material.wall_tile = wall
         # After the Fill pipeline is closed: the plate loads FLUX.1-dev, a second
         # 24 GB pipeline that must not sit beside the first.
         material = self._near_ground_layer(context, cfg, material)
@@ -1004,6 +1020,41 @@ class TerrainTextureGenerationStage(PipelineStage):
         self.advance_progress(task)
         self.finish_progress(task)
         return context
+
+    def _generated_material_tiles(self, context: PipelineContext, cfg, tiles: dict, tile_factors: dict):
+        """Each repeating tile regenerated as a sharp material swatch in its photographed
+        colour (pipeline/terrain/material_tiles.py), and the steep faces' wall material.
+        A layer that fails keeps its tile."""
+        from pipeline.terrain.material_tiles import flux_generator, material_tile, wall_tile
+        caption = context.input_object(ContextKey.INPUT_CAPTION)
+        generate, close = flux_generator(None, None, lora_scale=cfg.material_lora_scale,
+                                         steps=cfg.material_steps, guidance=cfg.material_guidance, log=self.log_info)
+        out = dict(tiles)
+        wall = None
+        try:
+            for k, (label, tile) in enumerate(tiles.items()):
+                if abs(float(tile_factors.get(label, 0.0)) - 1.0) < 1e-6:
+                    continue        # a one-shot world-space bake, not a repeating tile
+                try:
+                    # seed 8 + k: the k-th region layer (layer 1 + k of the material, after the
+                    # panorama), the seeds the tiles were chosen on; cache/terrain-materials keeps them
+                    t = material_tile(label, tile, caption, generate, size=cfg.tile_size, seed=8 + k)
+                except Exception as exc:  # noqa: BLE001
+                    self.log_warning(f"{label}: material tile not generated ({exc}); the photographed tile stays")
+                    continue
+                if t is None:
+                    continue
+                out[label] = self._pack_local_height_channel(t)
+                self._save_debug_step(cfg, label, "m1_material", t)
+                self.log_info(f"{label}: generated material tile in the photographed colour")
+            try:
+                wall = wall_tile(caption, generate, size=cfg.tile_size, seed=31)
+                self.log_info("wall: generated steep-face material")
+            except Exception as exc:  # noqa: BLE001
+                self.log_warning(f"wall material not generated ({exc}); the renderers draw a procedural wall")
+        finally:
+            close()
+        return out, wall
 
     # ── Formation meshes ─────────────────────────────────────────────────────
 
