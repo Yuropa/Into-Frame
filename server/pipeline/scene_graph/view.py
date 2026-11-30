@@ -200,6 +200,17 @@ def _owner(g: SceneGraph, key: str, cls: str, kind: str, sources: list[int]) -> 
     return ""
 
 
+def _relative(v):
+    """The view with this machine's repository path taken out of every string (the page is published)."""
+    if isinstance(v, str):
+        return v.replace(str(ROOT) + "/", "").replace(str(ROOT), ".")
+    if isinstance(v, dict):
+        return {k: _relative(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_relative(x) for x in v]
+    return v
+
+
 def build_view(run_dir: Path, config_path: Path = DEFAULT_CONFIG, title: Optional[str] = None,
                sample_points: int = physical.SAMPLE_POINTS) -> dict:
     """Everything the run holds about its scene, as one JSON-able document."""
@@ -401,14 +412,14 @@ def build_view(run_dir: Path, config_path: Path = DEFAULT_CONFIG, title: Optiona
     name = title or _scene_name(run_dir) or run_dir.name[:8]
     g.meta["warnings"] = list(run.warnings)
     globals_ = _trim({k: v for k, v in scene.items() if k != "objects"})
-    return {"view_version": VIEW_VERSION, "title": name, "run_id": run_dir.name,
+    return _relative({"view_version": VIEW_VERSION, "title": name, "run_id": run_dir.name,
             "generated": time.strftime("%Y-%m-%d %H:%M"),
             "graph": g.to_json(), "log": log, "edits": edits, "review": review if isinstance(review, dict) else {},
             "detections": detections, "models": models,
             "placements": {"cols": ["x", "z", "y", "yaw", "scale", "model", "flags", "source"], "rows": rows},
             "images": {"photo": photo, "panorama": pano, "map": ground_map},
             "camera": {"fov_deg": fov or tp.get("hfov_deg"), "position": [0.0, 0.0]},
-            "plan": ex.plan, "scene": globals_, "stages": list(run.saved_order), "warnings": list(run.warnings)}
+            "plan": ex.plan, "scene": globals_, "stages": list(run.saved_order), "warnings": list(run.warnings)})
 
 
 def physical_table(view: dict) -> dict:

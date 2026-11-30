@@ -1155,7 +1155,7 @@ class PanoramaDepthCalibrationStage(PipelineStage):
             return None
         q = cloud[best]
         centre = q.mean(axis=0)
-        normal = np.linalg.svd(q - centre)[2][2]
+        normal = np.linalg.svd(q - centre, full_matrices=False)[2][2]   # thin: the full U is N x N
         normal = normal if normal[1] > 0 else -normal
         height_da3 = float(abs(centre @ normal))
 
