@@ -42,6 +42,7 @@ MARKER = "urban_riverbank_complete"
 CITY_WORDS = ("city", "urban", "town", "quay", "embankment", "harbour", "harbor", "canal", "dock", "port", "promenade")
 QUAY_WORDS = ("quay", "embankment", "wall", "promenade", "dock", "wharf", "bulkhead", "pier", "masonry", "stone")
 NATURAL_WORDS = ("beach", "natural", "grass", "reed", "forest", "wood", "meadow", "sand", "rock", "cliff", "marsh", "field")
+CAMERA_BUILDING_WORDS = ("window", "balcony", "upper floor", "upper-floor", "storey", "apartment", "hotel")
 PLANT_PREFIXES = ("category_mesh_tree", "category_mesh_shrub", "category_mesh_bush", "category_mesh_hedge",
                   "category_mesh_plant", "category_mesh_flower", "category_mesh_grass")
 ROOT = Path(__file__).resolve().parents[3]
@@ -364,7 +365,12 @@ class UrbanRiverbankStage(PipelineStage):
         terrain = context.input_mesh(ContextKey.TERRAIN_MESH)
         ok, bank_kinds, why = plan_triggers(plan) if plan else (False, {}, "no scene plan")
         if scene is None or terrain is None or not isinstance(tplan, dict) or tplan.get("water_y") is None:
-            ok, why = False, "no scene, terrain or river water level"
+            ok, why = False, "no scene, terrain or river water level" if ok else why
+        if not ok and scene is not None and terrain is not None and self._camera_building(context, scene, terrain, plan, record):
+            context.add_scene(ContextKey.SCENE, scene)
+            context.add_object(RECORD, record)
+            context.add_object(MARKER, True)
+            return context
         if not ok:
             self.log_info(f"Not dressed: {why}")
             record["why"] = why
@@ -443,6 +449,41 @@ class UrbanRiverbankStage(PipelineStage):
         context.add_object(RECORD, record)
         context.add_object(MARKER, True)
         return context
+
+    def _camera_building(self, context: PipelineContext, scene, terrain, plan: dict, record: dict) -> bool:
+        """No river to dress, but the plan puts the camera at a window or on a balcony of a
+        building (camera.on_structure): build that building under and behind the viewer
+        (riverbank.build_camera_building). True when it was built."""
+        cfg: UrbanRiverbankConfiguration = self.config
+        on = str((plan.get("camera") or {}).get("on_structure") or "").lower()
+        if not any(w in on for w in CAMERA_BUILDING_WORDS):
+            return False
+        gcfg = rb.RiverbankConfig(seed=cfg.seed, **cfg.geometry)
+        half = float((context.input_object(ContextKey.HEIGHT_MAP_PARAMS) or {}).get("grid_size_meters", 400.0)) / 2.0
+        H, g = rb.height_raster(terrain.mesh.vertices, half, gcfg.cell_m)
+        cam_y = float(scene.extrinsics.translation[1]) if scene.extrinsics is not None else 0.0
+        meshes, notes, info = rb.build_camera_building(rb.Raster(H, g), cam_y, float(scene.eye_height_meters or 1.8), gcfg)
+        for n in notes:
+            self.log_info("  " + n)
+        if not meshes:
+            return False
+        textures = mat.build_textures(self._generator() if cfg.generate_textures else None, seed=cfg.seed,
+                                      built_rgb=_built_colour(context), log=self.log_info)
+        rough = {"urban_zinc": 0.6, "urban_mansard": 0.6}
+        terrain_obj = next((o for o in scene.objects if o.mesh == "terrain_mesh"), None)
+        tmpl = terrain_obj if terrain_obj is not None else Object3D.mesh("terrain_mesh", 0.0, 0.0, 0.0)
+        for key, tm in meshes.items():
+            base = key[len("camera_"):]
+            img = textures.get(base) or textures["urban_ashlar"]
+            context.add_mesh(key, Mesh(textured(tm, img, rough.get(base, 0.85))))
+            obj = Object3D.mesh(key, float(tmpl.position["x"]), float(tmpl.position["y"]), float(tmpl.position["z"]))
+            obj.name = key
+            obj.rotation = dict(tmpl.rotation)
+            obj.scale = vec3(1.0, 1.0, 1.0)
+            scene.add_object(obj)
+        record.update({"dressed": True, "why": f"camera on {on!r}", "notes": notes, "meshes": sorted(meshes), "camera_building": info})
+        self.log_info(f"Camera building: {len(meshes)} meshes for the viewer's {on!r}")
+        return True
 
     def has_expected_output(self, context: PipelineContext) -> bool:
         return context.object(MARKER) is True

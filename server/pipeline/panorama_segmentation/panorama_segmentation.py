@@ -310,6 +310,33 @@ def _reject_unreferenced_water(
     return corrected, unreferenced
 
 
+def _reject_planned_no_water(
+    type_idx_map: np.ndarray,
+    runnerup_type_idx_map: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Every WATER pixel to its runner-up type when that is something one stands on
+    (ground, terrain, snow), else GROUND. Returns (corrected map, mask of corrected pixels).
+
+    For a scene whose plan says, from the photograph itself, that it holds no water. A
+    rain-wet street mirrors the sky and the facades, and both segmenters agree it is
+    "water" (Pissarro's Avenue de l'Opera: 35% of the panorama, the whole square and
+    avenue; the terrain plan then fitted a 17 m river, the height map pinned it 25 m
+    below the camera, and the carriages and trees standing on it could not be placed).
+    The model that read the photograph named the surface (wet paving) and said there is
+    no body of water; nothing later in the pipeline sees more than it did.
+    """
+    water = int(RegionType.WATER)
+    wet = type_idx_map == water
+    if not wet.any():
+        return type_idx_map, wet
+    standable = [int(RegionType.GROUND), int(RegionType.TERRAIN), int(RegionType.SNOW)]
+    fallback = np.where(np.isin(runnerup_type_idx_map, standable), runnerup_type_idx_map, int(RegionType.GROUND))
+    corrected = type_idx_map.copy()
+    corrected[wet] = fallback[wet].astype(corrected.dtype)
+    return corrected, wet
+
+
 def _reject_snow_water(
     type_idx_map: np.ndarray,
     runnerup_type_idx_map: np.ndarray,
@@ -472,6 +499,10 @@ class PanoramaRegionConfiguration(PipelineStageConfiguration):
         # Snow-mislabelled-as-water rejection -- see _reject_snow_water for the
         # cross-capture measurements behind every one of these four numbers.
         reject_snow_water: bool = True,
+        # The Scene Plan saw the whole photograph and says there is no water in it
+        # (water.kind "none", evidence "visible"): WATER calls are a misread -- see
+        # _reject_planned_no_water.
+        plan_no_water: bool = True,
         snow_water_value_threshold: float = 0.60,
         snow_water_saturation_threshold: float = 0.25,
         snow_water_min_snow_fraction: float = 0.30,
@@ -515,6 +546,7 @@ class PanoramaRegionConfiguration(PipelineStageConfiguration):
         # including the original-photo one -- a snowfield is mislabelled in the real
         # photograph, so no cross-check against that photograph can catch it.
         self.reject_snow_water = reject_snow_water
+        self.plan_no_water = bool(plan_no_water)
         self.snow_water_value_threshold = snow_water_value_threshold
         self.snow_water_saturation_threshold = snow_water_saturation_threshold
         self.snow_water_min_snow_fraction = snow_water_min_snow_fraction
@@ -705,6 +737,18 @@ class PanoramaRegionStage(PipelineStage):
                     f"from water to its runner-up type: bright, desaturated, and "
                     f"second-guessed as ground — snow, not water"
                 )
+
+        if cfg.plan_no_water:
+            from pipeline.scene_plan import ScenePlan
+            scene_plan = ScenePlan.from_context(context)
+            if (scene_plan is not None and str(scene_plan.get("water.kind") or "").lower() == "none"
+                    and scene_plan.evidence("water") == "visible"):
+                resolved_type_idx_map, dried = _reject_planned_no_water(
+                    resolved_type_idx_map, seg.runnerup_type_idx_map)
+                if dried.any():
+                    self.log_info(
+                        f"  Reclassified {dried.mean() * 100:.2f}% of panorama from water to ground: "
+                        f"the Scene Plan saw no water in the photograph ({scene_plan.get('water.because') or 'no reason given'})")
 
         # Nadir cleanup only needs to run on the map that actually becomes the
         # canonical output; the raw map is kept purely for debugging (see

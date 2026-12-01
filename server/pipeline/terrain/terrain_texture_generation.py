@@ -878,6 +878,19 @@ class TerrainTextureGenerationStage(PipelineStage):
     def run(self, context: PipelineContext) -> PipelineContext:
         cfg: TerrainTextureGenerationConfiguration = self.config
         caption = context.input_object(ContextKey.INPUT_CAPTION)
+        # A painted picture keeps its paint (docs/agentic-scene-graph-plan.md section 9): its
+        # light is the painter's, so nothing is delit; the repeating tiles stay the ones cut
+        # from the picture, brushwork and all, instead of photographic swatches; and what
+        # FLUX is asked for is paint.
+        from pipeline.panorama.surround import is_painted
+        self._painted = is_painted(context.input_object(ContextKey.SCENE_PLAN), str(caption or ""))
+        if self._painted:
+            import copy
+            cfg = copy.copy(cfg)
+            cfg.use_intrinsic_delighting = False
+            cfg.material_tiles = "photo"
+            self.config = cfg
+            self.log_info("The picture is a painting: no delighting, tiles cut from the picture, painted prompts")
 
         # Determine which region types to generate tiles for
         region_map_depth = context.input_depth(ContextKey.REGION_MAP)
@@ -1021,12 +1034,24 @@ class TerrainTextureGenerationStage(PipelineStage):
         self.finish_progress(task)
         return context
 
+    def _kept_lawn(self, context: PipelineContext) -> bool:
+        """The Scene Plan calls the ground a kept lawn (ScenePlan.kept_lawn). Remembered for
+        the macro colour map, which has no context."""
+        try:
+            from pipeline.scene_plan import ScenePlan
+            plan = ScenePlan.from_context(context)
+            self._lawn = bool(plan is not None and plan.kept_lawn())
+        except Exception:  # noqa: BLE001
+            self._lawn = False
+        return self._lawn
+
     def _generated_material_tiles(self, context: PipelineContext, cfg, tiles: dict, tile_factors: dict):
         """Each repeating tile regenerated as a sharp material swatch in its photographed
         colour (pipeline/terrain/material_tiles.py), and the steep faces' wall material.
         A layer that fails keeps its tile."""
         from pipeline.terrain.material_tiles import flux_generator, material_tile, wall_tile
         caption = context.input_object(ContextKey.INPUT_CAPTION)
+        lawn = self._kept_lawn(context)
         generate, close = flux_generator(None, None, lora_scale=cfg.material_lora_scale,
                                          steps=cfg.material_steps, guidance=cfg.material_guidance, log=self.log_info)
         out = dict(tiles)
@@ -1038,7 +1063,7 @@ class TerrainTextureGenerationStage(PipelineStage):
                 try:
                     # seed 8 + k: the k-th region layer (layer 1 + k of the material, after the
                     # panorama), the seeds the tiles were chosen on; cache/terrain-materials keeps them
-                    t = material_tile(label, tile, caption, generate, size=cfg.tile_size, seed=8 + k)
+                    t = material_tile(label, tile, caption, generate, size=cfg.tile_size, seed=8 + k, lawn=lawn)
                 except Exception as exc:  # noqa: BLE001
                     self.log_warning(f"{label}: material tile not generated ({exc}); the photographed tile stays")
                     continue
@@ -1607,6 +1632,10 @@ class TerrainTextureGenerationStage(PipelineStage):
             + (" Dry land all the way to every edge."
                if dominant != RegionType.WATER else " Open water all the way to every edge, its surface empty.")
             + " Diffuse even light, uniform exposure, photorealistic, sharp"
+        ) if not getattr(self, "_painted", False) else (
+            "oil painting in thick visible impasto brushstrokes, looking straight down onto "
+            + surface + ", the same painted surface evenly spread from edge to edge of the frame."
+            + " Short directional brush marks, flat even colour, no objects, no shadows"
         )
 
     def _removal_water(self, context: PipelineContext, width: int, height: int,
@@ -1740,7 +1769,9 @@ class TerrainTextureGenerationStage(PipelineStage):
                               f"({mirrored / max(len(yy), 1):.0%} mirrored, the rest from the nearest sound texel)")
         if self.temp is not None:
             PIL.Image.fromarray((valid * 255).astype(np.uint8)).save(self.temp / "macro_valid.png")
-        if region_map is not None and cfg.macro_vegetation_chroma < 1.0:
+        if region_map is not None and cfg.macro_vegetation_chroma < 1.0 and context is not None and self._kept_lawn(context):
+            self.log_info("Macro colour map: the ground is a kept lawn, its vegetation texels keep their green")
+        elif region_map is not None and cfg.macro_vegetation_chroma < 1.0:
             rm = np.asarray(PIL.Image.fromarray(np.rint(region_map).astype(np.uint8)).resize(
                 (canvas.shape[1], canvas.shape[0]), PIL.Image.NEAREST))
             veg = rm == int(RegionType.VEGETATION)
@@ -2463,6 +2494,15 @@ class TerrainTextureGenerationStage(PipelineStage):
         return self._material_prompt(base)
 
     def _material_prompt(self, description: str) -> str:
+        if getattr(self, "_painted", False):
+            description = (re.sub(r"\b(close-up |macro )?(photo|photograph)( of)?\b", "", description).strip()
+                           + ", painted in oil with thick visible impasto brushstrokes")
+            suffix = (", seen from directly above, filling the entire frame edge to edge, seamless tileable "
+                      "painted surface, short directional brush marks, no objects, no horizon, no sky")
+            if not self.config.use_lora:
+                return f"{description}{suffix}"
+            lora = PanoramaLoraType.FLUX_SEAMLESS_TEXTURE
+            return f"{lora_prompt_prefix(lora)}{description}{suffix}{lora_prompt_suffix(lora)}"
         if not self.config.use_lora:
             # No LoRA loaded -- its "smlstxtr"/"seamless texture" trigger wording is
             # meaningless (and potentially confusing) to plain FLUX.1-Fill-dev.

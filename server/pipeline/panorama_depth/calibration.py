@@ -50,6 +50,7 @@ class PanoramaDepthCalibrationConfiguration(PipelineStageConfiguration):
         waterline_min_plane_m: float = 15.0,
         waterline_captured_only: bool = False,
         max_anchor_spread: float = 2.5,
+        min_anchor_depth_px: float = 10.0,
         adaptive_grid: bool = True,
         grid_half_min_m: float = 100.0,
         grid_half_max_m: float = 200.0,
@@ -164,6 +165,7 @@ class PanoramaDepthCalibrationConfiguration(PipelineStageConfiguration):
         # waterline from doing much harm; True limits it to the photographed cone.
         self.waterline_captured_only = bool(waterline_captured_only)
         self.max_anchor_spread = float(max_anchor_spread)
+        self.min_anchor_depth_px = float(min_anchor_depth_px)
 
 
 def _hero_photo_rays(h: int, w: int, hfov_deg: float, pitch_deg: float = 0.0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -596,6 +598,33 @@ def plan_far_knots(
     return out, stats
 
 
+def attached_hillside_mask(region_map: np.ndarray, depth: np.ndarray, near_m: float, max_step: float = 1.12) -> np.ndarray:
+    """Non-sky pixels above the horizon that are the ground the camera stands on, climbing:
+    each column is walked up from the horizon row for as long as the surface goes on without
+    a break (depth within max_step of the row below) and nearer than near_m. A mountain behind
+    a valley is a jump in depth and stays out; a hillside rising beside the path stays in."""
+    from pipeline.panorama_segmentation.panorama_region_result import RegionType
+
+    h, w = depth.shape
+    rm = np.asarray(region_map)
+    if rm.shape != (h, w):
+        from PIL import Image as _PILImage
+        rm = np.asarray(_PILImage.fromarray(rm.astype(np.uint8)).resize((w, h), _PILImage.NEAREST))
+    solid = np.rint(rm).astype(np.int32) != int(RegionType.SKY)
+    d = np.asarray(depth, dtype=np.float64)
+    out = np.zeros((h, w), dtype=bool)
+    r0 = h // 2
+    alive = solid[r0] & np.isfinite(d[r0]) & (d[r0] < near_m)
+    for r in range(r0 - 1, -1, -1):
+        below, here = d[r + 1], d[r]
+        ok = np.isfinite(here) & (here < near_m) & (here < below * max_step) & (here > below / max_step)
+        alive = alive & solid[r] & ok
+        if not alive.any():
+            break
+        out[r] = alive
+    return out
+
+
 def far_landform_mask(region_map: Optional[np.ndarray], shape: tuple[int, int],
                       depth: Optional[np.ndarray] = None, forest_far_m: Optional[float] = None) -> Optional[np.ndarray]:
     """Landform (TERRAIN, SNOW) pixels standing above the forest's skyline in their
@@ -619,6 +648,19 @@ def far_landform_mask(region_map: Optional[np.ndarray], shape: tuple[int, int],
     sky = rm == int(RegionType.SKY)
     rows = np.arange(h)[:, None]
     has = forest.any(axis=0)
+    # A treeline is a band, not a column: forest in runs of columns narrower than a degree
+    # (specks typed as trees on a bare slope) sent everything above them in those columns to
+    # the far field, and the shell drew them as vertical streaks under the horizon.
+    k = max(3, int(round(w / 360.0)))
+    if has.any() and not has.all():
+        ring = np.concatenate([has[-k:], has, has[:k]]).astype(np.int32)
+        win = np.lib.stride_tricks.sliding_window_view(ring, k)
+        full = win.all(axis=1)                      # windows of k columns all carrying forest
+        keep = np.zeros(ring.shape[0], dtype=bool)
+        for i in np.flatnonzero(full):
+            keep[i:i + k] = True
+        has = has & keep[k:-k]
+        forest = forest & has[None, :]
     top = np.where(has, np.where(forest, rows, h).min(axis=0), h // 2)
     # Above the column's own treeline everything that is not sky is the far
     # side of the forest -- the mountain, and the green knolls at its foot the
@@ -840,7 +882,26 @@ class PanoramaDepthCalibrationStage(PipelineStage):
         # The photo is placed into the panorama at PLACEMENT_FOV_SCALE x its measured
         # FOV (see pipeline/panorama/placement.py) -- the correspondence here has to
         # use the same width or the overlap compares the wrong pixels.
-        curve = _fit_panorama_depth_curve(
+        # A picture of a picture has no relief: the depth model reads a painting as the flat
+        # canvas it is (Van Gogh's Irises: 1.93 to 2.08 m edge to edge), and a curve fitted to
+        # that maps the whole panorama onto one distance (every depth 1.6 to 1.7 m). The
+        # panorama's own depth then stands, scaled by the camera height below.
+        hero = np.asarray(da3_depth.depth, dtype=np.float64)
+        hero = hero[np.isfinite(hero) & (hero > 0)]
+        flat_hero = hero.size > 0 and float(np.percentile(hero, 95) / max(np.percentile(hero, 5), 1e-6)) < 1.15
+        if flat_hero:
+            own = dap_pred_raw_fit[np.isfinite(dap_pred_raw_fit) & (dap_pred_raw_fit > 0) & (dap_pred_raw_fit < 0.99)]
+            if sky_mask is not None and sky_mask.shape == dap_pred_raw_fit.shape:
+                own = dap_pred_raw_fit[~sky_mask & np.isfinite(dap_pred_raw_fit) & (dap_pred_raw_fit > 0)]
+        if flat_hero and own.size >= cfg.min_samples:
+            centers = np.unique(np.quantile(own, np.linspace(0.01, 0.99, max(int(cfg.num_bins), 2))))
+            curve = (centers, centers * 100.0) if len(centers) >= 2 else None
+            self.log_warning(
+                f"The picture's own depth is flat ({np.percentile(hero, 5):.2f} to {np.percentile(hero, 95):.2f} m, "
+                f"5th to 95th percentile): a flat picture, not a scene measured in depth. The panorama's depth is "
+                f"kept as estimated and scaled by the camera height")
+        else:
+          curve = _fit_panorama_depth_curve(
             da3_depth.depth,
             placement_fov_deg(intrinsics.fov),
             dap_pred_raw_fit,
@@ -873,6 +934,25 @@ class PanoramaDepthCalibrationStage(PipelineStage):
             if measured is not None:
                 estimate = measured
                 camera_height = measured["meters"]
+        if cfg.plan_prior and estimate.get("source") == "photo":
+            try:
+                bound = self._structure_height_bound(context)
+            except Exception as exc:
+                self.log_warning(f"Structure height bound failed ({type(exc).__name__}: {exc})")
+                bound = None
+            if bound is not None and camera_height >= bound["height_m"]:
+                from pipeline.scene_plan import ScenePlan as _SP
+                _plan = _SP.from_context(context)
+                planned = _plan.get("camera.height_m") if _plan is not None else None
+                if isinstance(planned, (int, float)) and 0.3 <= planned < bound["height_m"]:
+                    ratio = float(planned) / float(camera_height)
+                    self.log_info(
+                        f"Camera height: the size anchors say {camera_height:.2f} m, but {bound['name']} "
+                        f"({bound['height_m']:.0f} m tall) rises {bound['top_deg']:.0f} deg above the horizon in the photograph, "
+                        f"so the camera is below its top; the plan's {float(planned):.1f} m is, and is used (scale x{ratio:.2f})")
+                    estimate = dict(estimate, meters=float(planned), scale=float(estimate.get("scale", 1.0)) * ratio,
+                                    anchors_meters=float(camera_height), bounded_by=bound)
+                    camera_height = float(planned)
         plan = None
         if cfg.plan_prior:
             from pipeline.scene_plan import ScenePlan
@@ -1042,6 +1122,21 @@ class PanoramaDepthCalibrationStage(PipelineStage):
             self.log_info(f"Far field starts at the grid's edge, {far_start:.0f} m (plan-anchored far field)")
             far_force = far_landform_mask(np.asarray(region_depth.depth) if region_depth is not None else None,
                                           calibrated_arr.shape, depth=calibrated_arr, forest_far_m=0.5 * float(max_depth_m))
+            # On a steep hillside (plan: slope of 30% or more) the ground the camera stands on
+            # climbs above the horizon beside it. That is near terrain, not the far field:
+            # lifted to the shell it stood as flat sheets in the sky with level ground under them.
+            if far_force is not None and far_force.any() and plan is not None and region_depth is not None:
+                try:
+                    steep = str(plan.get("terrain.kind") or "") == "slope" and float(plan.get("terrain.slope_pct") or 0.0) >= 30.0
+                except (TypeError, ValueError):
+                    steep = False
+                if steep:
+                    hill = attached_hillside_mask(np.asarray(region_depth.depth), calibrated_arr, near_m=float(max_depth_m))
+                    kept = int((far_force & hill).sum())
+                    if kept:
+                        far_force = far_force & ~hill
+                        self.log_info(f"Far field: {kept} landform px above the horizon are the hillside the camera stands on "
+                                      f"(unbroken from the ground at the horizon, nearer than {max_depth_m:.0f} m) and stay terrain")
             if far_force is not None and far_force.any():
                 floor_m = 1.1 * float(max_depth_m)
                 lifted = int((far_force & (calibrated_arr < floor_m)).sum())
@@ -1105,6 +1200,55 @@ class PanoramaDepthCalibrationStage(PipelineStage):
         self.finish_progress(task)
         return context
 
+    def _structure_height_bound(self, context) -> "dict | None":
+        """The lowest plan landmark building that the photograph shows rising above the
+        horizon: {"name", "height_m", "top_deg"}, or None. A camera that sees a roofline
+        above its horizon is below that roof, whatever the size anchors say (a handful of
+        painted pedestrians put Pissarro's hotel window 25 m up, above the 22 m blocks whose
+        mansards fill the top of his canvas; every placed building then sat under the horizon)."""
+        from pipeline.scene_plan import ScenePlan
+        from pipeline.panorama_segmentation.panorama_region_result import RegionType
+        plan = ScenePlan.from_context(context)
+        tmap = context.input_depth(ContextKey.PANORAMA_REGION_TYPE_MAP)
+        if plan is None or tmap is None:
+            return None
+        tm = np.rint(np.asarray(getattr(tmap, "depth", tmap))).astype(np.int32)
+        H, W = tm.shape
+        # Only the photographed rows count: above the frame the panorama is generated,
+        # and its sky is often typed "wall".
+        from util.captured_cone import captured_cone_from_context
+        cone = captured_cone_from_context(context, W, H)
+        if cone is None:
+            return None
+        v_top = int(max(0, np.ceil(cone.v_range[0])))
+        half_fov = float(cone.hfov_deg) / 2.0
+        best = None
+        for lm in plan.get("landmarks") or []:
+            if not isinstance(lm, dict) or lm.get("evidence") != "visible":
+                continue
+            if str(lm.get("category") or "").lower() not in ("building", "tower", "church", "house"):
+                continue
+            h, b = lm.get("height_m"), lm.get("bearing_deg")
+            if not isinstance(h, (int, float)) or not isinstance(b, (int, float)) or h <= 0:
+                continue
+            c0 = int(round(((b - 4.0) / 360.0 + 0.5) * W)) % W
+            c1 = int(round(((b + 4.0) / 360.0 + 0.5) * W)) % W
+            cols = tm[:, c0:c1] if c0 < c1 else np.concatenate([tm[:, c0:], tm[:, :c1]], axis=1)
+            built = (cols == int(RegionType.BUILT)).mean(axis=1) >= 0.5
+            # A visible landmark is in the frame; a plan bearing past its edge is the plan's
+            # wider guess of the lens, so the landmark is looked for at that edge.
+            b = float(np.clip(float(b), -(half_fov - 5.0), half_fov - 5.0))
+            rows = v_top + np.flatnonzero(built[v_top: H // 2])
+            if rows.size < 4:
+                continue
+            top_deg = (0.5 - (rows.min() + 0.5) / H) * 180.0
+            if top_deg < 3.0:
+                continue
+            if best is None or h < best["height_m"]:
+                best = {"name": str(lm.get("name") or lm.get("class") or "a building"), "height_m": float(h),
+                        "top_deg": float(top_deg)}
+        return best
+
     def _measure_camera_height(self, context: PipelineContext, da3: np.ndarray, intrinsics, pano_shape) -> Optional[dict]:
         """Camera height from the photograph, or None when the evidence is not there.
 
@@ -1163,7 +1307,7 @@ class PanoramaDepthCalibrationStage(PipelineStage):
         if cone is None:
             return None
         sx, sy = dw / float(cone.photo_w), dh / float(cone.photo_h)
-        ratios, weights, used = [], [], []
+        ratios, weights, used, tall = [], [], [], []
         # The labeler's photo detections when it published them, else the blobs.
         candidates = context.input_object("photo_detections")
         if candidates is None:
@@ -1188,6 +1332,23 @@ class PanoramaDepthCalibrationStage(PipelineStage):
             ratios.append(prior / measured)
             weights.append(float(m.get("confidence") or m.get("score") or 0.5))
             used.append(f"{cls} {int(w)}x{int(h)} px x{prior / measured:.1f}")
+            tall.append(h * sy)
+        # An anchor only a few depth-map pixels tall is measured at whatever depth
+        # surrounds it (the lawn in front of a parked car, the wall behind it) and at a
+        # height the box rounds; both make it look small, so the scale comes out large
+        # (San Francisco: cars 18 and 24 photo px tall gave x4.5 and x3.7 beside a 55 px
+        # car's x1.9, and the camera 16 m up). With a resolved anchor in the photo the
+        # unresolved ones are left out; alone they are still better than nothing.
+        resolved = [t >= cfg.min_anchor_depth_px for t in tall]
+        if any(resolved) and not all(resolved):
+            dropped = [u for u, r in zip(used, resolved) if not r]
+            ratios = [x for x, r in zip(ratios, resolved) if r]
+            weights = [x for x, r in zip(weights, resolved) if r]
+            used = [x for x, r in zip(used, resolved) if r]
+            self.log_info(
+                f"Camera height: {len(dropped)} anchor(s) under {cfg.min_anchor_depth_px:.0f} depth-map px tall "
+                f"left out beside {len(used)} resolved one(s): {', '.join(dropped)}"
+            )
         if not ratios:
             self.log_info(
                 f"Camera height: ground plane {height_da3:.2f} (DA3 units) but nothing of known size "

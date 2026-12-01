@@ -14,6 +14,7 @@ Every call is recorded in plan.overrides so a consumer stage can publish them.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
@@ -67,6 +68,12 @@ class ScenePlan:
         if not isinstance(data, dict) or not data.get("plan"):
             return None
         return ScenePlan(data["plan"])
+
+    def kept_lawn(self) -> bool:
+        """The ground the photograph shows, or the viewer stands on, is a kept lawn: mown turf
+        whose green is the surface itself, not plants standing over soil."""
+        text = " ".join(str(self.get(k) or "") for k in ("terrain.ground", "camera.standing_on")).lower()
+        return bool(re.search(r"\b(lawn|lawns|turf|mown|mowed|fairway|pitch grass|sports field)\b", text))
 
     @property
     def empty(self) -> bool:

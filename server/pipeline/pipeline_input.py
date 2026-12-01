@@ -13,6 +13,12 @@ class PipelineInputItem:
     def __init__(self, p: Path):
         self.source_path = p
         self.image = Image(p)
+        # A frame, mount or bare canvas edge all round the picture is not part of the scene
+        # (util.frame_border): the panorama generator paints a room round a framed picture.
+        from util.frame_border import trim_frame_border
+        trimmed, border = trim_frame_border(self.image.image, pad_px=4)
+        if any(border):
+            self.image = Image(trimmed)
         self.uuid = self._hash_image(p)
 
     def _hash_image(self, path: Path) -> uuid:

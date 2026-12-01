@@ -857,6 +857,60 @@ def build_camera_bridge(R: Raster, banks: list[Bank], deck_y: float, cfg: Riverb
     return out, inst
 
 
+def build_camera_building(R: Raster, cam_y: float, eye_m: float, cfg: RiverbankConfig,
+                          width_m: float = 44.0) -> tuple[dict, list, dict]:
+    """The building the camera looks out of, when the plan puts it at a window or on a
+    balcony high over a street. Local frame: camera at x = z = 0, the photograph along +z.
+    A block of the street's own kind (ground floor, stone storeys, mansard) whose facade
+    stands 2.4 m behind the camera, with a continuous stone terrace under the viewer's feet
+    (floor at cam_y - eye_m, 3.3 m deep) and an iron rail on its edge. Everything is behind
+    or under the viewer: the rail's top is 35 degrees or more below the horizon, under any
+    photograph's lower edge. Returns ({key: trimesh}, notes, info)."""
+    deck_y = float(cam_y) - float(eye_m)
+    xs = np.linspace(-30.0, 30.0, 25)
+    zs = np.linspace(6.0, 60.0, 28)
+    gx, gz = np.meshgrid(xs, zs)
+    hs = np.asarray(R.at(gx.ravel(), gz.ravel()), dtype=np.float64)
+    hs = hs[np.isfinite(hs)]
+    if hs.size < 20:
+        return {}, ["the camera's building: no ground in front of the camera to stand it on"], {}
+    street_y = float(np.median(hs))
+    rise = deck_y - street_y
+    if rise < 3.0:
+        return {}, [f"the camera's building: the viewer's floor is only {rise:.1f} m above the street"], {}
+    storeys = max(2, int(math.ceil(max(rise - cfg.ground_floor_m, 0.0) / cfg.storey_m)) + 1)
+    front_z, depth_z = -2.4, 3.3     # a terrace: the wall is not at the viewer's shoulder when they turn round
+    fl, fr = np.array([-width_m / 2.0, front_z]), np.array([width_m / 2.0, front_z])
+    dd = np.array([0.0, -1.0])
+    keys = {"shop": "urban_shopfront_0", "facade": f"urban_facade_0_{min(max(storeys, 5), 6)}", "plain": "urban_plain",
+            "roof": "urban_mansard", "roof_flat": "urban_zinc", "cornice": "urban_coping"}
+    mbs = {k: MeshBuilder() for k in set(keys.values()) | {"urban_coping", "urban_balcony_rail"}}
+    oriented_block(mbs, fl, fr, dd, cfg.building_depth_m, street_y,
+                   {"gf": cfg.ground_floor_m, "upper": storeys * cfg.storey_m, "mansard": cfg.mansard_m}, cfg, keys)
+
+    def P(x, y, z):
+        return np.array([x, y, z])
+    w = width_m / 2.0
+    z0, z1 = front_z, front_z + depth_z
+    UP, DOWN, OUT = np.array([0.0, 1.0, 0.0]), np.array([0.0, -1.0, 0.0]), np.array([0.0, 0.0, 1.0])
+    uvq = ((0, 0), (width_m / 2, 0), (width_m / 2, 0.5), (0, 0.5))
+    slab = mbs["urban_coping"]
+    slab.quad(P(-w, deck_y, z1), P(w, deck_y, z1), P(w, deck_y, z0), P(-w, deck_y, z0), *uvq, facing=UP)
+    slab.quad(P(-w, deck_y - 0.22, z1), P(w, deck_y - 0.22, z1), P(w, deck_y, z1), P(-w, deck_y, z1), *uvq, facing=OUT)
+    slab.quad(P(-w, deck_y - 0.22, z0), P(w, deck_y - 0.22, z0), P(w, deck_y - 0.22, z1), P(-w, deck_y - 0.22, z1), *uvq, facing=DOWN)
+    for sg in (1.0, -1.0):
+        mbs["urban_balcony_rail"].quad(P(-w, deck_y, z1), P(w, deck_y, z1), P(w, deck_y + 1.0, z1), P(-w, deck_y + 1.0, z1),
+                                       (0, 0), (width_m / 1.2, 0), (width_m / 1.2, 1), (0, 1), facing=sg * OUT)
+    meshes = {}
+    for k, mb in mbs.items():
+        tm = mb.trimesh()
+        if tm is not None:
+            meshes["camera_" + k] = tm
+    info = {"street_y": round(street_y, 2), "deck_y": round(deck_y, 2), "storeys": storeys, "width_m": width_m}
+    return meshes, [f"the camera's building: balcony floor at y {deck_y:.1f}, {rise:.1f} m above the street "
+                    f"(y {street_y:.1f}); ground floor + {storeys} storeys + mansard, {width_m:.0f} m of facade"], info
+
+
 def _oriented_box_into(mb: MeshBuilder, c3: np.ndarray, u2: np.ndarray, hu: float, hy: float, hw: float, tex_m: float):
     """An axis-u box with per-face UVs in metres / tex_m, faces looking out of it."""
     u = np.array([u2[0], 0.0, u2[1]])

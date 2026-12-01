@@ -34,6 +34,8 @@ under cache/species/atlas_<hash>/ (atlas.png + parts.json).
 """
 from __future__ import annotations
 
+import re
+
 import hashlib
 import json
 from logging import Logger
@@ -238,7 +240,19 @@ LOOK_HEAD_PROMPT = ("{look}. One flower head of {name}, whole and alone, upright
                     "even daylight, no stem below the head")
 
 
-def part_prompts(form: str, species: dict) -> list[tuple[str, str, str]]:
+# A painted picture's plants are painted too (docs/agentic-scene-graph-plan.md section 9):
+# photographic flowers stood in a painted bed read as cut-outs from another picture.
+_PAINTED_STYLE = "oil painting in thick visible impasto brushstrokes with dark painted outlines, flat even colour"
+
+
+def painted_prompt(prompt: str) -> str:
+    """The part prompt asking for paint: its photographic words taken out, the style added."""
+    out = re.sub(r",?\s*\b(macro photograph|photograph|sharp focus|every bract in sharp focus)\b", "", prompt)
+    out = re.sub(r",?\s*soft (even daylight|backlight through the hairs)", "", out)
+    return out.rstrip(" ,") + ", " + _PAINTED_STYLE
+
+
+def part_prompts(form: str, species: dict, painted: bool = False) -> list[tuple[str, str, str]]:
     name = str(species.get("name") or species.get("phrase") or "the plant")
     phrase = str(species.get("phrase") or name)
     fields = {"name": name, "phrase": phrase, "colours": _colour_words(species)}
@@ -247,7 +261,8 @@ def part_prompts(form: str, species: dict) -> list[tuple[str, str, str]]:
     for part, pal, prompt in PARTS.get(form, PARTS["spike"]):
         if part == "head" and look:
             prompt = LOOK_HEAD_PROMPT.replace("{look}", look.replace("{", "(").replace("}", ")"))
-        out.append((part, pal, prompt.format(**fields)))
+        text = prompt.format(**fields)
+        out.append((part, pal, painted_prompt(text) if painted else text))
     return out
 
 
@@ -286,6 +301,8 @@ class SpeciesAtlas:
         # reference is matted onto white first.
         self.reference_scale = float(reference_scale)
         self.reference_matte = bool(reference_matte)
+        # Set by the stage when the picture is a painting: the parts are asked for in paint.
+        self.painted = False
         self._flux = None
         self._matter = None
         self._redux = None
@@ -455,7 +472,7 @@ class SpeciesAtlas:
         0-1), "aspect": w/h}}} for the entry's form, or None when nothing could be made.
         With the photograph, a head the Species Director boxed is painted from it."""
         form = str(entry.get("form") or "spike")
-        prompts = part_prompts(form, species)
+        prompts = part_prompts(form, species, painted=self.painted)
         targets = {"bloom": (palette.get("bloom") or [None])[0], "foliage": (palette.get("foliage") or [None])[0]}
         head_crop = head_reference(photo, species) if self.reference_scale > 0.0 else None
         recipe = {

@@ -39,6 +39,54 @@ from util.depth_utils import Depth
 from util.terrain_noise_utils import ridge_chain_jaggedness_map
 
 
+def carve_below_far_sight_lines(hm: np.ndarray, grid_size_m: float, metric_depth: np.ndarray, type_map: np.ndarray,
+                                far_start_m: float, keep: Optional[np.ndarray] = None, min_drop_deg: float = 3.0,
+                                margin_deg: float = 2.0, smooth_deg: float = 6.0) -> tuple[np.ndarray, int, tuple[float, float]]:
+    """Lower unmeasured cells under the camera's lines of sight to far ground.
+
+    Per panorama column, the far ground (not sky, not water, at the far-field start or beyond)
+    is followed down from the horizon; its lowest row is a sight line nothing nearer may stand
+    above. Where that line dips min_drop_deg or more, cells outside `keep` are held under it
+    (less margin_deg), the limit smoothed over smooth_deg of azimuth so its ends are ramps.
+    Heights are relative to the eye. Returns (heights, cells lowered, (min, max) dip in degrees)."""
+    from pipeline.panorama_segmentation.panorama_region_result import RegionType
+
+    h, w = metric_depth.shape
+    tm = np.asarray(type_map)
+    if tm.shape != (h, w):
+        from PIL import Image as _PILImage
+        tm = np.asarray(_PILImage.fromarray(np.rint(tm).astype(np.uint8)).resize((w, h), _PILImage.NEAREST))
+    tm = np.rint(tm).astype(np.int32)
+    sky = tm == int(RegionType.SKY)
+    far = (metric_depth >= 0.98 * far_start_m) & ~sky & (tm != int(RegionType.WATER))
+    r0 = h // 2
+    through = far[r0:] | sky[r0:]                       # rows a far sight line may pass through
+    run = np.cumprod(through, axis=0).astype(bool) & far[r0:]
+    rows = np.arange(h - r0)[:, None]
+    last = np.where(run, rows, -1).max(axis=0)          # lowest far row under the horizon, per column
+    # No steeper than 35 deg: a far reading nearer the nadir than that is a depth error.
+    dip = np.minimum(np.where(last >= 0, (last + 1) * 180.0 / h, 0.0), 35.0)
+    gated = dip >= min_drop_deg
+    if not gated.any():
+        return hm, 0, (0.0, 0.0)
+    # Limit angle per column: below the horizon by (dip - margin) where gated, a harmless
+    # +20 deg elsewhere; smoothed round the circle.
+    lim = np.where(gated, -(dip + margin_deg), 20.0)
+    k = max(3, int(round(smooth_deg / 360.0 * w)) | 1)
+    ring = np.concatenate([lim[-k:], lim, lim[:k]])
+    lim = np.convolve(ring, np.ones(k) / k, mode="same")[k:-k]
+    n = hm.shape[0]
+    axis = (np.arange(n, dtype=np.float32) + 0.5) / n * grid_size_m - grid_size_m / 2.0
+    zz, xx = np.meshgrid(axis, axis, indexing="ij")
+    col = np.clip(((np.arctan2(xx, zz) / (2.0 * np.pi) + 0.5) * w).astype(np.intp), 0, w - 1)
+    cap = np.hypot(xx, zz) * np.tan(np.radians(lim[col])).astype(np.float32)
+    low = hm > cap
+    if keep is not None:
+        low &= ~np.asarray(keep, dtype=bool)
+    out = np.where(low, cap, hm).astype(hm.dtype)
+    return out, int(low.sum()), (float(dip[gated].min()), float(dip[gated].max()))
+
+
 class TerrainReconstructionConfiguration(PipelineStageConfiguration):
     def __init__(
         self,
@@ -855,9 +903,18 @@ class TerrainReconstructionStage(PipelineStage):
             )
 
         # ── Solve: harmonic interpolation ─────────────────────────────────────
-        new_hm_s = TerrainReconstructionStage._landlab_harmonic_solve(
-            fixed_elev, fixed_mask, cell_size_m,
-        )
+        if fixed_mask.any():
+            new_hm_s = TerrainReconstructionStage._landlab_harmonic_solve(
+                fixed_elev, fixed_mask, cell_size_m,
+            )
+        else:
+            # Nothing measured and nothing planned to hold the solve (a close view of a
+            # flower bed: no ground was seen at all). A harmonic solve without one fixed node
+            # has no level, and returned zero: the ground at the camera's own height. The
+            # Height Map's ground, set from the camera height, is the answer there is.
+            self.log_warning("Terrain reconstruction: no fixed nodes, so nothing to interpolate; "
+                             "the Height Map's ground is kept as it is")
+            new_hm_s = hm_s.astype(np.float64)
 
         # ── Upsample back to original resolution ──────────────────────────────
         # order=1 (bilinear), not cubic: a harmonic solution has no interior local
@@ -1085,6 +1142,26 @@ class TerrainReconstructionStage(PipelineStage):
         if converted is not None:
             # At full resolution, after everything above: the quay's step stays a step.
             new_hm[converted] = heightmap[converted]
+
+        # On a hillside or a ridge (plan) the camera looks down past the ground it stands on
+        # to far country below the horizon. The cells nobody measured out that way were
+        # filled level, and stood as a table at eye height with the valley painted on it.
+        try:
+            from pipeline.scene_plan import ScenePlan as _SPc
+            _plc = _SPc.from_context(context)
+            _kind = str((_plc.get("terrain.kind") if _plc is not None else "") or "")
+            _pct = float((_plc.get("terrain.slope_pct") if _plc is not None else 0.0) or 0.0)
+        except Exception:
+            _kind, _pct = "", 0.0
+        if _kind == "ridge" or (_kind == "slope" and _pct >= 30.0):
+            _types = context.input_depth(ContextKey.PANORAMA_REGION_TYPE_MAP_TERRAIN)
+            if metric_depth is not None and far_start and _types is not None:
+                new_hm, n_cut, deg = carve_below_far_sight_lines(
+                    new_hm, grid_size, np.asarray(metric_depth.depth), np.asarray(_types.depth),
+                    float(far_start), keep=real_sample_mask)
+                if n_cut:
+                    self.log_info(f"Sight-line carve: {n_cut:,} unmeasured cell(s) lowered under the lines of sight to far "
+                                  f"ground seen {deg[0]:.0f} to {deg[1]:.0f} deg below the horizon (the {_kind} falls away there)")
 
         context.add_depth(ContextKey.HEIGHT_MAP, Depth(new_hm))
 

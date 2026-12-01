@@ -43,6 +43,10 @@ def frame_lower_edge(hfov_deg: float, vfov_deg: float, pitch_deg: float, step_de
     return np.asarray(centres, dtype=np.float32), np.asarray(lowest, dtype=np.float32)
 
 
+# Words in the Scene Plan's camera.on_structure that put the camera on (or in) a building.
+BUILDING_VANTAGE_WORDS = ("window", "balcony", "rooftop", "roof terrace", "roof ", "upper floor", "upper-floor",
+                          "storey", "apartment", "hotel", "tower", "observation deck", "building")
+
 class HeightMapConfiguration(PipelineStageConfiguration):
     def __init__(
         self,
@@ -715,7 +719,25 @@ class HeightMapStage(PipelineStage):
                 col = np.clip(((lon / (2.0 * np.pi) + 0.5) * (tw - 1)).astype(np.intp), 0, tw - 1)
                 water_frac = float((np.rint(tm[row, col]).astype(np.int32) == int(_RT.WATER)).mean())
             drop = target - ring_y if np.isfinite(ring_y) else 0.0
-            if water_frac is not None and water_frac >= 0.5:
+            # The plan names what the camera stands on. A window, a balcony or a roof is
+            # part of a building: the ground stays where it is (the street far below)
+            # and the building is built round the viewer later (Urban Riverbank's
+            # camera building), not a 30 m hill of paving raised out of the square
+            # (Pissarro's Avenue de l'Opera, painted from a hotel window 17 m up).
+            on_building = ""
+            try:
+                from pipeline.scene_plan import ScenePlan as _SP
+                _sp = _SP.from_context(context)
+                _on = str((_sp.get("camera.on_structure") if _sp is not None else "") or "").lower()
+                if any(w in _on for w in BUILDING_VANTAGE_WORDS):
+                    on_building = _on
+            except Exception:
+                on_building = ""
+            if on_building and np.isfinite(ring_y) and drop >= cfg.standing_min_drop_m:
+                self.log_info(
+                    f"Standing viewer: the ground {r0:.0f}-{r1:.0f} m out lies {drop:.1f} m below eye height and the plan "
+                    f"puts the camera on a building ({on_building!r}) -- nothing raised, the ground stays the street below")
+            elif water_frac is not None and water_frac >= 0.5:
                 self.log_info(
                     f"Standing viewer: the ground {r0:.0f}-{r1:.0f} m out is {water_frac:.0%} water "
                     f"({ring_y:+.2f} m) -- the viewer is on a deck over it, nothing raised"
@@ -723,6 +745,21 @@ class HeightMapStage(PipelineStage):
             elif np.isfinite(ring_y) and drop >= cfg.standing_min_drop_m:
                 R0 = float(cfg.standing_pedestal_radius_m)
                 R1 = R0 + max(8.0, 1.5 * drop)
+                # Seen through a long lens the first photographed ground is far off (San
+                # Francisco: a 19 degree frame, its lower edge 9.5 degrees down, meets
+                # ground 8 m below the eye 40 m out). Nothing nearer was photographed, so
+                # the stand runs out to there as the slope the lawn comes up, not down a
+                # 34 degree cone that ends 15 m away.
+                try:
+                    from util.captured_cone import captured_cone_from_context as _ccfc
+                    _c = _ccfc(context, int(cfg.grid_resolution), int(cfg.grid_resolution // 2))
+                    if _c is not None:
+                        _az, _dep = frame_lower_edge(_c.hfov_deg, _c.vfov_deg, _c.pitch_deg)
+                        _steep = float(np.clip(np.interp(0.0, _az, _dep) + np.radians(cfg.standing_pedestal_clear_margin_deg),
+                                               np.radians(2.0), np.radians(85.0)))
+                        R1 = max(R1, min(-ring_y / np.tan(_steep), 0.2 * grid_size))
+                except Exception as exc:
+                    self.log_warning(f"Standing viewer: no captured cone for the stand's reach ({type(exc).__name__}: {exc})")
                 t = np.clip((rr - R0) / max(R1 - R0, 1e-6), 0.0, 1.0)
                 sm = t * t * (3.0 - 2.0 * t)
                 measured = np.where(np.isfinite(height_array), height_array, ring_y)
@@ -762,7 +799,18 @@ class HeightMapStage(PipelineStage):
                 height_array = np.where(lifted, raised, height_array).astype(height_array.dtype)
                 true_observed_array[within] = True
                 terraced = 0
-                if cfg.standing_terrace_behind and w is not None and region_type_mask is not None:
+                # On a slope the plan says the viewer stands on (a hillside lawn), the ground
+                # behind them is that slope going on, whatever the setting says.
+                terrace_on = cfg.standing_terrace_behind
+                if not terrace_on:
+                    try:
+                        from pipeline.scene_plan import ScenePlan as _SP
+                        _plan = _SP.from_context(context)
+                        terrace_on = bool(_plan is not None and str(_plan.get("terrain.kind") or "") == "slope"
+                                          and str(_plan.get("camera.standing_on") or "").strip())
+                    except Exception:  # noqa: BLE001
+                        terrace_on = False
+                if terrace_on and w is not None and region_type_mask is not None:
                     # Behind = outside the frame's azimuths past the feather (w is the
                     # frame weight from the cut-back above).
                     behind = 1.0 - w
@@ -794,6 +842,24 @@ class HeightMapStage(PipelineStage):
                                   f"raised by {float(np.nanmean((new_h - cur)[band])):.2f} m mean")
                     height_array = np.where(changed, new_h, height_array).astype(height_array.dtype)
                     true_observed_array[changed] = True
+                    if not cfg.standing_terrace_behind and cone is not None:
+                        # A hillside (the plan's slope), not a bluff: cutting the stand back
+                        # only inside the frame's azimuths left a trench down the middle of a
+                        # held-up plateau (San Francisco, a 28 degree frame). The whole
+                        # hillside falls away in the direction of the photograph instead,
+                        # under the frame's lower edge, and never below the measured ground.
+                        steep0 = float(np.clip(np.interp(0.0, az_edge, dep_edge)
+                                               + np.radians(cfg.standing_pedestal_clear_margin_deg), 0.0, np.radians(85.0)))
+                        fall = (-np.maximum(zz, 0.0) * np.tan(steep0)).astype(np.float32)
+                        raised_any = np.isfinite(height_array) & (height_array > measured + 1e-3)
+                        hill = np.maximum(measured, np.minimum(np.maximum(height_array, terr), fall))
+                        hill = np.where(zz > 0.0, hill, height_array)
+                        front = (zz > 0.0) & (raised_any | (terr > measured)) & (np.hypot(xx, zz) <= 0.45 * grid_size)
+                        n_hill = int((front & (np.abs(hill - height_array) > 1e-3)).sum())
+                        height_array = np.where(front, hill, height_array).astype(height_array.dtype)
+                        true_observed_array[front] = True
+                        self.log_info(f"Standing hillside: {n_hill:,} cell(s) in front of the viewer fall away at "
+                                      f"{np.degrees(steep0):.1f} deg under the frame, down to the measured ground")
                 standing_pedestal = {"y": float(target), "flat_m": R0, "radius_m": float(R1)}
                 self.log_info(
                     f"Standing viewer: the ground {r0:.0f}-{r1:.0f} m out lies {ring_y:+.2f} m, {drop:.1f} m below eye "
@@ -810,8 +876,14 @@ class HeightMapStage(PipelineStage):
             plan_obj = context.input_object(ContextKey.SCENE_PLAN) or {}
             plan_body = plan_obj.get("plan") if isinstance(plan_obj, dict) and isinstance(plan_obj.get("plan"), dict) else plan_obj
             kind = str(((plan_body or {}).get("terrain") or {}).get("kind") or "") if isinstance(plan_body, dict) else ""
-            if kind in ("ridge", "coast"):
-                self.log_info(f"Near drop floor: the plan's terrain is a {kind}; the ground may fall away, nothing lifted")
+            # A hillside steeper than 30% is a drop the photograph shows, not a depth error.
+            try:
+                slope_pct = float(((plan_body or {}).get("terrain") or {}).get("slope_pct") or 0.0) if isinstance(plan_body, dict) else 0.0
+            except (TypeError, ValueError):
+                slope_pct = 0.0
+            if kind in ("ridge", "coast") or (kind == "slope" and slope_pct >= 30.0):
+                self.log_info(f"Near drop floor: the plan's terrain is a {kind}" + (f" of {slope_pct:.0f}%" if kind == "slope" else "")
+                              + "; the ground may fall away, nothing lifted")
             else:
                 n = cfg.grid_resolution
                 axis = (np.arange(n, dtype=np.float32) + 0.5) / n * grid_size - grid_size / 2.0

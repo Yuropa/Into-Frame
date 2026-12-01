@@ -73,6 +73,10 @@ class StructurePlaceholdersConfiguration(PipelineStageConfiguration):
         deck_thickness_m: float = 2.5,
         deck_width_m: float = 14.0,
         pier_spacing_m: float = 24.0,
+        # A building block inside the frame is textured with the photograph by projection
+        # (_photo_block_mesh) when at least this much of its camera-facing surface is in frame.
+        project_photo: bool = True,
+        project_photo_min_fraction: float = 0.25,
     ):
         super().__init__(name, device, torch_dtype, log, keys, seed=seed)
         self.categories = [str(c).lower() for c in (categories or ["bridge", "building"])]
@@ -82,6 +86,8 @@ class StructurePlaceholdersConfiguration(PipelineStageConfiguration):
         self.deck_thickness_m = float(deck_thickness_m)
         self.deck_width_m = float(deck_width_m)
         self.pier_spacing_m = float(pier_spacing_m)
+        self.project_photo = bool(project_photo)
+        self.project_photo_min_fraction = float(project_photo_min_fraction)
 
 
 def _oriented_box(center: np.ndarray, u: np.ndarray, half_u: float, half_y: float, half_w: float) -> tuple[np.ndarray, np.ndarray]:
@@ -122,6 +128,77 @@ def _flat_colour_mesh(parts: list[tuple[np.ndarray, np.ndarray]], rgb: tuple[int
     uv = np.full((len(V), 2), 0.5, dtype=np.float64)
     tm.visual = trimesh.visual.texture.TextureVisuals(uv=uv, image=image)
     return tm
+
+
+def _photo_block_mesh(centre: np.ndarray, u: np.ndarray, half_u: float, half_y: float, half_w: float,
+                      photo: PILImage.Image, hfov_deg: float, vfov_deg: float, pitch_deg: float, cam_y: float,
+                      rgb: tuple[int, int, int], n: int = 12) -> tuple[trimesh.Trimesh, float]:
+    """A block (as _oriented_box) that carries the photograph: every face turned towards
+    the camera is a grid whose UVs are its vertices' projections into the photograph, so
+    from the camera the block shows exactly the pixels of the building it stands in for
+    (its windows, roofline and paint) and keeps them, with parallax, as the viewer moves.
+    Faces turned away, and whatever projects outside the frame, take the flat colour (a
+    band under the photograph in the texture). Camera at x = z = 0, y = cam_y, looking
+    along +z, pitched down pitch_deg. Returns (mesh, fraction of its vertices in frame)."""
+    w = np.array([-u[2], 0.0, u[0]])
+    up = np.array([0.0, 1.0, 0.0])
+    pad = 0.08
+    W, H = photo.size
+    band = max(4, int(round(H * pad)))
+    tex = PILImage.new("RGB", (W, H + band), tuple(int(c) for c in rgb))
+    tex.paste(photo.convert("RGB"), (0, 0))
+    scale_v = H / float(H + band)
+    flat_uv = np.array([0.5, 1.0 - (H + band / 2.0) / float(H + band)])
+    pr = math.radians(pitch_deg)
+    fwd = np.array([0.0, -math.sin(pr), math.cos(pr)])
+    cup = np.array([0.0, math.cos(pr), math.sin(pr)])
+    th, tv = math.tan(math.radians(hfov_deg) / 2.0), math.tan(math.radians(vfov_deg) / 2.0)
+    eye = np.array([0.0, cam_y, 0.0])
+    verts, uvs, faces = [], [], []
+    seen = total = 0
+    for axis, a, b, ha, hb, hn in ((u, w, up, half_w, half_y, half_u), (w, u, up, half_u, half_y, half_w), (up, u, w, half_u, half_w, half_y)):
+        for sg in (-1.0, 1.0):
+            nrm = sg * axis
+            fc = centre + nrm * hn
+            g = np.linspace(-1.0, 1.0, n + 1)
+            ga, gb = np.meshgrid(g, g, indexing="ij")
+            P = fc[None, None, :] + ga[..., None] * ha * a[None, None, :] + gb[..., None] * hb * b[None, None, :]
+            rel = P - eye
+            zc = rel @ fwd
+            xc = rel[..., 0]
+            yc = rel @ cup
+            facing = float(np.dot(nrm, eye - fc)) > 0.0
+            with np.errstate(divide="ignore", invalid="ignore"):
+                pu = 0.5 + (xc / zc) / (2.0 * th)
+                pv = 0.5 - (yc / zc) / (2.0 * tv)
+            inside = facing & (zc > 1.0) & (pu >= 0.0) & (pu <= 1.0) & (pv >= 0.0) & (pv <= 1.0)
+            UV = np.empty(P.shape[:2] + (2,))
+            UV[..., 0] = np.clip(np.nan_to_num(pu, nan=0.5), 0.0, 1.0)
+            UV[..., 1] = 1.0 - np.clip(np.nan_to_num(pv, nan=0.5), 0.0, 1.0) * scale_v
+            # A cell with any corner out of frame is flat: clamped UVs would smear the photo's edge.
+            base = len(verts)
+            cell_ok = inside[:-1, :-1] & inside[1:, :-1] & inside[:-1, 1:] & inside[1:, 1:]
+            for i in range(n):
+                for j in range(n):
+                    # A camera-facing cell outside the frame is left open: flat colour there
+                    # stood as a blank slab beside the photographed facade, in front of
+                    # the backdrop that already carries the rest of the building.
+                    if facing and not cell_ok[i, j]:
+                        continue
+                    idx = [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)]
+                    k0 = len(verts)
+                    for (ii, jj) in idx:
+                        verts.append(P[ii, jj])
+                        uvs.append(UV[ii, jj] if cell_ok[i, j] else flat_uv)
+                    faces.append([k0, k0 + 1, k0 + 2])
+                    faces.append([k0, k0 + 2, k0 + 3])
+            if facing:
+                seen += int(cell_ok.sum())
+                total += n * n
+    tm = trimesh.Trimesh(np.asarray(verts), np.asarray(faces), process=False)
+    tm.fix_normals()
+    tm.visual = trimesh.visual.texture.TextureVisuals(uv=np.asarray(uvs, dtype=np.float64), image=tex)
+    return tm, (seen / total if total else 0.0)
 
 
 def _slug(text: str) -> str:
@@ -392,6 +469,7 @@ class StructurePlaceholdersStage(PipelineStage):
                 colour = (150, 148, 140)
                 colour_note = "not measured (" + colour_note + "); neutral grey"
             parts: list[tuple[np.ndarray, np.ndarray]] = []
+            photo_block = None
             if category == "tree":
                 # The plan's named tree (Rainier's lone fir at the left edge) as an
                 # instance of the species layer's conifer, scaled to the plan height,
@@ -514,7 +592,20 @@ class StructurePlaceholdersStage(PipelineStage):
                 parts.append(_oriented_box(centre, u, w / 2.0, h / 2.0, max(8.0, w * 0.4)))
                 base_y = gy
                 note = f"block {w:.0f} x {h:.0f} m on ground y {gy:.1f}"
-            tm = _flat_colour_mesh(parts, colour)
+                if cfg.project_photo and photo is not None:
+                    try:
+                        from util.captured_cone import captured_cone_from_context
+                        cone = captured_cone_from_context(context, 4096, 2048)
+                        if cone is not None:
+                            photo_tm, in_frame = _photo_block_mesh(centre, u, w / 2.0, h / 2.0, max(8.0, w * 0.4), photo,
+                                                                   float(cone.hfov_deg), float(cone.vfov_deg), float(cone.pitch_deg),
+                                                                   float(cam[1]), colour)
+                            if in_frame >= cfg.project_photo_min_fraction:
+                                photo_block = photo_tm
+                                note += f", carrying the photograph ({in_frame:.0%} of its camera-facing surface is in frame)"
+                    except Exception as exc:
+                        self.log_warning(f"  '{name}': photograph not projected ({type(exc).__name__}: {exc})")
+            tm = photo_block if photo_block is not None else _flat_colour_mesh(parts, colour)
             key = f"structure_{_slug(name)}"
             context.add_mesh(key, Mesh(tm))
             obj = Object3D.mesh(key, 0.0, 0.0, 0.0)

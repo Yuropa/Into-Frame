@@ -79,10 +79,18 @@ def setting_of(caption) -> str:
     return "natural"
 
 
-def material_prompt(label: str, caption) -> Optional[str]:
+# A kept lawn (the Scene Plan says so) is its own surface: the green is the turf, there is no
+# soil floor under standing plants to show (San Francisco: "dark earth with short worn grass
+# roots" under a park lawn read as scales).
+LAWN = "dense short mown lawn grass seen from directly above, fine even green blades, a few clover leaves"
+
+
+def material_prompt(label: str, caption, lawn: bool = False) -> Optional[str]:
     table = _MATERIALS.get(str(label).lower())
     if table is None:
         return None
+    if lawn and str(label).lower() in ("vegetation", "terrain", "ground"):   # the stand's ground types come from the generated nadir
+        return f"{LAWN}, {_SUFFIX}"
     return f"{table[setting_of(caption)]}, {_SUFFIX}"
 
 
@@ -159,11 +167,11 @@ def flux_generator(device=None, dtype=None, lora_scale: float = 0.8, steps: int 
 
 
 def material_tile(label: str, photographed: PILImage.Image, caption, generate: Generate, size: int = 1024,
-                  seed: int = 7) -> Optional[PILImage.Image]:
+                  seed: int = 7, lawn: bool = False) -> Optional[PILImage.Image]:
     """One layer's tile: generated, wrapped, in the photographed colour (RGB, size x size), or
     None for a label with no material."""
     from pipeline.terrain.near_ground import make_seamless
-    prompt = material_prompt(label, caption)
+    prompt = material_prompt(label, caption, lawn=lawn)
     if prompt is None:
         return None
     raw = generate(prompt, size, seed)

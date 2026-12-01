@@ -168,6 +168,18 @@ class ObjectLabelingStage(PipelineStage):
             classes.update(added)
             if added:
                 self.log_info(f"Scene plan adds {len(added)} phrase(s): " + ", ".join(sorted(added)))
+            # A plan that names the place's plants and none of them is a tree or a shrub
+            # (a moss slope, an iris bed) has no trees: prompted anyway, "tree" took dark
+            # crags in the outpainted panorama and stood them as trees on a bare hillside.
+            species = [sp for sp in plan.items("species") if isinstance(sp, dict)]
+            woody = any(str(sp.get("class") or "") in ("tree", "shrub") for sp in species)
+            if species and not woody and "tree" not in set(plan.vocabulary("inferred").values()):
+                gone = [ph for ph, cls in classes.items() if cls == "tree"]
+                for ph in gone:
+                    del classes[ph]
+                if gone:
+                    self.log_info(f"Scene plan names {len(species)} plant species and no tree or shrub: "
+                                  f"not prompting for {', '.join(gone)}")
         return classes
 
     # ── detector passes ──────────────────────────────────────────────────────

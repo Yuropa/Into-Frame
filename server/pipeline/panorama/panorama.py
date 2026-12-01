@@ -42,6 +42,9 @@ class PanoramaConfiguration(PipelineStageConfiguration):
         prompt_from_plan: bool = False,
         prompt_candidates: int = 3,
         prompt_max_sky_score: float = 1.6,
+        surround_min_coherence: float = 0.35,
+        surround_candidates: int = 3,
+        pitch_from_plan: bool = False,
     ):
         super().__init__(name, device, torch_dtype, log, keys, seed=seed)
         # With an empty prompt WorldGen fills the unseen sphere with more of what the
@@ -51,6 +54,17 @@ class PanoramaConfiguration(PipelineStageConfiguration):
         self.prompt_from_plan = bool(prompt_from_plan)
         self.prompt_candidates = int(prompt_candidates)
         self.prompt_max_sky_score = float(prompt_max_sky_score)
+        # The sphere must continue the picture (pipeline.panorama.surround): under
+        # surround_min_coherence, or when the Scene Plan's camera pitch puts the horizon
+        # outside the frame (pitch_from_plan), the picture is set where it belongs and the
+        # rest is repainted by the fill model, the best of surround_candidates seeds.
+        self.surround_min_coherence = float(surround_min_coherence)
+        self.surround_candidates = int(surround_candidates)
+        # pitch_from_plan is off: util.captured_cone maps picture to panorama linearly in
+        # longitude and latitude, which holds near the horizon (Shark Fin, 3.8 deg) and is a
+        # keystone's width out at 35 deg down (Irises). Until that mapping is a true
+        # perspective one, a steep picture stays centred on the horizon.
+        self.pitch_from_plan = bool(pitch_from_plan)
         self.generator_type = PanoramaGeneratorType[generator_type]
         # Level the panorama to the photographed sea horizon (util.equirect_rotate):
         # the generator embeds the photo with its centre on the horizon row whatever
@@ -185,6 +199,9 @@ class PanoramaStage(PipelineStage):
                 elif measured is not None:
                     self.log_info(f"Camera pitch {measured:+.2f} deg from the sea horizon — under "
                                   f"{self.config.level_horizon_min_deg:.1f} deg, panorama left as generated")
+            if generator_type == PanoramaGeneratorType.WORLDGEN and intrinsics is not None:
+                panorama, cubemap, pitch = self._continue_picture(
+                    panorama, cubemap, pitch, input_image, fov, context, caption, pano_task)
             context.add_object(PANORAMA_PITCH_KEY, pitch)
             context.add_panorama(output_key, panorama)
             context.add_cubemap(cubemap_key, cubemap)
@@ -193,6 +210,56 @@ class PanoramaStage(PipelineStage):
         self.finish_progress(pano_task)
 
         return context
+
+    def _continue_picture(self, panorama, cubemap, pitch, input_image, fov, context, caption, pano_task):
+        """The panorama, its cubemap and the camera pitch, refilled when the generated sphere
+        does not continue the picture or the Scene Plan says the camera looked steeply down
+        or up (pipeline.panorama.surround)."""
+        import math
+        import numpy as np
+        from PIL import Image as PILImage
+        from pipeline.panorama.placement import placement_fov_deg
+        from pipeline.panorama.surround import (photo_mask, plan_pitch_down, surround_coherence,
+                                                surround_prompt)
+        cfg = self.config
+        rgb = input_image.rgb()
+        h_fov = placement_fov_deg(float(fov)) if fov else 60.0
+        v_fov = math.degrees(2.0 * math.atan(math.tan(math.radians(h_fov) / 2.0) * rgb.height / max(rgb.width, 1)))
+        plan = context.input_object(ContextKey.SCENE_PLAN)
+        turn = plan_pitch_down(plan, v_fov) if (cfg.pitch_from_plan and not pitch) else 0.0
+        base = panorama.rgb().convert("RGB")
+        before = surround_coherence(base, rgb, h_fov, v_fov, pitch)
+        self.log_info(f"Panorama surround: colour coherence with the picture {before:.2f} "
+                      f"(refill under {cfg.surround_min_coherence:.2f})"
+                      + (f"; the Scene Plan's camera looks {abs(turn):.0f} deg {'down' if turn > 0 else 'up'}, "
+                         f"horizon outside the frame" if turn else ""))
+        if before >= cfg.surround_min_coherence and not turn:
+            return panorama, cubemap, pitch
+        new_pitch = float(pitch) + turn
+        if turn:
+            from util.equirect_rotate import rotate_equirect_pitch
+            base = rotate_equirect_pitch(base, turn)
+        keep = photo_mask(base.height, base.width, h_fov, v_fov, new_pitch, shrink_deg=0.5)
+        mask = PILImage.fromarray(np.where(keep, 0, 255).astype(np.uint8), mode="L")
+        prompt = surround_prompt(plan, caption or "")
+        self.log_info(f"Panorama surround refill prompt: {prompt or '(empty)'}")
+        best = None
+        for i in range(max(1, cfg.surround_candidates)):
+            out = self._pano.generator.fill(base, mask, self.temp, caption=prompt, seed=int(self.seed) + i,
+                                            on_progress=self.make_progress_callback(pano_task))
+            score = surround_coherence(out.panorama.rgb(), rgb, h_fov, v_fov, new_pitch)
+            self.log_info(f"Surround refill candidate {i} (seed {int(self.seed) + i}): coherence {score:.2f}")
+            if best is None or score > best[0]:
+                best = (score, out)
+            if score >= cfg.surround_min_coherence:
+                break
+        if not turn and best[0] <= before:
+            self.log_warning(f"No refill continued the picture better ({best[0]:.2f} <= {before:.2f}); "
+                             f"panorama left as generated")
+            return panorama, cubemap, pitch
+        self.log_info(f"Panorama surround refilled: coherence {before:.2f} -> {best[0]:.2f}"
+                      + (f", picture centred {new_pitch:.0f} deg below the horizon" if turn else ""))
+        return best[1].panorama, best[1].cubemap, new_pitch
 
     def _measure_pitch(self, photo, intrinsics) -> "float | None":
         """Camera pitch in degrees (positive looking down) from the sky/water

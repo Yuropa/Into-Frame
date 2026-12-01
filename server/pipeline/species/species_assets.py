@@ -708,6 +708,11 @@ class SpeciesAssetsStage(PipelineStage):
                                image_px=self.config.atlas_image_px, steps=self.config.atlas_steps,
                                guidance=self.config.atlas_guidance, seed=self.seed,
                                reference_scale=self.config.atlas_reference_scale)
+            from pipeline.panorama.surround import is_painted
+            gen.painted = is_painted(context.input_object(ContextKey.SCENE_PLAN),
+                                     str(context.input_object(ContextKey.INPUT_CAPTION) or ""))
+            if gen.painted:
+                self.log_info("The picture is a painting: species parts are asked for in paint")
             work = (self.temp or self.output) / "atlas"
             try:
                 for entry in entries:

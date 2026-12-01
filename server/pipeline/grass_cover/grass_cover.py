@@ -112,6 +112,7 @@ class GrassCoverConfiguration(PipelineStageConfiguration):
         exemplar_patch_size: int = 384,
         card_planes: int = 3,
         tuft_height_m: float = 0.25,
+        lawn_height_m: float = 0.09,
         near_prior_radius_m: float = 25.0,
         near_prior_band_m: float = 5.0,
         tuft_height_jitter: float = 0.3,
@@ -226,6 +227,7 @@ class GrassCoverConfiguration(PipelineStageConfiguration):
         self.exemplar_patch_size = int(exemplar_patch_size)
         self.card_planes = int(card_planes)
         self.tuft_height_m = float(tuft_height_m)
+        self.lawn_height_m = float(lawn_height_m)
         # Radius around the viewer within which ground the photo did not see
         # follows the photo's own near ground (grass_area.grass_area_mask).
         self.near_prior_radius_m = float(near_prior_radius_m)
@@ -354,6 +356,31 @@ class GrassCoverStage(PipelineStage):
                    if area_stats.get("near_prior_bridged_bands") else "")
                 + ")"
             )
+        # Ground Height Map raised under the viewer was never photographed or sampled, so
+        # nothing above can type it. When the Scene Plan says that ground is a kept lawn
+        # (San Francisco: the photographer stands on mown park turf, and the first build
+        # had 0 m2 of grass on it), the stand carries grass out to its own radius.
+        try:
+            from pipeline.scene_plan import ScenePlan
+            plan = ScenePlan.from_context(context)
+            stand = (context.input_object(ContextKey.HEIGHT_MAP_PARAMS) or {}).get("standing_pedestal") or {}
+            reach = min(float(stand.get("radius_m") or 0.0), float(cfg.max_radius_m))
+            if plan is not None and plan.kept_lawn() and reach > 0.0:
+                n = mask.shape[0]
+                axis = (np.arange(n, dtype=np.float32) + 0.5) / n * grid_size_meters - grid_size_meters / 2.0
+                zz, xx = np.meshgrid(axis, axis, indexing="ij")
+                lawn = (np.hypot(xx, zz) <= reach) & ~np.asarray(sampled, dtype=bool)
+                added = int((lawn & ~mask).sum())
+                mask = mask | lawn
+                # Unsampled cells have no greenness of their own: carried like the cells
+                # that follow the photograph's ground (build_grass_field's prior_mask).
+                prior = area_stats.get("near_prior_mask")
+                area_stats["near_prior_mask"] = lawn if prior is None else (np.asarray(prior, dtype=bool) | lawn)
+                area_stats["kept_lawn"] = True
+                self.log_info(f"Grass on the stand: the plan's kept lawn under the viewer adds {added} unsampled "
+                              f"cell(s) within {reach:.0f} m")
+        except Exception as exc:  # noqa: BLE001
+            self.log_warning(f"Grass on the stand not added ({type(exc).__name__}: {exc})")
         area_m2 = area_square_meters(mask, grid_size_meters)
         self.log_info(
             f"Grass area: {area_m2:.0f} m2 within {cfg.max_radius_m:.0f} m "
@@ -474,11 +501,19 @@ class GrassCoverStage(PipelineStage):
         )
         context.add_image(GRASS_FIELD_DENSITY_KEY, Image(dh))
         context.add_image(GRASS_FIELD_COLOUR_KEY, Image(colour))
+        try:
+            from pipeline.scene_plan import ScenePlan
+            _plan = ScenePlan.from_context(context)
+            lawn_field = bool(_plan is not None and _plan.kept_lawn())
+        except Exception:  # noqa: BLE001
+            lawn_field = False
         field = {
             "density": GRASS_FIELD_DENSITY_KEY,
             "colour": GRASS_FIELD_COLOUR_KEY,
             "sizeMeters": 2.0 * cfg.max_radius_m,
-            "maxHeightMeters": cfg.tuft_height_m * (1.0 + cfg.tuft_height_jitter),
+            # A kept lawn is mown: blades a hand high, not a meadow's knee-high tufts.
+            "maxHeightMeters": (min(cfg.tuft_height_m, cfg.lawn_height_m) if lawn_field else cfg.tuft_height_m)
+                               * (1.0 + cfg.tuft_height_jitter),
             "tuftsPerSquareMeter": cfg.tufts_per_m2,
             "bladesPerTuft": cfg.blades_per_tuft,
             "bladeWidthMeters": cfg.blade_width_m,
