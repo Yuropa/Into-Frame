@@ -1,0 +1,169 @@
+// The wind field and the plants' sway response on the GPU: server/physics/wind.py, kernel for
+// step (docs/viewer/FORMAT.md "physics"). Grids are indexed (ix, iz) = id.xy; cell (ix, iz) has
+// its centre at origin + (id + 0.5) dx in the bundle's GL frame. WindGrid.cs dispatches, in
+// this order, once per wind step:
+//
+//   Force      _VelIn -> _VelOut     relax toward the base wind x travelling gusts
+//   Advect     _VelIn -> _VelOut     semi-Lagrangian, then porous drag and solid cells
+//   Divergence _VelIn -> _Scalar
+//   Clear      -> _PressOut          (the pressure starts from zero every step)
+//   Jacobi     _PressIn -> _PressOut (x jacobi, ping-pong)
+//   Project    _VelIn, _PressIn -> _VelOut   (xy velocity, z speed)
+//   Sway       _VelIn, _SwayIn -> _SwayOut   (x substeps, ping-pong)
+//
+// Loaded with Resources.Load<ComputeShader>("IntoFramePhysics/WindSim").
+#pragma kernel Force
+#pragma kernel Advect
+#pragma kernel Divergence
+#pragma kernel Jacobi
+#pragma kernel Project
+#pragma kernel Sway
+#pragma kernel Clear
+
+#define IF_TAU 6.2831853
+#define MAX_SLICES 16
+
+Texture2D<float4>   _Static;        // r solid 0..1, g drag 1/m, b ground height, a per-step relax
+Texture2D<float4>   _VelIn;
+RWTexture2D<float4> _VelOut;
+Texture2D<float4>   _PressIn;
+RWTexture2D<float4> _PressOut;
+RWTexture2D<float4> _Scalar;        // divergence
+Texture2D<float4>   _ScalarIn;
+Texture2DArray<float4>   _SwayIn;   // per slice: xy lean (rad, GL x and z), zw its rate
+RWTexture2DArray<float4> _SwayOut;
+
+int    _N;
+float  _Dx;
+float  _Dt;
+float  _Time;
+float4 _Origin;                     // x0, z0
+float4 _Wind;                       // dir x, dir z (unit), speed m/s, gustiness
+float4 _Gust;                       // gust_scale_m, turn_rad
+float4 _Phases[3];                  // along, cross, turn, weight
+float4 _Slice[MAX_SLICES];          // w (rad/s), zeta, ampRad / windMs^2, max lean (rad)
+float  _SwayDt;
+float  _Reset;
+
+int2 Clamp2(int2 p) { return clamp(p, int2(0, 0), int2(_N - 1, _N - 1)); }
+
+// wind.py WindField.gust / target_at
+float2 Target(float2 xz, float t)
+{
+    float2 d = _Wind.xy;
+    float s = dot(xz, d) - _Wind.z * t;
+    float c = -xz.x * d.y + xz.y * d.x;
+    float g = 0.0, turn = 0.0;
+    for (int k = 0; k < 3; k++)
+    {
+        float lam = _Gust.x / pow(1.0 + 0.9 * k, 1.5);
+        float4 ph = _Phases[k];
+        g    += ph.w * sin(IF_TAU * s / lam + ph.x) * cos(IF_TAU * c / (2.3 * lam) + ph.y);
+        turn += ph.w * sin(IF_TAU * s / (1.7 * lam) + ph.z) * sin(IF_TAU * c / (2.3 * lam) + ph.y);
+    }
+    g *= 1.6; turn *= 1.6;
+    float speed = _Wind.z * max(1.0 + _Wind.w * g, 0.1);
+    float ang = _Gust.y * _Wind.w * turn;
+    float ca = cos(ang), sa = sin(ang);
+    return speed * float2(d.x * ca - d.y * sa, d.x * sa + d.y * ca);
+}
+
+// wind.py _bilinear: a at fractional cell coordinates, clamped to the grid
+float2 Bilinear(Texture2D<float4> tex, float2 f)
+{
+    f = clamp(f, 0.0, _N - 1.0);
+    int2 p0 = min((int2)floor(f), int2(_N - 2, _N - 2));
+    float2 t = f - p0;
+    float2 a = tex[p0].xy, b = tex[p0 + int2(1, 0)].xy, c = tex[p0 + int2(0, 1)].xy, d = tex[p0 + int2(1, 1)].xy;
+    return lerp(lerp(a, b, t.x), lerp(c, d, t.x), t.y);
+}
+
+[numthreads(8, 8, 1)]
+void Clear(uint3 id : SV_DispatchThreadID)
+{
+    _PressOut[id.xy] = 0;                // wind.py starts every projection from p = 0
+}
+
+// 1. Force
+[numthreads(8, 8, 1)]
+void Force(uint3 id : SV_DispatchThreadID)
+{
+    float4 st = _Static[id.xy];
+    float2 xz = _Origin.xy + (id.xy + 0.5) * _Dx;
+    float2 tgt = Target(xz, _Time) * (1.0 - st.r);
+    float2 u = _VelIn[id.xy].xy;
+    // _Reset: the first step starts from the target itself (wind.py's constructor)
+    u = _Reset > 0.5 ? tgt : u + (tgt - u) * st.a;
+    _VelOut[id.xy] = float4(u, length(u), 0.0);
+}
+
+// 2. Advect, 3. Obstacle
+[numthreads(8, 8, 1)]
+void Advect(uint3 id : SV_DispatchThreadID)
+{
+    float4 st = _Static[id.xy];
+    float2 here = _VelIn[id.xy].xy;
+    float2 back = float2(id.xy) - here * _Dt / _Dx;
+    float2 u = Bilinear(_VelIn, back);
+    float f = 1.0 / (1.0 + _Dt * st.g * length(u));
+    u *= f * (1.0 - st.r);
+    _VelOut[id.xy] = float4(u, length(u), 0.0);
+}
+
+// 4. Project: divergence (central differences, the edge's neighbour clamped)
+[numthreads(8, 8, 1)]
+void Divergence(uint3 id : SV_DispatchThreadID)
+{
+    int2 p = id.xy;
+    float ur = _VelIn[Clamp2(p + int2(1, 0))].x, ul = _VelIn[Clamp2(p - int2(1, 0))].x;
+    float vu = _VelIn[Clamp2(p + int2(0, 1))].y, vd = _VelIn[Clamp2(p - int2(0, 1))].y;
+    _Scalar[id.xy] = float4((ur - ul + vu - vd) / (2.0 * _Dx), 0, 0, 0);
+}
+
+// a neighbour's pressure: 0 beyond the grid, the cell's own where the neighbour is solid
+float PressNb(int2 p, int2 d, float own)
+{
+    int2 q = p + d;
+    if (q.x < 0 || q.y < 0 || q.x >= _N || q.y >= _N)
+        return _Static[Clamp2(q)].r > 0.5 ? own : 0.0;      // wind.py: the clamped neighbour's solidity decides first
+    return _Static[q].r > 0.5 ? own : _PressIn[q].x;
+}
+
+[numthreads(8, 8, 1)]
+void Jacobi(uint3 id : SV_DispatchThreadID)
+{
+    int2 p = id.xy;
+    float own = _PressIn[p].x;
+    float s = PressNb(p, int2(1, 0), own) + PressNb(p, int2(-1, 0), own) + PressNb(p, int2(0, 1), own) + PressNb(p, int2(0, -1), own);
+    _PressOut[p] = float4((s - _ScalarIn[p].x * _Dx * _Dx) * 0.25, 0, 0, 0);
+}
+
+[numthreads(8, 8, 1)]
+void Project(uint3 id : SV_DispatchThreadID)
+{
+    int2 p = id.xy;
+    float own = _PressIn[p].x;
+    float free = 1.0 - _Static[p].r;
+    float2 u = _VelIn[p].xy;
+    u.x -= (PressNb(p, int2(1, 0), own) - PressNb(p, int2(-1, 0), own)) / (2.0 * _Dx);
+    u.y -= (PressNb(p, int2(0, 1), own) - PressNb(p, int2(0, -1), own)) / (2.0 * _Dx);
+    u *= free;
+    _VelOut[p] = float4(u, length(u), 0.0);
+}
+
+// The sway response (wind.py SwayResponse.step): one damped oscillator per cell and slice,
+// one substep per dispatch. Dispatch with z = the number of slices.
+[numthreads(8, 8, 1)]
+void Sway(uint3 id : SV_DispatchThreadID)
+{
+    float4 sl = _Slice[id.z];
+    float2 u = _VelIn[id.xy].xy;
+    float sp = length(u);
+    float2 tgt = clamp(sl.z * sp * u, -sl.w, sl.w);
+    float4 s = _SwayIn[id];
+    float2 acc = sl.x * sl.x * (tgt - s.xy) - 2.0 * sl.y * sl.x * s.zw;
+    float2 rate = s.zw + _SwayDt * acc;
+    float2 th = s.xy + _SwayDt * rate;
+    if (_Reset > 0.5) { th = tgt; rate = 0.0; }
+    _SwayOut[id] = float4(th, rate);
+}

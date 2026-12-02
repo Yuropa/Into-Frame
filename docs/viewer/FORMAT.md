@@ -284,6 +284,95 @@ root with h = the vertex's height above it and heightM = the blade's height. The
 from one template per blade count, turned and scaled per tuft, the nearest tufts first up to a
 triangle budget.
 
+## physics (optional)
+
+`manifest.physics = {"file": "physics.json", "version": 1}` when the bundle carries what a
+physics engine needs; a viewer that ignores it plays the scene as before (the analytic sway
+and water above). `server/physics/bundle.py` writes it from the bundle's own files, the run's
+`physical_properties.json` and the fitted skeletons; `server/physics/` is the reference that
+steps it (numpy), Unity's `Resources/IntoFramePhysics/*.compute` the same steps on the GPU, and
+`scripts/physics-preview.py <slug>` films it from above. Everything is in the GL frame. Grids
+are little-endian float32, one layer after another, each row-major `[iz][ix]`, row 0 at `z0`;
+cell (iz, ix) has its centre at `(x0 + (ix + 0.5) dx, z0 + (iz + 0.5) dx)`.
+
+```json
+{
+  "version": 1, "frame": "GL",
+  "wind": {"n": 128, "size_m": 200.0, "origin": [x0, z0], "dx": 1.5625, "dt": 0.0333,
+           "dir": [x, z], "speed_ms": 2.4, "gustiness": 0.25, "gust_scale_m": 40.0, "turn_rad": 0.25,
+           "phases": [[along, cross, turn, weight] x 3], "tau_s": 4.0, "edge_tau_s": 0.4, "edge_cells": 6,
+           "jacobi": 40, "z_ref_m": 10.0, "z0_m": 0.05, "profile_max": 1.6,
+           "file": "physics_wind.bin", "layout": ["solid", "drag", "ground"]},
+  "water": {"n": 256, "size_m": 397.1, "origin": [x0, z0], "dx": 1.55, "dt": 0.01667, "substeps": 1,
+            "level_m": -11.52, "depth_cap_m": 5.0, "damp_per_s": 0.05, "sponge_tau_s": 1.5,
+            "wind_drag": 0.0013, "wind_gain": 30.0, "kind": "river" | "sea" | "lake",
+            "swell_amp_m": 0.0, "swell_period_s": 10.0, "swell_dir": [x, z], "swell_tau_s": 0.25,
+            "file": "physics_water.bin", "layout": ["bed", "currentX", "currentZ", "sponge"],
+            "bodies": [{"mover": 1, "key": "<key>", "lengthM": 21.7, "beamM": 10.1, "massKg": 63130,
+                        "heightM": 5.9, "dampingRatio": 0.35, "headingOffsetDeg": 0.0, "underway": true}]},     // or null
+  "sway": {"slices": [{"key": "<kind or model key>", "freqHz": 0.5, "dampingRatio": 0.15,
+                       "ampRad": 0.03, "windMs": 2.4, "heightM": 13.4, "source": "prior" | "video"}],
+           "kinds": {"<kind key>": 0}, "models": {"<static key>": 0}, "gain": 1.0},
+  "skeletons": {"<slice key>": {skeleton}},
+  "bodies": {"<key>": {"body": "static" | "rooted" | "floating" | "dynamic" | "kinematic" | "none",
+                       "class": "tree", "material": "green wood", "massKg": 13400.0,
+                       "friction": [static, dynamic], "restitution": 0.1,
+                       "collider": "mesh" | "box" | "capsule" | "convex" | "none",
+                       "boundsMin": [x, y, z], "boundsMax": [x, y, z], "evidence": "default"}}
+}
+```
+
+**Wind** (`server/physics/wind.py`). One horizontal velocity per cell at `z_ref_m` above the
+ground. A step, in order: *Force* (relax toward the target: `dir x speed_ms x max(1 + gustiness
+G, 0.1)` turned by `turn_rad gustiness T`, where G and T are three sine octaves of a pattern
+carried downwind at `speed_ms`, `phases` their phases and weights; per-step blend `1 -
+exp(-dt / tau)`, `edge_tau_s` in the outer `edge_cells` falling to `tau_s` inside), *Advect*
+(semi-Lagrangian, bilinear), *Obstacle* (`u /= 1 + dt drag |u|`, then `u *= 1 - solid`),
+*Project* (central-difference divergence, `jacobi` Jacobi sweeps with p = 0 beyond the grid and
+a solid neighbour (`solid > 0.5`) standing in as the cell itself, subtract the gradient, `u *= 1
+- solid`). `solid` is buildings, rock and ground that stands 3 m and more over its surroundings
+(0..1), `drag` the crowns of plants over 2 m (1/m), `ground` the ground's height (the water's
+level over water). The wind h metres above the ground is the cell's velocity times `min(ln((h +
+z0) / z0) / ln((z_ref + z0) / z0), profile_max)`.
+
+**Sway.** Each slice is one damped oscillator per wind cell, `theta'' + 2 zeta w theta' + w^2
+theta = w^2 ampRad (|U| / windMs)^2 U / |U|` (theta: a lean in radians along x and z, clamped
+to 0.9; two substeps a wind step), the first bending mode of the slice's skeleton. An instance of
+a model in `sway.models` bends by its cell's theta of that slice in place of the analytic `bend`
+of "instances.json": `off = theta x gain x f^2 x heightM`, the flutter term scaled by `|U| /
+speed_ms`. The grass takes `sway.kinds[manifest.grass.sway]`.
+
+**Skeleton** (`server/physics/skeleton.py`): `{"asset", "nodes": [{"p": [x, y, z] (model frame,
+m), "m": kg, "fixed": bool}], "springs": [{"a", "b", "k": N/m, "c": N s/m}], "bend": [{"a", "b",
+"c": third node, "k": N m/rad, "d": N m s/rad}], "drag": {"cdA": [m2 per node]}, "skin", "fit":
+{"wind_ms", "freq_hz", "amp_rad", "damping_ratio", "source", "residual"}}`. Springs hold their
+rest length (XPBD, compliance 1 / k); a bend holds segment b->c at its rest direction relative to
+a->b (with a and b fixed it is the clamp at the root); drag per node is `0.5 x 1.225 x cdA x
+|u_rel| x u_rel`; gravity is left out (the bend stiffness is the effective one the sway shows).
+`fit` is the look it was tuned to: the tip's steady lean `amp_rad` in a `wind_ms` wind at the
+reference height, its frequency and damping ratio; `source` says whether a video or the scene's
+existing sway set them.
+
+**Water** (`server/physics/water.py`): shallow water by virtual pipes on a bed `bed` (GL y; dry
+cells stand 1.5 m over `level_m`), depth `h = max(level_m - bed, 0)` at rest. A substep: *Flux*
+(each of a cell's four outflows gains `dt g A (H - H_neighbour) / dx`, `A = dx x` the pair's mean
+depth capped at `depth_cap_m`, `H = bed + h + load`; the wind adds `wind_gain wind_drag
+(1.225 / 1000) |U| U dx dt` along itself; outflows are kept >= 0, decay by `exp(-damp_per_s dt)`
+and are scaled so a cell gives no more than it holds), *Depth* (`h += dt (in - out) / dx^2`),
+*Edge* (cells relax to the rest depth by `sponge x (1 - exp(-dt / sponge_tau_s))`; at sea to
+rest + `swell_amp_m sin(2 pi t / swell_period_s - k s)` with `swell_tau_s`, s along `swell_dir`,
+k from the local shallow-water speed; then the perturbation drifts with (`currentX`, `currentZ`)).
+A floating body lays `load = massKg / (1000 x its footprint)` on the cells under it and is lifted
+by `1000 g x` each cell's submerged depth of hull (heave, pitch and roll, each damped by
+`dampingRatio` of critical), so it settles at its draft, rides the waves and leaves a wake.
+`bodies[].mover` indexes `instances.json`'s movers; one that is `underway` keeps its course and
+takes only its heave, pitch and roll from the water. A hull's heading (forward = (sin, cos) of it
+in x, z) is its course's tangent when underway, else its yaw less `headingOffsetDeg`.
+
+**Rigid bodies** (`bodies`, by model key): the Scene Graph stage's estimate (`evidence:
+"default"`: a prior per class, not a reading of the object). `static` and `rooted` are fixed
+colliders (a rooted one sways); `floating` rides the water grid; `dynamic` is a free rigid body.
+
 ## What the viewer reads, and asks for
 
 The viewer (`docs/viewer/viewer.js`) follows this format as written. Additions it would use:

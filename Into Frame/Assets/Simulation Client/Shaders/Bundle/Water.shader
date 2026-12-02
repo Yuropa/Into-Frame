@@ -34,6 +34,7 @@ Shader "IntoFrame/Bundle/Water"
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Shadows.hlsl"
             #include "BundleCommon.hlsl"
+            #include "PhysicsCommon.hlsl"
             #include "LightingCommon.hlsl"
 
             TEXTURE2D(_BaseMap); SAMPLER(sampler_BaseMap);
@@ -89,6 +90,8 @@ Shader "IntoFrame/Bundle/Water"
                 UNITY_SETUP_INSTANCE_ID(i);
                 UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o);
                 o.positionWS = TransformObjectToWorld(i.positionOS.xyz);
+                // The simulated height field (WaterGrid, FORMAT "physics") moves the sheet; off, eta = 0.
+                o.positionWS.y += IF_WaterEta(o.positionWS) * _IF_WaterGain;
                 o.positionCS = TransformWorldToHClip(o.positionWS);
                 o.uv = float2(i.uv.x, 1.0 - i.uv.y);
                 o.current = i.current;
@@ -123,6 +126,13 @@ Shader "IntoFrame/Bundle/Water"
                 shadowLit = MainLightRealtimeShadow(TransformWorldToShadowCoord(i.positionWS));
             #endif
                 rgb *= lerp(float3(1.0, 1.0, 1.0), if_light_mod(_IF_Tone.rgb, 1.0, 1.0, shadowLit, 0.0), _IFShade);
+                // The simulated waves' faces: brighter toward the sun, darker away (a plain slope
+                // term, not water.glsl's optics; the sheet's own displacement is too coarse to shade).
+                if (_IF_WaterRect.w > 0.5)
+                {
+                    float2 slope = IF_WaterSlope(i.positionWS, 0.5 / max(_IF_WaterRect.z * 256.0, 1e-4)) * _IF_WaterGain;
+                    rgb *= 1.0 + clamp(-dot(slope, _IF_SunDirGL.xz) * 2.5, -0.3, 0.3);
+                }
                 return half4(rgb * _IF_Exposure, 1.0);
             }
             ENDHLSL

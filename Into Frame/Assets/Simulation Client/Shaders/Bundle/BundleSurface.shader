@@ -11,6 +11,7 @@ Shader "IntoFrame/Bundle/Surface"
         _OcclusionMap ("Occlusion (R, ambient only)", 2D) = "white" {}
         _Cutoff ("Alpha Cutoff (0 = none)", Float) = 0
         _Sway ("Sway (amplitude rad, frequency Hz, height m, gustiness)", Vector) = (0, 0, 1, 0)
+        _SwaySlice ("Sway response slice of the wind field (-1: analytic sway)", Float) = -1
         [Enum(UnityEngine.Rendering.CullMode)] _Cull ("Cull", Float) = 2
         [Enum(Off, 0, On, 1)] _ZWrite ("Z Write", Float) = 1
         [Enum(UnityEngine.Rendering.BlendMode)] _SrcBlend ("Src Blend", Float) = 1
@@ -56,6 +57,7 @@ Shader "IntoFrame/Bundle/Surface"
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Shadows.hlsl"
             #include "BundleCommon.hlsl"
+            #include "PhysicsCommon.hlsl"
             #include "LightingCommon.hlsl"
 
             TEXTURE2D(_IF_LightMap); SAMPLER(sampler_IF_LightMap);   // the ground's baked sun (r) and sky (g)
@@ -76,6 +78,7 @@ Shader "IntoFrame/Bundle/Surface"
                 float4 _BaseColor;
                 float  _Cutoff;
                 float4 _Sway;
+                float  _SwaySlice;
                 float  _Cull, _ZWrite, _SrcBlend, _DstBlend, _OffsetFactor, _OffsetUnits;
                 float  _IFShade, _IFHazed;
                 float4 _Detail;
@@ -121,7 +124,7 @@ Shader "IntoFrame/Bundle/Surface"
                 UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o);
                 float3 ws = TransformObjectToWorld(i.positionOS.xyz);
             #if defined(_IF_SWAY)
-                ws = IF_Sway(ws, TransformObjectToWorld(float3(0, 0, 0)), i.positionOS.xyz, _Sway);
+                ws = IF_SwayField(ws, TransformObjectToWorld(float3(0, 0, 0)), i.positionOS.xyz, _Sway, _SwaySlice);
             #endif
                 o.positionCS = TransformWorldToHClip(ws);
                 o.normalWS = TransformObjectToWorldNormal(i.normalOS);
@@ -210,6 +213,7 @@ Shader "IntoFrame/Bundle/Surface"
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Shadows.hlsl"
             #include "BundleCommon.hlsl"
+            #include "PhysicsCommon.hlsl"
 
             float3 _LightDirection;     // set by URP for the shadow pass
 
@@ -219,6 +223,7 @@ Shader "IntoFrame/Bundle/Surface"
                 float4 _BaseColor;
                 float  _Cutoff;
                 float4 _Sway;
+                float  _SwaySlice;
                 float  _Cull, _ZWrite, _SrcBlend, _DstBlend, _OffsetFactor, _OffsetUnits;
                 float  _IFShade, _IFHazed;
                 float4 _Detail;
@@ -244,7 +249,7 @@ Shader "IntoFrame/Bundle/Surface"
                 UNITY_SETUP_INSTANCE_ID(i);
                 float3 ws = TransformObjectToWorld(i.positionOS.xyz);
             #if defined(_IF_SWAY)
-                ws = IF_Sway(ws, TransformObjectToWorld(float3(0, 0, 0)), i.positionOS.xyz, _Sway);
+                ws = IF_SwayField(ws, TransformObjectToWorld(float3(0, 0, 0)), i.positionOS.xyz, _Sway, _SwaySlice);
             #endif
                 float3 nws = TransformObjectToWorldNormal(i.normalOS);
                 float4 cs = TransformWorldToHClip(ApplyShadowBias(ws, nws, _LightDirection));

@@ -66,9 +66,22 @@ public class WindSway : MonoBehaviour
         WindField.Instance.SetDirection(data.axisDegrees);
     }
 
+    /// <summary>
+    /// A fitted mass-spring skeleton for this object (the bundle's physics.json "skeletons", or
+    /// one the server sends; docs/viewer/FORMAT.md "physics"). With one set, the bones follow
+    /// the skeleton's tip as it is pushed by the wind field (WindField.SampleVelocity) instead
+    /// of the analytic gust and sine below; without one nothing changes.
+    /// </summary>
+    public void ApplySkeleton(object skeletonJson)
+    {
+        _skeleton = SkeletonSim.FromJson(skeletonJson, 1f);
+    }
+
+    private SkeletonSim _skeleton;
+
     private void LateUpdate()
     {
-        if (_data == null) return;
+        if (_data == null && _skeleton == null) return;
 
         // The bone hierarchy only exists once GLTFast finishes instantiating the
         // mesh (SceneObjectManager adds this component before that completes, so
@@ -100,6 +113,12 @@ public class WindSway : MonoBehaviour
         // starts on one side of the scene and sweeps across to the other instead of
         // the whole scene flaring up in lockstep -- and between gusts, motion drops
         // to a low ambient idle rather than continuing forever at constant strength.
+        if (_skeleton != null)
+        {
+            DriveFromSkeleton();
+            return;
+        }
+
         var wind = WindField.Instance;
         float delay     = wind.SampleDelaySeconds(transform.position);
         float envelope  = wind.SampleStrength(transform.position, Time.time);
@@ -112,6 +131,37 @@ public class WindSway : MonoBehaviour
         PeakSwing = Mathf.Max(PeakSwing, Mathf.Abs(swing));
         Vector3 axis = Quaternion.Euler(0f, _data.axisDegrees, 0f) * Vector3.right;
 
+        foreach (var bones in _boneSets)
+        {
+            for (int i = 0; i < bones.Length; i++)
+            {
+                if (bones[i] == null) continue;
+                Vector3 localAxis = bones[i].InverseTransformDirection(axis);
+                bones[i].localRotation = Quaternion.AngleAxis(swing * AmplitudeFalloff[i], localAxis);
+            }
+        }
+    }
+
+    // The skeleton is stepped in the object's own frame (its nodes are model-frame metres, the
+    // object's scale left out as the fit was made on the model), in the wind at the object.
+    // Its tip's lean (radians, along the model's x and z) is laid on the bone chain: the
+    // joints' rotations compound, so each takes its share of the total.
+    private void DriveFromSkeleton()
+    {
+        Vector3 worldWind = WindField.Instance.SampleVelocity(transform.position);
+        Vector3 localWind = Quaternion.Inverse(transform.rotation) * worldWind;
+        _skeleton.Step(Mathf.Min(Time.deltaTime, 1f / 20f), _ => localWind);
+        Vector2 lean = _skeleton.TipDeflection();
+        float angle = lean.magnitude;
+        float total = 0f;
+        for (int i = 0; i < AmplitudeFalloff.Length; i++) total += AmplitudeFalloff[i];
+        float swing = angle * Mathf.Rad2Deg * DebugAmplitudeScale / Mathf.Max(total, 1e-3f);
+        CurrentSwing = swing;
+        PeakSwing = Mathf.Max(PeakSwing, Mathf.Abs(swing));
+        if (angle < 1e-6f) return;
+        // leaning toward +dir is a rotation about up x dir
+        Vector3 dirWorld = transform.rotation * new Vector3(lean.x, 0f, lean.y).normalized;
+        Vector3 axis = Vector3.Cross(Vector3.up, dirWorld);
         foreach (var bones in _boneSets)
         {
             for (int i = 0; i < bones.Length; i++)

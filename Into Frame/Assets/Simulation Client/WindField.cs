@@ -71,6 +71,11 @@ public class WindField : MonoBehaviour
              "Lower = a broad, gentle swell.")]
     [Range(0.5f, 8f)] public float gustSharpness = 2f;
 
+    [Header("Velocity (for physics and skeletons)")]
+    [Tooltip("Wind speed in m/s that strength 1 stands for when no wind grid is running. " +
+             "With a bundle's physics loaded the grid's own velocity is used instead (WindGrid).")]
+    public float nominalSpeed = 4f;
+
     private static readonly int _windDirId       = Shader.PropertyToID("_WindDirXZ");
     private static readonly int _windBaseId      = Shader.PropertyToID("_WindBaseStrength");
     private static readonly int _windGustStrId   = Shader.PropertyToID("_WindGustStrength");
@@ -139,6 +144,19 @@ public class WindField : MonoBehaviour
     public float SampleStrength(Vector3 worldPos, float time)
     {
         return baseStrength + gustStrength * GustPulse(SampleDelaySeconds(worldPos), time);
+    }
+
+    /// <summary>
+    /// The wind's velocity at a world point, in m/s: the simulated field's when a bundle's
+    /// physics runs one (WindGrid -- gusts that travel, wakes behind obstacles, more wind
+    /// higher up), otherwise this component's direction x nominalSpeed x SampleStrength.
+    /// Rigid bodies and mass-spring skeletons (SkeletonSim) read the wind through this.
+    /// </summary>
+    public Vector3 SampleVelocity(Vector3 worldPos)
+    {
+        var grid = WindGrid.Active;
+        if (grid != null) return grid.SampleVelocity(worldPos);
+        return new Vector3(_windDirXZ.x, 0f, _windDirXZ.y) * (nominalSpeed * SampleStrength(worldPos, Time.time));
     }
 
     private float GustPulse(float delaySeconds, float time)

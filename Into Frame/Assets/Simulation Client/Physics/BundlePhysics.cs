@@ -1,0 +1,251 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+
+/// <summary>
+/// A bundle's physics (docs/viewer/FORMAT.md "physics"; physics.json and its two grid files):
+/// the wind field, the plants' sway response, the water's height field with its floating
+/// boats, and Unity rigid bodies and colliders from the per-model numbers. BundleSceneLoader
+/// creates one on the bundle's root when the manifest names a physics file and its `physics`
+/// box is ticked; everything here is destroyed with that root.
+///
+/// What is what, by `bodies[key].body`:
+///   static, rooted  fixed colliders (box; a capsule for a trunk), near the capture point only
+///   floating        the bundle's movers: they keep their course, the water grid gives heave, pitch, roll
+///   dynamic         real Rigidbodies (mass, friction, bounce from the bundle) with the wind's drag
+///                   and buoyancy. No bundle marks anything dynamic yet: raise `dynamicBelowKg` on the
+///                   loader to turn light statics (benches, bollards, small rocks) into rigid bodies.
+/// See PHYSICS.md beside this file.
+/// </summary>
+public class BundlePhysics : MonoBehaviour
+{
+    [Header("What to build")]
+    public bool staticColliders = true;
+    [Tooltip("Statics lighter than this become dynamic rigid bodies (0: only those the bundle marks dynamic).")]
+    public float dynamicBelowKg = 0f;
+    public int maxDynamicInstances = 64;
+    [Tooltip("Fixed colliders are made within this distance of the capture point.")]
+    public float colliderRadiusM = 60f;
+    public int maxStaticColliders = 600;
+
+    public WindGrid Wind { get; private set; }
+    public WaterGrid Water { get; private set; }
+    public int DynamicCount { get; private set; }
+    public int ColliderCount { get; private set; }
+
+    /// <summary>A swaying instance near the capture point, for the debug view's skeletons.</summary>
+    public struct SwaySample { public string sliceKey; public Vector3 position; public float scale; }
+    public readonly List<SwaySample> swaySamples = new List<SwaySample>();
+
+    object _phys;
+    Dictionary<string, object> _bodies, _swayModels, _skeletons;
+    List<object> _slices;
+    Transform _colliders, _dynamics;
+    readonly Dictionary<int, WaterGrid.Body> _moverBodies = new Dictionary<int, WaterGrid.Body>();
+    readonly Dictionary<string, PhysicsMaterial> _materials = new Dictionary<string, PhysicsMaterial>();
+
+    public static BundlePhysics Build(GameObject root, object phys, byte[] windBin, byte[] waterBin, float dynamicBelowKg, bool debugView)
+    {
+        var bp = root.AddComponent<BundlePhysics>();
+        bp.dynamicBelowKg = dynamicBelowKg;
+        bp._phys = phys;
+        bp._bodies = BundleJson.Obj(phys, "bodies") ?? new Dictionary<string, object>();
+        var sway = BundleJson.Obj(phys, "sway");
+        bp._swayModels = BundleJson.Obj(sway, "models") ?? new Dictionary<string, object>();
+        bp._slices = BundleJson.Arr(sway, "slices") ?? new List<object>();
+        bp._skeletons = BundleJson.Obj(phys, "skeletons") ?? new Dictionary<string, object>();
+
+        var wind = BundleJson.Obj(phys, "wind");
+        if (wind != null)
+        {
+            var go = new GameObject("wind grid");
+            go.transform.SetParent(root.transform, false);
+            bp.Wind = go.AddComponent<WindGrid>();
+            bp.Wind.Init(wind, bp._slices, BundleJson.F(sway, "gain", 1f), windBin, root.transform);
+        }
+        var water = BundleJson.Obj(phys, "water");
+        if (water != null)
+        {
+            var go = new GameObject("water grid");
+            go.transform.SetParent(root.transform, false);
+            var wg = go.AddComponent<WaterGrid>();
+            if (wg.Init(water, waterBin, root.transform))
+            {
+                bp.Water = wg;
+                var list = BundleJson.Arr(water, "bodies") ?? new List<object>();
+                foreach (var b in list)
+                {
+                    if (wg.bodies.Count >= WaterGrid.MaxBodies) break;
+                    var body = new WaterGrid.Body
+                    {
+                        mover = BundleJson.I(b, "mover", -1), key = BundleJson.S(b, "key"),
+                        length = Mathf.Max(BundleJson.F(b, "lengthM", 10f), 0.5f), beam = Mathf.Max(BundleJson.F(b, "beamM", 3f), 0.3f),
+                        mass = Mathf.Max(BundleJson.F(b, "massKg", 5000f), 1f), height = Mathf.Max(BundleJson.F(b, "heightM", 2f), 0.2f),
+                        dampingRatio = BundleJson.F(b, "dampingRatio", 0.35f),
+                        headingOffsetRad = BundleJson.F(b, "headingOffsetDeg", 0f) * Mathf.Deg2Rad,
+                        underway = BundleJson.B(b, "underway"),
+                    };
+                    wg.AddBody(body);
+                    if (body.mover >= 0) bp._moverBodies[body.mover] = body;
+                }
+            }
+            else Destroy(go);
+        }
+        if (debugView) root.AddComponent<PhysicsDebugView>();
+        Debug.Log($"[BundlePhysics] wind {(bp.Wind != null && bp.Wind.Ready ? $"{bp.Wind.Size}x{bp.Wind.Size} at {bp.Wind.CellSize:F2} m" : "analytic")}, " +
+                  $"{bp._slices.Count} sway slice(s), water {(bp.Water != null ? $"{bp.Water.Size}x{bp.Water.Size} at {bp.Water.CellSize:F2} m, {bp.Water.bodies.Count} floating" : "none")}");
+        return bp;
+    }
+
+    // ── what the loader asks while it places things ────────────────────────────
+    /// <summary>The sway response slice a static model bends by, or -1 (the analytic sway).</summary>
+    public int SwaySlice(string key)
+    {
+        if (Wind == null || !Wind.Ready || Wind.SliceCount == 0) return -1;
+        int s = BundleJson.I(_swayModels, key, -1);
+        return s >= 0 && s < Wind.SliceCount ? s : -1;
+    }
+
+    public object SkeletonOfSlice(int slice)
+    {
+        if (slice < 0 || slice >= _slices.Count) return null;
+        string k = BundleJson.S(_slices[slice], "key");
+        return k != null && _skeletons.TryGetValue(k, out var s) ? s : null;
+    }
+
+    public string SliceKey(int slice) => slice >= 0 && slice < _slices.Count ? BundleJson.S(_slices[slice], "key", "") : "";
+
+    public void NoteSwayInstances(string key, int slice, Matrix4x4[] world, Vector3 centre)
+    {
+        if (slice < 0 || swaySamples.Count >= 48) return;
+        int step = Mathf.Max(1, world.Length / 6);
+        for (int i = 0; i < world.Length && swaySamples.Count < 48; i += step)
+        {
+            Vector3 p = world[i].GetPosition();
+            if ((p - centre).sqrMagnitude > 40f * 40f) continue;
+            swaySamples.Add(new SwaySample { sliceKey = SliceKey(slice), position = p, scale = Mathf.Max(world[i].lossyScale.y, 1e-3f) });
+        }
+    }
+
+    string BodyKind(string key) => BundleJson.S(BundleJson.Obj(_bodies, key), "body", "static");
+
+    /// <summary>True when this static model's instances should be GameObjects with Rigidbodies
+    /// instead of an instanced batch.</summary>
+    public bool WantsObjects(string key, int count, bool sways)
+    {
+        if (sways || count > maxDynamicInstances) return false;
+        var b = BundleJson.Obj(_bodies, key);
+        if (b == null) return false;
+        string body = BundleJson.S(b, "body", "static");
+        if (body == "dynamic") return true;
+        float mass = BundleJson.F(b, "massKg", float.PositiveInfinity);
+        return dynamicBelowKg > 0f && body == "static" && mass <= dynamicBelowKg;
+    }
+
+    PhysicsMaterial MaterialFor(string key)
+    {
+        if (_materials.TryGetValue(key, out var pm)) return pm;
+        var b = BundleJson.Obj(_bodies, key);
+        var fr = BundleJson.Floats(b, "friction");
+        pm = new PhysicsMaterial($"bundle {key}")
+        {
+            staticFriction = fr != null && fr.Length > 0 ? fr[0] : 0.6f,
+            dynamicFriction = fr != null && fr.Length > 1 ? fr[1] : 0.45f,
+            bounciness = Mathf.Clamp01(BundleJson.F(b, "restitution", 0.1f)),
+        };
+        _materials[key] = pm;
+        return pm;
+    }
+
+    /// <summary>One instance of a model that WantsObjects: a collider, a Rigidbody with the
+    /// bundle's mass, the wind's drag and buoyancy. It starts asleep, resting where it was placed.</summary>
+    public void MakeDynamic(string key, GameObject go, Bounds localBounds)
+    {
+        if (_dynamics == null)
+        {
+            _dynamics = new GameObject("dynamic bodies").transform;
+            _dynamics.SetParent(transform, false);
+        }
+        go.transform.SetParent(_dynamics, true);
+        var b = BundleJson.Obj(_bodies, key);
+        var box = go.AddComponent<BoxCollider>();
+        box.center = localBounds.center;
+        box.size = Vector3.Max(localBounds.size, Vector3.one * 1e-3f);
+        box.sharedMaterial = MaterialFor(key);
+        var rb = go.AddComponent<Rigidbody>();
+        rb.mass = Mathf.Clamp(BundleJson.F(b, "massKg", 20f), 0.05f, 1e5f);
+        rb.collisionDetectionMode = CollisionDetectionMode.Continuous;
+        rb.interpolation = RigidbodyInterpolation.Interpolate;
+        rb.Sleep();
+        go.AddComponent<IFWindForce>();
+        if (Water != null) go.AddComponent<IFBuoyancy>();
+        DynamicCount++;
+    }
+
+    /// <summary>Fixed colliders for a static or rooted model's instances near the capture point.</summary>
+    public void AddStaticColliders(string key, Bounds localBounds, Matrix4x4[] world, Vector3 centre)
+    {
+        if (!staticColliders || ColliderCount >= maxStaticColliders) return;
+        string body = BodyKind(key);
+        if (body != "static" && body != "rooted") return;
+        string shape = BundleJson.S(BundleJson.Obj(_bodies, key), "collider", "box");
+        if (shape == "none") return;
+        Vector3 size = localBounds.size;
+        foreach (var m in world)
+        {
+            if (ColliderCount >= maxStaticColliders) break;
+            Vector3 pos = m.GetPosition();
+            Vector3 scl = m.lossyScale;
+            float reach = 0.5f * Mathf.Max(size.x * Mathf.Abs(scl.x), size.z * Mathf.Abs(scl.z));
+            if (new Vector2(pos.x - centre.x, pos.z - centre.z).magnitude - reach > colliderRadiusM) continue;
+            if (size.y * Mathf.Abs(scl.y) < 0.3f) continue;                    // paving and the like: the terrain's collider is the ground
+            if (_colliders == null)
+            {
+                _colliders = new GameObject("colliders").transform;
+                _colliders.SetParent(transform, false);
+            }
+            var go = new GameObject(key);
+            go.transform.SetParent(_colliders, false);
+            go.transform.SetPositionAndRotation(pos, m.rotation);
+            go.transform.localScale = scl;
+            if (body == "rooted" || shape == "capsule")
+            {
+                var cap = go.AddComponent<CapsuleCollider>();
+                cap.direction = 1;
+                cap.height = size.y;
+                cap.radius = Mathf.Max(0.04f * size.y, 0.02f * Mathf.Max(size.x, size.z));   // a trunk, not the crown
+                cap.center = new Vector3(localBounds.center.x, localBounds.center.y, localBounds.center.z);
+                cap.sharedMaterial = MaterialFor(key);
+            }
+            else
+            {
+                var box = go.AddComponent<BoxCollider>();
+                box.center = localBounds.center;
+                box.size = Vector3.Max(size, Vector3.one * 1e-3f);
+                box.sharedMaterial = MaterialFor(key);
+            }
+            ColliderCount++;
+        }
+    }
+
+    // ── the boats ─────────────────────────────────────────────────────────────
+    /// <summary>Tell the water where a mover is this frame (GL frame; heading NaN: its yaw less
+    /// the body's own offset) and take its heave and tilt back. False: keep the bundle's bob.</summary>
+    public bool FloatPose(int moverIndex, float xGL, float zGL, float yawRad, float headingRad, bool visible,
+                          out float dy, out Quaternion tilt)
+    {
+        dy = 0f; tilt = Quaternion.identity;
+        if (Water == null || !_moverBodies.TryGetValue(moverIndex, out var b)) return false;
+        b.x = xGL; b.z = zGL;
+        b.yaw = float.IsNaN(headingRad) ? yawRad - b.headingOffsetRad : headingRad;
+        b.posed = visible;
+        if (!Water.TryGetFloatPose(b, out dy, out Vector3 nGL)) return false;
+        tilt = Quaternion.FromToRotation(Vector3.up, new Vector3(-nGL.x, nGL.y, nGL.z));
+        return true;
+    }
+
+    void OnDestroy()
+    {
+        foreach (var pm in _materials.Values) if (pm != null) Destroy(pm);
+    }
+}

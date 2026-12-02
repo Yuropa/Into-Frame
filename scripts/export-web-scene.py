@@ -370,6 +370,8 @@ def main() -> int:
     ap.add_argument("--cone-margin", type=float, default=3.0,
                     help="degrees round the photographed cone carried at the photograph's resolution (0: no cone patches)")
     ap.add_argument("--budget-mb", type=float, default=40.0)
+    ap.add_argument("--no-physics", dest="physics", action="store_false",
+                    help="leave out the physics section (wind and water grids, skeletons, rigid bodies)")
     ap.add_argument("--walk-radius", type=float, default=3.0)
     ap.add_argument("--material", type=Path, default=None, help="a splat material dir to use for the terrain (render-scene --material)")
     args = ap.parse_args()
@@ -791,6 +793,16 @@ def main() -> int:
         (out / "light_map.png").unlink()
     manifest["bytes"] = int(total)
     (out / "manifest.json").write_text(json.dumps(manifest, indent=1))
+    if args.physics:
+        # The physics section (FORMAT "physics"): the wind and water grids, the sway skeletons and
+        # the rigid-body numbers, made from the files just written (server/physics/bundle.py).
+        try:
+            sys.path.insert(0, str(ROOT / "server"))
+            from physics import bundle as _phys
+            _phys.build(out, args.run_dir, log=log)
+            total = sum(f.stat().st_size for f in out.rglob("*") if f.is_file() and f.name != "manifest.json")
+        except Exception as exc:  # noqa: BLE001 -- a bundle without physics still plays
+            log(f"physics: not written ({type(exc).__name__}: {exc})")
     mb = (total + (out / "manifest.json").stat().st_size) / 2 ** 20
     log(f"bundle: {mb:.1f} MB ({len(models)} models, {sum(len(v['matrices']) for v in static.values())} instances, "
         f"{len(movers)} movers, {len(overlays)} terrain overlays) -> {out} in {time.time() - t0:.0f} s")

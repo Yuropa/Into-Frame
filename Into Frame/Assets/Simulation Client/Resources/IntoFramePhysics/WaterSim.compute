@@ -1,0 +1,174 @@
+// The water's height field on the GPU: server/physics/water.py, kernel for step
+// (docs/viewer/FORMAT.md "physics"): shallow water by virtual pipes. Cell (ix, iz) = id.xy has
+// its centre at origin + (id + 0.5) dx in the bundle's GL frame. WaterGrid.cs dispatches, per
+// substep, in this order:
+//
+//   Flux   _HIn, _FluxIn -> _FluxOut        each pipe gains g A (H - H_nb) / dx and the wind's
+//                                           stress; kept >= 0, damped, scaled to what the cell holds
+//   Depth  _HIn, _FluxIn(new) -> _HOut      h += dt (in - out) / dx^2, then the open edge (sponge, swell)
+//   Drift  _HIn(new) -> _HOut, _Surface     the perturbation carried by the current; the surface for shaders
+//
+// Loaded with Resources.Load<ComputeShader>("IntoFramePhysics/WaterSim").
+#pragma kernel Flux
+#pragma kernel Depth
+#pragma kernel Drift
+#pragma kernel Init
+
+#define G 9.81
+#define MAX_BODIES 8
+
+Texture2D<float4>   _Static;        // r bed (GL y), g current x, b current z, a sponge 0..1
+Texture2D<float4>   _HIn;           // r depth h
+RWTexture2D<float4> _HOut;
+Texture2D<float4>   _FluxIn;        // outflow to -x, +x, -z, +z (m3/s)
+RWTexture2D<float4> _FluxOut;
+RWTexture2D<float4> _Surface;       // r eta (surface over the rest level, 0 dry), g depth, b load head, a wet
+Texture2D<float4>   _WindTex;       // the wind grid's velocity (xy), bilinear by hand below
+
+int    _N;
+float  _Dx;
+float  _Dt;                         // the substep
+float  _Time;
+float4 _Origin;                     // x0, z0
+float4 _Params;                     // level, depth cap, flux damping per s, sponge tau
+float4 _WindParams;                 // wind_gain * wind_drag * rho_air / rho_w, wind grid on (1/0)
+float4 _WindRect;                   // wind grid x0, z0, 1 / dx, n
+float4 _Swell;                      // amplitude m, period s, dir x, dir z
+float4 _Swell2;                     // swell tau s, sea (1/0)
+int    _BodyCount;
+float4 _BodyA[MAX_BODIES];          // x, z, sin yaw, cos yaw   (forward = (sin yaw, cos yaw))
+float4 _BodyB[MAX_BODIES];          // half length, half beam, head (m of water), 0
+
+float Rest(int2 p) { return max(_Params.x - _Static[p].r, 0.0); }
+
+// water.py _footprint x head, summed over the bodies: the load on a cell, as a head of water
+float Load(int2 p)
+{
+    if (Rest(p) <= 0.0) return 0.0;
+    float2 xz = _Origin.xy + (p + 0.5) * _Dx;
+    float load = 0.0;
+    for (int i = 0; i < _BodyCount && i < MAX_BODIES; i++)
+    {
+        float2 d = xz - _BodyA[i].xy;
+        float along = d.x * _BodyA[i].z + d.y * _BodyA[i].w;
+        float across = d.x * _BodyA[i].w - d.y * _BodyA[i].z;
+        float w = saturate((_BodyB[i].x - abs(along)) / _Dx + 0.5) * saturate((_BodyB[i].y - abs(across)) / _Dx + 0.5);
+        load += _BodyB[i].z * w;
+    }
+    return load;
+}
+
+float2 WindAt(float2 xz)
+{
+    if (_WindParams.y < 0.5) return 0.0;
+    int n = (int)_WindRect.w;
+    float2 f = clamp((xz - _WindRect.xy) * _WindRect.z - 0.5, 0.0, n - 1.0);
+    int2 p0 = min((int2)floor(f), int2(n - 2, n - 2));
+    float2 t = f - p0;
+    float2 a = _WindTex[p0].xy, b = _WindTex[p0 + int2(1, 0)].xy, c = _WindTex[p0 + int2(0, 1)].xy, d = _WindTex[p0 + int2(1, 1)].xy;
+    return lerp(lerp(a, b, t.x), lerp(c, d, t.x), t.y);
+}
+
+[numthreads(8, 8, 1)]
+void Init(uint3 id : SV_DispatchThreadID)
+{
+    float h = Rest(id.xy);
+    _HOut[id.xy] = float4(h, 0, 0, 0);
+    _FluxOut[id.xy] = 0;
+    _Surface[id.xy] = float4(0, h, 0, h > 0.0 ? 1.0 : 0.0);
+}
+
+// one pipe: water.py pipe(); the neighbour beyond the grid is the cell itself (no head difference)
+float Pipe(float f, float H, float hc, int2 q, int2 own)
+{
+    int2 c = clamp(q, int2(0, 0), int2(_N - 1, _N - 1));
+    float hn = min(_HIn[c].r, _Params.y);
+    float Hn = _Static[c].r + _HIn[c].r + Load(c);
+    float area = _Dx * 0.5 * (hc + hn);
+    return f + _Dt * G * area * (H - Hn) / _Dx;
+}
+
+// 1. Flux
+[numthreads(8, 8, 1)]
+void Flux(uint3 id : SV_DispatchThreadID)
+{
+    int2 p = id.xy;
+    float h = _HIn[p].r;
+    float H = _Static[p].r + h + Load(p);
+    float hc = min(h, _Params.y);
+    float4 f = _FluxIn[p];
+    f.x = Pipe(f.x, H, hc, p + int2(-1, 0), p);
+    f.y = Pipe(f.y, H, hc, p + int2(1, 0), p);
+    f.z = Pipe(f.z, H, hc, p + int2(0, -1), p);
+    f.w = Pipe(f.w, H, hc, p + int2(0, 1), p);
+    if (h > 0.05)
+    {
+        float2 wv = WindAt(_Origin.xy + (p + 0.5) * _Dx);
+        float s = _WindParams.x * length(wv) * _Dx * _Dt;
+        f.y += s * wv.x; f.x -= s * wv.x; f.w += s * wv.y; f.z -= s * wv.y;
+    }
+    f = max(f, 0.0) * exp(-_Params.z * _Dt);
+    if (p.x == 0) f.x = 0.0;
+    if (p.x == _N - 1) f.y = 0.0;
+    if (p.y == 0) f.z = 0.0;
+    if (p.y == _N - 1) f.w = 0.0;
+    float o = f.x + f.y + f.z + f.w;
+    f *= min(1.0, h * _Dx * _Dx / max(o * _Dt, 1e-12));
+    _FluxOut[p] = f;
+}
+
+// 2. Depth, and 3. Edge's sponge and swell
+[numthreads(8, 8, 1)]
+void Depth(uint3 id : SV_DispatchThreadID)
+{
+    int2 p = id.xy;
+    float4 f = _FluxIn[p];
+    float inflow = 0.0;
+    if (p.x > 0) inflow += _FluxIn[p + int2(-1, 0)].y;
+    if (p.x < _N - 1) inflow += _FluxIn[p + int2(1, 0)].x;
+    if (p.y > 0) inflow += _FluxIn[p + int2(0, -1)].w;
+    if (p.y < _N - 1) inflow += _FluxIn[p + int2(0, 1)].z;
+    float h = max(_HIn[p].r + _Dt * (inflow - (f.x + f.y + f.z + f.w)) / (_Dx * _Dx), 0.0);
+    float sponge = _Static[p].a;
+    float rest = Rest(p);
+    if (sponge > 0.0 && rest > 0.0)
+    {
+        float target = rest;
+        float tau = _Params.w;
+        if (_Swell2.y > 0.5 && _Swell.x > 0.0)
+        {
+            float c = sqrt(G * min(max(rest, 0.3), _Params.y));
+            float k = 6.2831853 / (max(c, 0.5) * _Swell.y);
+            float2 xz = _Origin.xy + (p + 0.5) * _Dx;
+            target = rest + _Swell.x * sin(6.2831853 * _Time / _Swell.y - k * dot(xz, _Swell.zw)) * (rest > 0.2 ? 1.0 : 0.0);
+            tau = _Swell2.x;
+        }
+        h += (max(target, 0.0) - h) * (1.0 - exp(-_Dt / tau)) * sponge;
+    }
+    _HOut[p] = float4(h, 0, 0, 0);
+}
+
+float Pert(float2 f)
+{
+    f = clamp(f, 0.0, _N - 1.0);
+    int2 p0 = min((int2)floor(f), int2(_N - 2, _N - 2));
+    float2 t = f - p0;
+    float a = _HIn[p0].r - Rest(p0), b = _HIn[p0 + int2(1, 0)].r - Rest(p0 + int2(1, 0));
+    float c = _HIn[p0 + int2(0, 1)].r - Rest(p0 + int2(0, 1)), d = _HIn[p0 + int2(1, 1)].r - Rest(p0 + int2(1, 1));
+    return lerp(lerp(a, b, t.x), lerp(c, d, t.x), t.y);
+}
+
+// 3. Edge's drift with the current, and the surface the shaders and the bodies read
+[numthreads(8, 8, 1)]
+void Drift(uint3 id : SV_DispatchThreadID)
+{
+    int2 p = id.xy;
+    float4 st = _Static[p];
+    float rest = Rest(p);
+    float h = _HIn[p].r;
+    if (rest > 0.0 && dot(st.gb, st.gb) > 1e-8)
+        h = max(rest + Pert(float2(p) - st.gb * _Dt / _Dx), 0.0);
+    _HOut[p] = float4(h, 0, 0, 0);
+    float load = Load(p);
+    _Surface[p] = float4(h > 1e-4 ? st.r + h - _Params.x : 0.0, h, load, rest > 0.0 ? 1.0 : 0.0);
+}

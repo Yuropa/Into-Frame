@@ -45,12 +45,24 @@ public class BundleSceneLoader : MonoBehaviour
     public bool animate = true;
     public float timeScale = 1f;
 
+    [Header("Physics (FORMAT \"physics\"; see Physics/PHYSICS.md)")]
+    [Tooltip("Build the bundle's physics when it carries one: the wind field, the plants' sway response, " +
+             "the water's height field with its boats, colliders and rigid bodies. Off: the bundle plays as before.")]
+    public bool physics = true;
+    [Tooltip("Statics lighter than this many kg become dynamic rigid bodies (0: only those the bundle marks dynamic). " +
+             "Try 500 to push benches and bollards about.")]
+    public float dynamicBelowKg = 0f;
+    [Tooltip("Show the wind and water maps in the Game view and wind arrows and skeletons as Gizmos.")]
+    public bool physicsDebug = false;
+
     [Header("Look")]
     [Tooltip("FORMAT.md and render-scene light the terrain overlays (they are not marked unlit); the web " +
              "viewer draws them unlit. Tick to match the viewer.")]
     public bool overlaysUnlit = false;
 
     public bool Loaded => _root != null;
+    /// <summary>The loaded bundle's physics (null without one, or with `physics` off).</summary>
+    public BundlePhysics Physics => _physics;
     public event Action<string> OnLoaded;
     public event Action<string> OnFailed;
 
@@ -66,6 +78,7 @@ public class BundleSceneLoader : MonoBehaviour
         public Vector3 basePos;       // GL frame
         public Vector3 baseRotRad;    // GL frame, three's 'YXZ' order
         public object motion;
+        public int index;             // its place in instances.json's movers (physics.json names bodies by it)
         public List<Vector2> path;    // GL x, z
         public List<float> cum;
     }
@@ -83,6 +96,7 @@ public class BundleSceneLoader : MonoBehaviour
     bool _hidden;
     float _time;
     int _loadToken;
+    BundlePhysics _physics;
 
     static readonly int IdTime = Shader.PropertyToID("_IF_Time"), IdWind = Shader.PropertyToID("_IF_Wind"),
         IdRoot = Shader.PropertyToID("_IF_RootOffset"), IdSunDir = Shader.PropertyToID("_IF_SunDir"),
@@ -117,6 +131,7 @@ public class BundleSceneLoader : MonoBehaviour
         _owned.Clear();
         _batches.Clear();
         _movers.Clear();
+        _physics = null;      // a component on the root, destroyed with it
         if (_previousSkybox != null) RenderSettings.skybox = _previousSkybox;
         _previousSkybox = null;
         if (_previousShadowDistance >= 0f && GraphicsSettings.currentRenderPipeline is UniversalRenderPipelineAsset urp)
@@ -147,6 +162,21 @@ public class BundleSceneLoader : MonoBehaviour
         yield return req.SendWebRequest();
         if (req.result != UnityWebRequest.Result.Success) throw new IOException($"{url}: {req.error}");
         done(req.downloadHandler.data);
+    }
+
+    // A download that may fail without failing the load (the physics files).
+    IEnumerator FetchSoft(string url, Action<byte[]> done)
+    {
+        var fetch = Fetch(url, done);
+        while (true)
+        {
+            object c;
+            bool failed = false;
+            try { if (!fetch.MoveNext()) break; c = fetch.Current; }
+            catch (Exception e) { Debug.LogWarning($"[BundleSceneLoader] {e.Message}"); failed = true; c = null; }
+            if (failed) yield break;
+            yield return c;
+        }
     }
 
     // Runs Steps with its nested coroutines flattened onto one stack, so an exception anywhere
@@ -202,6 +232,33 @@ public class BundleSceneLoader : MonoBehaviour
 
         PlaceRoot(BundleJson.Obj(manifest, "camera"));
         SetLightAndMotion(manifest);
+
+        // The physics (FORMAT "physics"), before anything is placed: it decides which statics
+        // are rigid bodies and which sway slice each plant bends by. Any failure here leaves
+        // the bundle playing as it did without one.
+        var physEntry = BundleJson.Obj(manifest, "physics");
+        if (physics && physEntry != null)
+        {
+            byte[] pj = null, windBin = null, waterBin = null;
+            yield return FetchSoft(baseUrl + BundleJson.S(physEntry, "file", "physics.json"), b => pj = b);
+            if (token != _loadToken) yield break;
+            object phys = null;
+            if (pj != null)
+            {
+                try { phys = BundleJson.Parse(System.Text.Encoding.UTF8.GetString(pj)); }
+                catch (Exception e) { Debug.LogWarning($"[BundleSceneLoader] physics.json: {e.Message}"); }
+            }
+            if (phys != null)
+            {
+                string wf = BundleJson.S(BundleJson.Obj(phys, "wind"), "file");
+                string qf = BundleJson.S(BundleJson.Obj(phys, "water"), "file");
+                if (wf != null) yield return FetchSoft(baseUrl + wf, b => windBin = b);
+                if (qf != null) yield return FetchSoft(baseUrl + qf, b => waterBin = b);
+                if (token != _loadToken) yield break;
+                try { _physics = BundlePhysics.Build(_root, phys, windBin, waterBin, dynamicBelowKg, physicsDebug); }
+                catch (Exception e) { Debug.LogWarning($"[BundleSceneLoader] physics not built: {e.Message}\n{e.StackTrace}"); _physics = null; }
+            }
+        }
 
         // Sky first: most of the view.
         var skyInfo = BundleJson.Obj(manifest, "sky");
@@ -594,9 +651,41 @@ public class BundleSceneLoader : MonoBehaviour
             var cast = BundleJson.B(kv.Value, "castShadow", true) && !BundleJson.B(kv.Value, "billboard") && !kv.Key.EndsWith("_card")
                 ? ShadowCastingMode.On : ShadowCastingMode.Off;
             var sway = swayKey != null ? BundleJson.Obj(veg, swayKey) : null;
+            // Physics: a model the bundle (or dynamicBelowKg) makes a rigid body is placed as
+            // objects, not a batch; the rest get fixed colliders near the capture point, and a
+            // plant the sway response slice it bends by.
+            int swaySlice = _physics != null && sway != null ? _physics.SwaySlice(kv.Key) : -1;
+            if (_physics != null)
+            {
+                Bounds lb = glb.pieces.Count > 0 ? glb.pieces[0].mesh.bounds : new Bounds();
+                for (int pi = 1; pi < glb.pieces.Count; pi++) lb.Encapsulate(glb.pieces[pi].mesh.bounds);
+                if (_physics.WantsObjects(kv.Key, world.Length, sway != null))
+                {
+                    var objMats = new Material[glb.pieces.Count];
+                    for (int pi = 0; pi < objMats.Length; pi++)
+                    {
+                        objMats[pi] = ObjectMaterial(shader, glb, glb.pieces[pi].material, $"{kv.Key} {glb.pieces[pi].name}");
+                        if (!objMats[pi].IsKeywordEnabled("_IF_UNLIT")) { objMats[pi].SetFloat("_IFShade", shade); objMats[pi].SetFloat("_IFHazed", hazed ? 1f : 0f); }
+                    }
+                    foreach (var w in world)
+                    {
+                        var holder = new GameObject(kv.Key);
+                        holder.transform.SetParent(_root.transform, false);
+                        holder.transform.SetPositionAndRotation(w.GetPosition(), w.rotation);
+                        holder.transform.localScale = w.lossyScale;
+                        for (int pi = 0; pi < glb.pieces.Count; pi++)
+                            Spawn(holder.transform, glb.pieces[pi].name, glb.pieces[pi].mesh, objMats[pi], null, cast, shade > 0f);
+                        _physics.MakeDynamic(kv.Key, holder, lb);
+                    }
+                    continue;
+                }
+                _physics.AddStaticColliders(kv.Key, lb, world, _root.transform.position);
+                _physics.NoteSwayInstances(kv.Key, swaySlice, world, _root.transform.position);
+            }
             foreach (var p in glb.pieces)
             {
                 var m = ObjectMaterial(shader, glb, p.material, $"{kv.Key} {p.name}");
+                m.SetFloat("_SwaySlice", swaySlice);
                 if (sway != null)
                 {
                     m.EnableKeyword("_IF_SWAY");
@@ -642,8 +731,10 @@ public class BundleSceneLoader : MonoBehaviour
         var parent = new GameObject("movers").transform;
         parent.SetParent(_root.transform, false);
         var cache = new Dictionary<string, Material[]>();
+        int moverIndex = -1;
         foreach (var mv in movers)
         {
+            moverIndex++;
             string key = BundleJson.S(mv, "key");
             if (key == null || !models.TryGetValue(key, out var glb)) continue;
             if (!cache.TryGetValue(key, out var mats))
@@ -672,6 +763,7 @@ public class BundleSceneLoader : MonoBehaviour
                 basePos = new Vector3(pos[0], pos[1], pos[2]),
                 baseRotRad = new Vector3(rot[0], rot[1], rot[2]) * Mathf.Deg2Rad,
                 motion = motion,
+                index = moverIndex,
             };
             var path = BundleJson.Arr(motion, "path");
             if (BundleJson.S(motion, "type") == "floating_underway" && path != null && path.Count >= 2)
@@ -722,6 +814,7 @@ public class BundleSceneLoader : MonoBehaviour
         foreach (var mv in _movers)
         {
             float x = mv.basePos.x, z = mv.basePos.z, yaw = mv.baseRotRad.y;
+            float heading = float.NaN;      // the hull's heading where a course gives it (GL, radians)
             bool visible = true;
             if (mv.path != null)
             {
@@ -738,7 +831,8 @@ public class BundleSceneLoader : MonoBehaviour
                 Vector2 a = mv.path[i], c = mv.path[i + 1];
                 x = a.x + f * (c.x - a.x);
                 z = a.y + f * (c.y - a.y);
-                yaw = Mathf.Atan2(c.x - a.x, c.y - a.y) + BundleJson.F(mv.motion, "yawOffsetDeg", 0f) * Mathf.Deg2Rad;
+                heading = Mathf.Atan2(c.x - a.x, c.y - a.y);
+                yaw = heading + BundleJson.F(mv.motion, "yawOffsetDeg", 0f) * Mathf.Deg2Rad;
                 if (visible && wakes < 4)
                 {
                     float hl = Vector2.Distance(a, c);
@@ -758,6 +852,15 @@ public class BundleSceneLoader : MonoBehaviour
             float rz = mv.baseRotRad.z + BundleJson.F(bob, "rollDeg", 0f) * Mathf.Deg2Rad * Mathf.Sin(w * t + ph + 1.3f);
             // GL pose T * Ry * Rx * Rz mirrored: S Ry(a) S = Ry(-a), S Rx(b) S = Rx(b), S Rz(c) S = Rz(-c);
             // Unity's Euler applies z, x, y -- the same Ry * Rx * Rz.
+            // With the water simulated (FORMAT "physics"), the hull's heave and tilt come from the
+            // water under it in place of the bob: it rides the waves and its own wake.
+            if (_physics != null && _physics.FloatPose(mv.index, x, z, yaw, heading, visible, out float floatDy, out Quaternion tilt))
+            {
+                mv.holder.localPosition = BundleGlb.ToUnity(new Vector3(x, mv.basePos.y + floatDy, z));
+                mv.holder.localRotation = tilt * Quaternion.Euler(mv.baseRotRad.x * Mathf.Rad2Deg, -yaw * Mathf.Rad2Deg, -mv.baseRotRad.z * Mathf.Rad2Deg);
+                if (mv.holder.gameObject.activeSelf != visible) mv.holder.gameObject.SetActive(visible);
+                continue;
+            }
             mv.holder.localPosition = BundleGlb.ToUnity(new Vector3(x, y, z));
             mv.holder.localRotation = Quaternion.Euler(rx * Mathf.Rad2Deg, -yaw * Mathf.Rad2Deg, -rz * Mathf.Rad2Deg);
             if (mv.holder.gameObject.activeSelf != visible) mv.holder.gameObject.SetActive(visible);

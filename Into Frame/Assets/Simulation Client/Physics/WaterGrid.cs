@@ -1,0 +1,349 @@
+using System;
+using System.Collections.Generic;
+using Unity.Collections;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+/// <summary>
+/// The scene's water as a height field: shallow water by virtual pipes on a 2D grid, with the
+/// wind's stress, an open edge where waves leave (and a sea's swell comes in), a river's
+/// current carrying the ripples, and floating bodies that press on the water under them and
+/// are lifted by it (heave, pitch, roll; a moving one leaves a wake). Runs Resources/
+/// IntoFramePhysics/WaterSim.compute, the same steps as server/physics/water.py
+/// (docs/viewer/FORMAT.md "physics").
+///
+/// Shaders read _IF_WaterTex (r: the surface over its rest level in metres, g: depth, a: wet)
+/// and _IF_WaterRect (x0, z0, 1 / size, on) -- Shaders/Bundle/PhysicsCommon.hlsl. The bodies
+/// are stepped on the CPU from a readback of that texture (one frame old). Created by
+/// BundlePhysics; not added by hand.
+/// </summary>
+public class WaterGrid : MonoBehaviour
+{
+    public const float RhoW = 1000f, G = 9.81f, RhoAir = 1.225f;
+    public const int MaxBodies = 8;
+
+    public static WaterGrid Active { get; private set; }
+
+    public class Body
+    {
+        public int mover = -1;              // index into the bundle's movers; -1: a free rigid body
+        public string key;
+        public float length = 10f, beam = 3f, mass = 5000f, height = 2f, dampingRatio = 0.35f;
+        public float headingOffsetRad;      // heading = the mover's yaw - this
+        public bool underway;
+        // pose, GL frame
+        public float x, z, yaw;             // forward = (sin yaw, cos yaw)
+        public float y, vy, pitch, roll, wp, wr;
+        public bool posed, simulated = true;   // simulated false: a free rigid body, Unity integrates it
+        public float head;                  // its weight as a head of water on its footprint (m)
+        public float Area => length * beam;
+        public float Draft => mass / (RhoW * Mathf.Max(Area, 1e-3f));
+    }
+
+    [Header("Live controls")]
+    [Tooltip("Off: the grid stops; the water keeps its analytic surface.")]
+    public bool simulate = true;
+    [Tooltip("Multiplies the height the water's mesh is moved by (1 = metres as simulated).")]
+    [Range(0f, 5f)] public float displacement = 1f;
+    [Tooltip("Multiplies the sea's incoming swell.")]
+    [Range(0f, 4f)] public float swellScale = 1f;
+    [Tooltip("Multiplies the wind's push on the water.")]
+    [Range(0f, 10f)] public float windScale = 1f;
+
+    public int Size => _n;
+    public float CellSize => _dx;
+    public Vector2 OriginGL => _origin;
+    public float LevelGL => _level;
+    public RenderTexture SurfaceTexture => _surface;
+    public bool Ready => _cs != null && _surface != null;
+    public readonly List<Body> bodies = new List<Body>();
+
+    int _n, _substeps;
+    float _sizeM, _dx, _dt, _level, _depthCap, _damp, _spongeTau, _windDrag, _windGain, _swellAmp, _swellPeriod, _swellTau;
+    Vector2 _origin, _swellDir;
+    bool _sea;
+    ComputeShader _cs;
+    int _kFlux, _kDepth, _kDrift, _kInit;
+    RenderTexture _hA, _hB, _fluxA, _fluxB, _surface;
+    Texture2D _static, _black;
+    float[] _bed, _cpuSurf;
+    bool _readbackPending;
+    float _time, _acc;
+    Transform _root;
+    readonly Vector4[] _bodyA = new Vector4[MaxBodies], _bodyB = new Vector4[MaxBodies];
+
+    static readonly int IdWaterTex = Shader.PropertyToID("_IF_WaterTex"), IdWaterRect = Shader.PropertyToID("_IF_WaterRect"),
+        IdWaterGain = Shader.PropertyToID("_IF_WaterGain");
+
+    public bool Init(object water, byte[] bin, Transform root)
+    {
+        _root = root;
+        _n = BundleJson.I(water, "n", 256);
+        _sizeM = BundleJson.F(water, "size_m", 200f);
+        _dx = _sizeM / _n;
+        _dt = Mathf.Max(BundleJson.F(water, "dt", 1f / 60f), 1e-3f);
+        var o = BundleJson.Floats(water, "origin") ?? new float[] { -_sizeM / 2f, -_sizeM / 2f };
+        _origin = new Vector2(o[0], o[1]);
+        _level = BundleJson.F(water, "level_m", 0f);
+        _depthCap = BundleJson.F(water, "depth_cap_m", 8f);
+        _damp = BundleJson.F(water, "damp_per_s", 0.05f);
+        _spongeTau = Mathf.Max(BundleJson.F(water, "sponge_tau_s", 1.5f), 1e-3f);
+        _windDrag = BundleJson.F(water, "wind_drag", 0.0013f);
+        _windGain = BundleJson.F(water, "wind_gain", 30f);
+        _sea = BundleJson.S(water, "kind", "river") == "sea";
+        _swellAmp = BundleJson.F(water, "swell_amp_m", 0f);
+        _swellPeriod = Mathf.Max(BundleJson.F(water, "swell_period_s", 10f), 0.5f);
+        _swellTau = Mathf.Max(BundleJson.F(water, "swell_tau_s", 0.25f), 1e-3f);
+        var sd = BundleJson.Floats(water, "swell_dir") ?? new float[] { 0f, 1f };
+        _swellDir = new Vector2(sd[0], sd[1]).normalized;
+        // water.py WaterParams.substeps: the wave speed at the depth cap against the cell
+        float cfl = BundleJson.F(water, "cfl", 0.35f);
+        _substeps = Mathf.Clamp(Mathf.CeilToInt(_dt * Mathf.Sqrt(G * _depthCap) / (cfl * _dx)), 1, 8);
+
+        int cells = _n * _n;
+        if (bin == null || bin.Length < cells * 4 * 4)
+        {
+            Debug.LogWarning($"[WaterGrid] the water grid file is missing or short ({(bin == null ? 0 : bin.Length)} bytes for {_n}x{_n}x4 floats); no water physics");
+            return false;
+        }
+        _bed = new float[cells];
+        var cx = new float[cells]; var cz = new float[cells]; var sp = new float[cells];
+        Buffer.BlockCopy(bin, 0, _bed, 0, cells * 4);
+        Buffer.BlockCopy(bin, cells * 4, cx, 0, cells * 4);
+        Buffer.BlockCopy(bin, cells * 8, cz, 0, cells * 4);
+        Buffer.BlockCopy(bin, cells * 12, sp, 0, cells * 4);
+        var px = new float[cells * 4];
+        for (int i = 0; i < cells; i++) { px[i * 4] = _bed[i]; px[i * 4 + 1] = cx[i]; px[i * 4 + 2] = cz[i]; px[i * 4 + 3] = sp[i]; }
+        _static = new Texture2D(_n, _n, TextureFormat.RGBAFloat, false, true) { name = "water static", filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp };
+        _static.SetPixelData(px, 0);
+        _static.Apply(false, false);
+        _black = new Texture2D(2, 2, TextureFormat.RGBAFloat, false, true) { name = "no wind" };
+        _black.SetPixelData(new float[16], 0);
+        _black.Apply(false, false);
+
+        _cs = SystemInfo.supportsComputeShaders ? Resources.Load<ComputeShader>("IntoFramePhysics/WaterSim") : null;
+        if (_cs == null)
+        {
+            Debug.LogWarning("[WaterGrid] compute shaders are unavailable or Resources/IntoFramePhysics/WaterSim is missing: the water keeps its analytic surface");
+            return false;
+        }
+        _kFlux = _cs.FindKernel("Flux"); _kDepth = _cs.FindKernel("Depth"); _kDrift = _cs.FindKernel("Drift"); _kInit = _cs.FindKernel("Init");
+        _hA = WindGrid.MakeRT(_n, "water depth A", 0, FilterMode.Point); _hB = WindGrid.MakeRT(_n, "water depth B", 0, FilterMode.Point);
+        _fluxA = WindGrid.MakeRT(_n, "water flux A", 0, FilterMode.Point); _fluxB = WindGrid.MakeRT(_n, "water flux B", 0, FilterMode.Point);
+        _surface = WindGrid.MakeRT(_n, "water surface");
+        SetCommon(_dt / _substeps);
+        int g = Mathf.CeilToInt(_n / 8f);
+        _cs.SetTexture(_kInit, "_Static", _static); _cs.SetTexture(_kInit, "_HOut", _hA);
+        _cs.SetTexture(_kInit, "_FluxOut", _fluxA); _cs.SetTexture(_kInit, "_Surface", _surface);
+        _cs.Dispatch(_kInit, g, g, 1);
+        _time = 0f; _acc = 0f;
+        Active = this;
+        return true;
+    }
+
+    public Body AddBody(Body b)
+    {
+        b.y = _level - b.Draft;
+        b.head = b.Draft;
+        bodies.Add(b);
+        return b;
+    }
+
+    public void RemoveBody(Body b) => bodies.Remove(b);
+
+    void SetCommon(float h)
+    {
+        _cs.SetInt("_N", _n);
+        _cs.SetFloat("_Dx", _dx);
+        _cs.SetFloat("_Dt", h);
+        _cs.SetFloat("_Time", _time);
+        _cs.SetVector("_Origin", new Vector4(_origin.x, _origin.y, 0f, 0f));
+        _cs.SetVector("_Params", new Vector4(_level, _depthCap, _damp, _spongeTau));
+        _cs.SetVector("_Swell", new Vector4(_swellAmp * swellScale, _swellPeriod, _swellDir.x, _swellDir.y));
+        _cs.SetVector("_Swell2", new Vector4(_swellTau, _sea ? 1f : 0f, 0f, 0f));
+        var wind = WindGrid.Active;
+        bool windOn = wind != null && wind.Ready && wind.simulate;
+        _cs.SetVector("_WindParams", new Vector4(_windGain * windScale * _windDrag * RhoAir / RhoW, windOn ? 1f : 0f, 0f, 0f));
+        _cs.SetVector("_WindRect", windOn ? new Vector4(wind.OriginGL.x, wind.OriginGL.y, 1f / wind.CellSize, wind.Size) : new Vector4(0f, 0f, 1f, 2f));
+        _cs.SetTexture(_kFlux, "_WindTex", windOn ? (Texture)wind.VelocityTexture : _black);
+    }
+
+    void Update()
+    {
+        if (_root == null) return;
+        bool on = simulate && Ready;
+        Shader.SetGlobalVector(IdWaterRect, new Vector4(_origin.x, _origin.y, 1f / _sizeM, on ? 1f : 0f));
+        Shader.SetGlobalFloat(IdWaterGain, displacement);
+        if (!on) return;
+        _acc = Mathf.Min(_acc + Time.deltaTime, 3f * _dt);       // at most three frame steps
+        while (_acc >= _dt) { StepFrame(); _acc -= _dt; }
+        Shader.SetGlobalTexture(IdWaterTex, _surface);
+        if (!_readbackPending)
+        {
+            _readbackPending = true;
+            AsyncGPUReadback.Request(_surface, 0, TextureFormat.RGBAFloat, OnReadback);
+        }
+    }
+
+    void OnReadback(AsyncGPUReadbackRequest req)
+    {
+        _readbackPending = false;
+        if (req.hasError || this == null) return;
+        NativeArray<float> data = req.GetData<float>();
+        if (_cpuSurf == null || _cpuSurf.Length != data.Length) _cpuSurf = new float[data.Length];
+        data.CopyTo(_cpuSurf);
+    }
+
+    void StepFrame()
+    {
+        float h = _dt / _substeps;
+        int g = Mathf.CeilToInt(_n / 8f);
+        for (int s = 0; s < _substeps; s++)
+        {
+            StepBodies(h);
+            SetCommon(h);
+            int count = Mathf.Min(bodies.Count, MaxBodies);
+            for (int i = 0; i < MaxBodies; i++)
+            {
+                if (i < count && bodies[i].posed)
+                {
+                    var b = bodies[i];
+                    _bodyA[i] = new Vector4(b.x, b.z, Mathf.Sin(b.yaw), Mathf.Cos(b.yaw));
+                    _bodyB[i] = new Vector4(0.5f * b.length, 0.5f * b.beam, b.head, 0f);
+                }
+                else { _bodyA[i] = Vector4.zero; _bodyB[i] = Vector4.zero; }
+            }
+            _cs.SetInt("_BodyCount", count);
+            _cs.SetVectorArray("_BodyA", _bodyA);
+            _cs.SetVectorArray("_BodyB", _bodyB);
+
+            _cs.SetTexture(_kFlux, "_Static", _static); _cs.SetTexture(_kFlux, "_HIn", _hA);
+            _cs.SetTexture(_kFlux, "_FluxIn", _fluxA); _cs.SetTexture(_kFlux, "_FluxOut", _fluxB);
+            _cs.Dispatch(_kFlux, g, g, 1);
+            _cs.SetTexture(_kDepth, "_Static", _static); _cs.SetTexture(_kDepth, "_HIn", _hA);
+            _cs.SetTexture(_kDepth, "_FluxIn", _fluxB); _cs.SetTexture(_kDepth, "_HOut", _hB);
+            _cs.Dispatch(_kDepth, g, g, 1);
+            _cs.SetTexture(_kDrift, "_Static", _static); _cs.SetTexture(_kDrift, "_HIn", _hB);
+            _cs.SetTexture(_kDrift, "_HOut", _hA); _cs.SetTexture(_kDrift, "_Surface", _surface);
+            _cs.Dispatch(_kDrift, g, g, 1);
+            (_fluxA, _fluxB) = (_fluxB, _fluxA);
+            _time += h;
+        }
+    }
+
+    // water.py _bodies_step: buoyancy on each body from the columns under it. The surface is
+    // the readback's (a frame old); a body mostly over dry ground is aground and left alone.
+    void StepBodies(float dt)
+    {
+        if (_cpuSurf == null) return;
+        float cell = _dx * _dx;
+        int count = Mathf.Min(bodies.Count, MaxBodies);
+        for (int bi = 0; bi < count; bi++)
+        {
+            var b = bodies[bi];
+            if (!b.posed) continue;
+            float fx = Mathf.Sin(b.yaw), fz = Mathf.Cos(b.yaw);
+            float r = 0.5f * Mathf.Sqrt(b.length * b.length + b.beam * b.beam) + _dx;
+            int x0 = Mathf.Clamp((int)((b.x - r - _origin.x) / _dx), 0, _n - 1), x1 = Mathf.Clamp((int)((b.x + r - _origin.x) / _dx), 0, _n - 1);
+            int z0 = Mathf.Clamp((int)((b.z - r - _origin.y) / _dx), 0, _n - 1), z1 = Mathf.Clamp((int)((b.z + r - _origin.y) / _dx), 0, _n - 1);
+            float wsum = 0f;
+            for (int iz = z0; iz <= z1; iz++)
+                for (int ix = x0; ix <= x1; ix++)
+                    wsum += Weight(b, ix, iz, fx, fz, out _, out _);
+            if (wsum * cell < 0.5f * b.Area) { b.head = 0f; continue; }      // aground
+            b.head = b.mass / (RhoW * wsum * cell);
+            if (!b.simulated) continue;
+            float Fy = 0f, Tp = 0f, Tr = 0f;
+            for (int iz = z0; iz <= z1; iz++)
+                for (int ix = x0; ix <= x1; ix++)
+                {
+                    float w = Weight(b, ix, iz, fx, fz, out float along, out float across);
+                    if (w <= 0f) continue;
+                    int i = (iz * _n + ix) * 4;
+                    float surf = _level + _cpuSurf[i];                         // bed + h where wet
+                    float keel = b.y + b.pitch * along + b.roll * across;
+                    float sub = Mathf.Clamp(surf + b.head - keel, 0f, b.height) * w;
+                    float F = RhoW * G * cell * sub;
+                    Fy += F; Tp += F * along; Tr += F * across;
+                }
+            float kh = RhoW * G * wsum * cell;
+            float ch = 2f * b.dampingRatio * Mathf.Sqrt(kh * b.mass);
+            b.vy += dt * ((Fy - ch * b.vy) / b.mass - G);
+            b.y += dt * b.vy;
+            float Ip = b.mass * (b.length * b.length + b.height * b.height) / 12f;
+            float Ir = b.mass * (b.beam * b.beam + b.height * b.height) / 12f;
+            float kp = RhoW * G * b.beam * b.length * b.length * b.length / 12f;
+            float kr = RhoW * G * b.length * b.beam * b.beam * b.beam / 12f;
+            b.wp += dt * (Tp - 2f * b.dampingRatio * Mathf.Sqrt(kp * Ip) * b.wp) / Ip;
+            b.wr += dt * (Tr - 2f * b.dampingRatio * Mathf.Sqrt(kr * Ir) * b.wr) / Ir;
+            b.pitch = Mathf.Clamp(b.pitch + dt * b.wp, -0.5f, 0.5f);
+            b.roll = Mathf.Clamp(b.roll + dt * b.wr, -0.5f, 0.5f);
+            if (float.IsNaN(b.y) || float.IsNaN(b.pitch) || float.IsNaN(b.roll))
+            { b.y = _level - b.Draft; b.vy = 0f; b.pitch = 0f; b.roll = 0f; b.wp = 0f; b.wr = 0f; }
+        }
+    }
+
+    // water.py _footprint: a cell's share under the hull (0..1, wet cells only) and its offsets
+    float Weight(Body b, int ix, int iz, float fx, float fz, out float along, out float across)
+    {
+        float dxw = _origin.x + (ix + 0.5f) * _dx - b.x, dzw = _origin.y + (iz + 0.5f) * _dx - b.z;
+        along = dxw * fx + dzw * fz;
+        across = dxw * fz - dzw * fx;
+        if (_bed[iz * _n + ix] >= _level) return 0f;
+        return Mathf.Clamp01((0.5f * b.length - Mathf.Abs(along)) / _dx + 0.5f) * Mathf.Clamp01((0.5f * b.beam - Mathf.Abs(across)) / _dx + 0.5f);
+    }
+
+    // ── what the scene reads ───────────────────────────────────────────────────
+    public Vector2 WorldToGL(Vector3 world)
+    {
+        Vector3 p = world - (_root != null ? _root.position : Vector3.zero);
+        return new Vector2(-p.x, p.z);
+    }
+
+    /// <summary>The water's surface (Unity world y) at a world point; false where there is no water.</summary>
+    public bool TrySampleSurface(Vector3 world, out float surfaceY)
+    {
+        surfaceY = 0f;
+        Vector2 xz = WorldToGL(world);
+        float fx = (xz.x - _origin.x) / _dx - 0.5f, fz = (xz.y - _origin.y) / _dx - 0.5f;
+        if (fx < 0f || fz < 0f || fx > _n - 1f || fz > _n - 1f) return false;
+        int x0 = Mathf.Min((int)fx, _n - 2), z0 = Mathf.Min((int)fz, _n - 2);
+        if (_bed[Mathf.RoundToInt(fz) * _n + Mathf.RoundToInt(fx)] >= _level) return false;
+        float eta = 0f;
+        if (_cpuSurf != null)
+        {
+            float tx = fx - x0, tz = fz - z0;
+            float a = _cpuSurf[(z0 * _n + x0) * 4], b = _cpuSurf[(z0 * _n + x0 + 1) * 4];
+            float c = _cpuSurf[((z0 + 1) * _n + x0) * 4], d = _cpuSurf[((z0 + 1) * _n + x0 + 1) * 4];
+            eta = Mathf.Lerp(Mathf.Lerp(a, b, tx), Mathf.Lerp(c, d, tx), tz);
+        }
+        surfaceY = _level + eta + (_root != null ? _root.position.y : 0f);
+        return true;
+    }
+
+    /// <summary>A mover's pose from the water: how far its keel sits from rest (m) and the deck's
+    /// normal, in the bundle's GL frame. False while the body is not simulated yet.</summary>
+    public bool TryGetFloatPose(Body b, out float dy, out Vector3 normalGL)
+    {
+        dy = 0f; normalGL = Vector3.up;
+        if (b == null || !b.posed || !simulate || !Ready || _cpuSurf == null || b.head <= 0f) return false;
+        dy = b.y - (_level - b.Draft);
+        float fx = Mathf.Sin(b.yaw), fz = Mathf.Cos(b.yaw);
+        // the plane y = pitch * along + roll * across, across = dx * fz - dz * fx
+        normalGL = new Vector3(-b.pitch * fx - b.roll * fz, 1f, -b.pitch * fz + b.roll * fx).normalized;
+        return true;
+    }
+
+    void OnDestroy()
+    {
+        if (Active == this)
+        {
+            Active = null;
+            Shader.SetGlobalVector(IdWaterRect, Vector4.zero);
+        }
+        foreach (var rt in new[] { _hA, _hB, _fluxA, _fluxB, _surface })
+            if (rt != null) { rt.Release(); Destroy(rt); }
+        if (_static != null) Destroy(_static);
+        if (_black != null) Destroy(_black);
+    }
+}
