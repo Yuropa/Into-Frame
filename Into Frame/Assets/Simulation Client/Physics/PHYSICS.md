@@ -58,6 +58,31 @@ Start with **Paris** (wind shadows behind the hotel block and trees, a river, fi
    the bundle's mass and friction. They start asleep; push one, or raise the wind
    (`IFWindForce` > **Gain**), or drop one in the river (`IFBuoyancy`).
 
+## Grass
+
+The loader now draws the bundle's grass field (`grass.bin`, FORMAT "grass.bin"), which it did
+not before: one instance per tuft (`Graphics.RenderMeshInstanced` in chunks of 1023, each
+chunk culled by its own bounds), a template of blades per tuft size, the tuft's colour per
+instance, shader `IntoFrame/Bundle/Grass` (`Shaders/Bundle/Grass.shader`). Uncompiled, like
+the rest.
+
+- **Wind.** Each blade bends about its own root through `IF_SwayField`, on the sway slice
+  named by `manifest.grass.sway` (`grass_field`): the same single-mode response the flowers
+  use, so a gust should run through the grass and the flowers together. With the physics off,
+  or for tufts outside the wind grid, it is the analytic sway. The console line
+  `[BundleSceneLoader] grass: ... bent by the wind field (slice N)` says which.
+- **What to look at.** Mount Rainier at Speed Scale 6-10: the meadow grass should lean in
+  waves that follow the bright patches of the wind map. If the grass is still while the
+  flowers move, the slice was not found (the line says `analytic sway`).
+- **Loader fields.** `Draw Grass` (on), `Grass Max Triangles` (2,000,000: the nearest tufts
+  are drawn up to this; lower it for a headset, the web viewer uses 500,000 there), `Grass
+  Shader` (leave empty in the editor; it is found by name).
+- **Builds.** Add `IntoFrame/Bundle/Grass` to Always Included Shaders (or assign it on the
+  loader), as for the other bundle shaders.
+- **If the grass is one flat colour or black:** the per-instance colour array
+  (`_TuftColor`, a `MaterialPropertyBlock` on `RenderParams.matProps`) did not reach the
+  shader; that is the first thing to check in the Frame Debugger.
+
 ## What is simulated, and what stands in
 
 | Piece | Where | How |

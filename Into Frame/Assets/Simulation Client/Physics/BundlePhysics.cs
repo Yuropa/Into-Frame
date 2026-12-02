@@ -106,6 +106,16 @@ public class BundlePhysics : MonoBehaviour
         return s >= 0 && s < Wind.SliceCount ? s : -1;
     }
 
+    /// <summary>The sway response slice of a vegetation kind named by its key (the grass field's
+    /// "grass_field" is a slice but no model), or -1.</summary>
+    public int SwaySliceOfKind(string key)
+    {
+        if (Wind == null || !Wind.Ready || key == null) return -1;
+        int n = Mathf.Min(_slices.Count, Wind.SliceCount);
+        for (int i = 0; i < n; i++) if (BundleJson.S(_slices[i], "key") == key) return i;
+        return SwaySlice(key);
+    }
+
     public object SkeletonOfSlice(int slice)
     {
         if (slice < 0 || slice >= _slices.Count) return null;

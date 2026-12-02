@@ -32,6 +32,13 @@ public class BundleSceneLoader : MonoBehaviour
     public Shader surfaceShader;
     public Shader waterShader;
     public Shader skyShader;
+    public Shader grassShader;
+
+    [Header("Grass (FORMAT \"grass.bin\")")]
+    [Tooltip("Draw the bundle's grass field: a tuft per instance, bent by the wind field when the physics runs.")]
+    public bool drawGrass = true;
+    [Tooltip("The nearest tufts are drawn up to this many triangles (the web viewer: 3,000,000 on a screen, 500,000 in a headset).")]
+    public int grassMaxTriangles = 2000000;
 
     [Header("Placement")]
     [Tooltip("Where the capture point should land: this transform's position when the bundle loads " +
@@ -72,6 +79,10 @@ public class BundleSceneLoader : MonoBehaviour
         public Mesh mesh; public Material material; public Matrix4x4[][] chunks; public Bounds bounds;
         public ShadowCastingMode cast; public bool receive;     // the sun's shadow map (lighting.glsl)
     }
+    class GrassChunk
+    {
+        public Mesh mesh; public Matrix4x4[] matrices; public MaterialPropertyBlock props; public Bounds bounds;
+    }
     class Mover
     {
         public Transform holder;
@@ -86,6 +97,8 @@ public class BundleSceneLoader : MonoBehaviour
     GameObject _root;
     readonly List<Batch> _batches = new();
     readonly List<Mover> _movers = new();
+    readonly List<GrassChunk> _grass = new();
+    Material _grassMaterial;
     readonly HashSet<UnityEngine.Object> _owned = new();
     // The terrain detail (FORMAT "terrain.detail", docs/viewer/terrain.glsl): texture, period, gain.
     Texture2D _detailTex;
@@ -131,6 +144,8 @@ public class BundleSceneLoader : MonoBehaviour
         _owned.Clear();
         _batches.Clear();
         _movers.Clear();
+        _grass.Clear();
+        _grassMaterial = null;   // in _owned, destroyed above
         _physics = null;      // a component on the root, destroyed with it
         if (_previousSkybox != null) RenderSettings.skybox = _previousSkybox;
         _previousSkybox = null;
@@ -414,6 +429,21 @@ public class BundleSceneLoader : MonoBehaviour
         float gust = BundleJson.F(BundleJson.Obj(BundleJson.Obj(manifest, "motion"), "wind"), "gustiness", 0.4f);
         PlaceStatic(models, statics, veg, gust, surface);
         PlaceMovers(models, movers, surface);
+
+        // The grass field (FORMAT "grass.bin"). A failure leaves the scene without grass.
+        var grassInfo = BundleJson.Obj(manifest, "grass");
+        string grassRel = grassInfo != null ? BundleJson.S(grassInfo, "file") : null;
+        if (drawGrass && !string.IsNullOrEmpty(grassRel))
+        {
+            byte[] gb = null;
+            yield return FetchSoft(baseUrl + grassRel, b => gb = b);
+            if (token != _loadToken) yield break;
+            if (gb != null)
+            {
+                try { BuildGrass(gb, grassInfo, veg, gust, BundleJson.Floats(BundleJson.Obj(manifest, "camera"), "position")); }
+                catch (Exception e) { Debug.LogWarning($"[BundleSceneLoader] grass not built: {e.Message}\n{e.StackTrace}"); _grass.Clear(); }
+            }
+        }
 
         Debug.Log($"[BundleSceneLoader] loaded {BundleJson.S(manifest, "name")} (round {BundleJson.S(manifest, "round")}): " +
                   $"{_batches.Count} instanced batches, {_movers.Count} movers");
@@ -704,6 +734,138 @@ public class BundleSceneLoader : MonoBehaviour
         }
     }
 
+    // ── grass (FORMAT "grass.bin"; as viewer.js grassTemplate / addGrass) ────────────────────
+    // One tuft's blades in the tuft's own units (height 1): each blade a strip of `seg` quads.
+    // uv0.x: the blade's shade at that height, linear (0.6 at the root to 1.3 at the tip);
+    // uv1: the blade's root x, z, the vertex's height above it, the blade's height.
+    static Mesh GrassTemplate(int blades, int seg, float width, uint seed)
+    {
+        uint r = seed;
+        float Rnd() { unchecked { r = r * 1664525u + 1013904223u; } return (float)(r / 4294967296.0); }
+        var P = new List<Vector3>(); var N = new List<Vector3>();
+        var U0 = new List<Vector2>(); var U1 = new List<Vector4>(); var I = new List<int>();
+        for (int b = 0; b < blades; b++)
+        {
+            float a = Rnd() * 2f * Mathf.PI;
+            float fx = Mathf.Cos(a), fz = Mathf.Sin(a), sx = -fz, sz = fx;
+            float rr = Rnd() * 0.08f;
+            float rx = fx * rr, rz = fz * rr;
+            float lean = 0.1f + 0.35f * Rnd(), bh = 0.6f + 0.4f * Rnd();
+            float w = width / 0.4f * (0.7f + 0.6f * Rnd());
+            int b0 = P.Count;
+            for (int k = 0; k <= seg; k++)
+            {
+                float t = (float)k / seg;
+                float cx = rx + fx * lean * t * t, cy = t * bh, cz = rz + fz * lean * t * t;
+                float hw = 0.5f * w * (1f - 0.85f * t);
+                float g = Mathf.Pow(0.6f + 0.7f * t, 2.2f);
+                P.Add(new Vector3(cx - sx * hw, cy, cz - sz * hw));
+                P.Add(new Vector3(cx + sx * hw, cy, cz + sz * hw));
+                for (int j = 0; j < 2; j++)
+                {
+                    N.Add(Vector3.up); U0.Add(new Vector2(g, 0f)); U1.Add(new Vector4(rx, rz, t * bh, bh));
+                }
+            }
+            for (int k = 0; k < seg; k++)
+            {
+                int i0 = b0 + 2 * k;
+                I.Add(i0); I.Add(i0 + 2); I.Add(i0 + 1); I.Add(i0 + 1); I.Add(i0 + 2); I.Add(i0 + 3);
+            }
+        }
+        var mesh = new Mesh { name = $"grass tuft x{blades}" };
+        mesh.SetVertices(P);
+        mesh.SetNormals(N);
+        mesh.SetUVs(0, U0);
+        mesh.SetUVs(1, U1);
+        mesh.SetTriangles(I, 0);
+        mesh.RecalculateBounds();
+        return mesh;
+    }
+
+    // The tufts of grass.bin, nearest the capture point first (the file's order), up to the
+    // triangle budget; a tuft the file marks near has `bladesNear` blades, the others
+    // `bladesFar`. If the budget cuts the field short, the last tufts shrink into the ground.
+    void BuildGrass(byte[] bin, Dictionary<string, object> g, Dictionary<string, object> veg, float gust, float[] camGL)
+    {
+        int n = Mathf.Min(BundleJson.I(g, "count", 0), bin.Length / 20);
+        if (n <= 0) return;
+        var shader = grassShader != null ? grassShader : Shader.Find("IntoFrame/Bundle/Grass");
+        if (shader == null)
+        {
+            Debug.LogWarning("[BundleSceneLoader] grass not drawn: the IntoFrame/Bundle/Grass shader is missing (assign it on the loader)");
+            return;
+        }
+        int seg = Mathf.Max(BundleJson.I(g, "segments", 4), 1);
+        int bladesNear = Mathf.Max(BundleJson.I(g, "bladesNear", 7), 1);
+        int bladesFar = Mathf.Max(BundleJson.I(g, "bladesFar", 3), 1);
+        float width = BundleJson.F(g, "bladeWidthM", 0.012f);
+        string swayKey = BundleJson.S(g, "sway");
+        var sway = swayKey != null ? BundleJson.Obj(veg, swayKey) : null;
+        int slice = _physics != null && swayKey != null ? _physics.SwaySliceOfKind(swayKey) : -1;
+
+        var mat = new Material(shader) { name = "Bundle Grass", enableInstancing = true };
+        mat.SetVector("_Sway", new Vector4(sway != null ? BundleJson.F(sway, "amplitudeRad", 0.18f) : 0f,
+                                           sway != null ? BundleJson.F(sway, "frequencyHz", 1.4f) : 0f, 1f, gust));
+        mat.SetFloat("_SwaySlice", slice);
+        var meshNear = GrassTemplate(bladesNear, seg, width, 7u);
+        var meshFar = GrassTemplate(bladesFar, seg, width, 11u);
+        _owned.Add(mat); _owned.Add(meshNear); _owned.Add(meshFar);
+        _grassMaterial = mat;
+
+        var rootM = _root.transform.localToWorldMatrix;
+        Vector3 camU = rootM.MultiplyPoint3x4(BundleGlb.ToUnity(camGL != null && camGL.Length >= 3
+            ? new Vector3(camGL[0], camGL[1], camGL[2]) : Vector3.zero));
+        var nearM = new List<Matrix4x4>(); var nearC = new List<Vector4>();
+        var farM = new List<Matrix4x4>(); var farC = new List<Vector4>();
+        long used = 0;
+        float maxDist = 0f;
+        bool cut = false;
+        int colours = 16 * n;
+        for (int i = 0; i < n; i++)
+        {
+            bool near = bin[colours + 4 * i + 3] > 127;
+            int tris = (near ? bladesNear : bladesFar) * seg * 2;
+            if (used + tris > grassMaxTriangles) { cut = true; break; }
+            used += tris;
+            float x = BitConverter.ToSingle(bin, 16 * i), y = BitConverter.ToSingle(bin, 16 * i + 4);
+            float z = BitConverter.ToSingle(bin, 16 * i + 8), h = Mathf.Max(BitConverter.ToSingle(bin, 16 * i + 12), 0.04f);
+            Vector3 pos = rootM.MultiplyPoint3x4(BundleGlb.ToUnity(new Vector3(x, y, z)));
+            float yaw = Mathf.Repeat(Mathf.Sin(i * 12.9898f) * 43758.5453f, 1f) * 360f;
+            var m = Matrix4x4.TRS(pos, Quaternion.Euler(0f, yaw, 0f), new Vector3(h, h, h));
+            // The tuft's colour (sRGB bytes) times render-scene's jitter (0.85..1.15), linear.
+            float jit = 0.85f + 0.3f * Mathf.Repeat(Mathf.Sin(i * 78.233f) * 43758.5453f, 1f);
+            Color lin = new Color(bin[colours + 4 * i] / 255f, bin[colours + 4 * i + 1] / 255f, bin[colours + 4 * i + 2] / 255f, 1f).linear;
+            var col = new Vector4(lin.r * jit, lin.g * jit, lin.b * jit, 1f);
+            if (near) { nearM.Add(m); nearC.Add(col); } else { farM.Add(m); farC.Add(col); }
+            maxDist = Mathf.Max(maxDist, new Vector2(pos.x - camU.x, pos.z - camU.z).magnitude);
+        }
+        mat.SetVector("_GrassFade", new Vector4(camU.x, 0f, camU.z, cut ? Mathf.Max(maxDist, 1f) : 1e6f));
+        AddGrassChunks(meshNear, nearM, nearC);
+        AddGrassChunks(meshFar, farM, farC);
+        Debug.Log($"[BundleSceneLoader] grass: {nearM.Count + farM.Count} of {n} tufts, {used} triangles, " +
+                  (slice >= 0 ? $"bent by the wind field (slice {slice})" : "analytic sway") +
+                  (cut ? $", cut at {maxDist:F0} m by the triangle budget" : ""));
+    }
+
+    void AddGrassChunks(Mesh mesh, List<Matrix4x4> world, List<Vector4> colour)
+    {
+        const int N = 1023;   // Graphics.RenderMeshInstanced's limit per call for a plain matrix array
+        for (int s = 0; s < world.Count; s += N)
+        {
+            int c = Mathf.Min(N, world.Count - s);
+            var ms = new Matrix4x4[c];
+            var cs = new Vector4[c];
+            world.CopyTo(s, ms, 0, c);
+            colour.CopyTo(s, cs, 0, c);
+            var b = new Bounds(ms[0].GetPosition(), Vector3.zero);
+            for (int i = 1; i < c; i++) b.Encapsulate(ms[i].GetPosition());
+            b.Expand(6f);     // the tallest tuft and its bend, either way
+            var props = new MaterialPropertyBlock();
+            props.SetVectorArray("_TuftColor", cs);
+            _grass.Add(new GrassChunk { mesh = mesh, matrices = ms, props = props, bounds = b });
+        }
+    }
+
     void AddBatch(Mesh mesh, Material m, Matrix4x4[] world, float swayMargin,
                   ShadowCastingMode cast = ShadowCastingMode.Off, bool receive = false)
     {
@@ -801,6 +963,21 @@ public class BundleSceneLoader : MonoBehaviour
                 layer = _root.layer,
             };
             foreach (var c in b.chunks) Graphics.RenderMeshInstanced(rp, b.mesh, 0, c);
+        }
+        if (drawGrass && _grassMaterial != null)
+        {
+            foreach (var gc in _grass)
+            {
+                var rp = new RenderParams(_grassMaterial)
+                {
+                    worldBounds = gc.bounds,
+                    shadowCastingMode = ShadowCastingMode.Off,
+                    receiveShadows = true,
+                    layer = _root.layer,
+                    matProps = gc.props,
+                };
+                Graphics.RenderMeshInstanced(rp, gc.mesh, 0, gc.matrices);
+            }
         }
     }
 
