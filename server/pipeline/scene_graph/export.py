@@ -1020,5 +1020,13 @@ def export_graph(run_dir: Path, config_path: Path = DEFAULT_CONFIG) -> SceneGrap
     server = ROOT / "server"
     if str(server) not in sys.path:
         sys.path.insert(0, str(server))
-    run = _Run(Path(run_dir), Path(config_path))
-    return _Exporter(run).build()
+    # The whole graph: the exporter's nodes, an Asset per model file and every built object
+    # with its relations (view.py, built.py), so the agent's working graph and the Scene
+    # Graph stage's file are one and the same thing.
+    try:
+        from pipeline.scene_graph import view
+        doc = view.build_view(Path(run_dir), Path(config_path), sample_points=0, images=False)
+        return SceneGraph.from_json(doc["graph"])
+    except Exception:
+        run = _Run(Path(run_dir), Path(config_path))
+        return _Exporter(run).build()

@@ -200,6 +200,29 @@ def _owner(g: SceneGraph, key: str, cls: str, kind: str, sources: list[int]) -> 
     return ""
 
 
+def _grass_physics(g: SceneGraph, scene: dict) -> None:
+    """The grass field has no model file: its blades get the class prior and the same open
+    dynamics slots as every other rooted plant."""
+    n = g.nodes.get("grass")
+    if n is None or not n.get("present"):
+        return
+    prior = physical.PRIORS["grass_tuft"]
+    n.set("material", prior["material"], "default", "", 0.5, "physical priors")
+    n.set("density_kg_m3", prior["density"], "default", "kg/m3", 0.5, "physical priors")
+    n.set("body", prior["body"], "default", "", 0.5, "physical priors")
+    n.set("collider", prior["collider"], "default", "", 0.5, "physical priors")
+    n.set("representation", "instanced blades drawn from a density field, not placed objects", "measured", "", 1.0, "Grass Cover")
+    h = next((n.get(k) for k in ("bladeHeightMeters", "heightMeters", "blade_height_m", "height_m") if isinstance(n.get(k), (int, float))), None)
+    if h:
+        # one blade: a 4 mm x 0.3 mm strip of plant tissue
+        n.set("blade_mass_kg", float(f"{h * 0.004 * 0.0003 * prior['density']:.3g}"), "default", "kg", 0.3, "physical priors")
+    n.set("dynamics.body", "rooted", "default", "", 0.5, "physical priors")
+    n.set("dynamics.response", "sways in the wind", "default", "", 0.5, "physical priors")
+    n.set("dynamics.anchor", "the foot of each blade", "default", "", 1.0, "Grass Cover")
+    for k, unit in (("dynamics.stiffness", "N/m"), ("dynamics.damping", ""), ("dynamics.natural_frequency_hz", "Hz")):
+        n.set(k, None, "unknown", unit, 0.0, "")
+
+
 def _relative(v):
     """The view with this machine's repository path taken out of every string (the page is published)."""
     if isinstance(v, str):
@@ -212,7 +235,7 @@ def _relative(v):
 
 
 def build_view(run_dir: Path, config_path: Path = DEFAULT_CONFIG, title: Optional[str] = None,
-               sample_points: int = physical.SAMPLE_POINTS) -> dict:
+               sample_points: int = physical.SAMPLE_POINTS, images: bool = True) -> dict:
     """Everything the run holds about its scene, as one JSON-able document."""
     run_dir = Path(run_dir).resolve()
     run = _Run(run_dir, Path(config_path))
@@ -231,13 +254,14 @@ def build_view(run_dir: Path, config_path: Path = DEFAULT_CONFIG, title: Optiona
             pano_path = run_dir / stage / "panorama.png"
             break
     pano_path = pano_path or run.latest_file("panorama.png")
-    photo = _photo(photo_path, 1400, 80)
-    pano = _photo(pano_path, 2048, 70)
+    photo = _photo(photo_path, 1400 if images else 8, 80)
+    pano = _photo(pano_path, 2048 if images else 8, 70)
     for i, m in ex._instances():
         meta_by_i[i] = m
         cls = str(m.get("class") or "none").lower()
         d: dict[str, Any] = {"i": i, "cls": cls, "name": str(m.get("name") or ""),
-                             "node": _detection_node(g, i, cls), "thumb": _thumb(run.latest_file(f"crop_{i}.png"), THUMB_PX)}
+                             "node": _detection_node(g, i, cls),
+                             "thumb": _thumb(run.latest_file(f"crop_{i}.png"), THUMB_PX) if images else ""}
         for k_in, k_out in (("confidence", "conf"), ("score", "score"), ("source", "src"), ("label_source", "label_src"),
                             ("in_captured_fov", "in_photo"), ("bucket", "bucket"), ("stationary", "stationary"),
                             ("vetoed_class", "vetoed"), ("veto_reason", "veto"), ("erase", "erase"),
@@ -314,7 +338,7 @@ def build_view(run_dir: Path, config_path: Path = DEFAULT_CONFIG, title: Optiona
             if phys.get("body") in ("dynamic", "floating"):
                 phys["body"] = "static"
         images = []
-        if kind in ("model", "card", "landmark", "structure"):
+        if images and kind in ("model", "card", "landmark", "structure"):
             for i in top_sources[:1]:
                 for label, name in (("cut-out", f"crop_{i}.png"), ("completed", f"crop_complete_{i}.png"),
                                     ("reference view", f"crop_reference_{i}.png"), ("delit", f"crop_delit_{i}.png")):
@@ -370,6 +394,14 @@ def build_view(run_dir: Path, config_path: Path = DEFAULT_CONFIG, title: Optiona
             g.relate(owner, "made_of", nid, "measured", "Scene Generation")
         for m in members:
             m["node"], m["owner"] = nid, owner
+
+    # everything built as a node, the water bodies, the wind, and relations read off the geometry
+    try:
+        from pipeline.scene_graph import built
+        _grass_physics(g, scene)
+        built.add_built(g, run, ex, scene, objects, models, meta_by_i)
+    except Exception as e:  # the page and the older graph survive a failure here
+        run.warn(f"built objects not added ({type(e).__name__}: {e})")
 
     placed_by_source: dict[int, dict[str, int]] = {}
     for r in rows:

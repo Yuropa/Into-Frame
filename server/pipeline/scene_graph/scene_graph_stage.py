@@ -11,8 +11,8 @@ and writes into its own folder:
     scene_graph.json           the graph the page shows (nodes, attributes with evidence, relations)
     physical_properties.json   per model file: geometry, material, mass, friction, collider
 
-The agent's working graph (<run>/scene_graph.json and its edit log) is not touched: this
-stage is a reader. It runs on the CPU in a few seconds and never fails a run: anything
+The agent's working graph (<run>/scene_graph.json) is refreshed to the same graph, with
+the edits and notes in its log applied again on top. It runs on the CPU in a few seconds and never fails a run: anything
 that goes wrong is a warning and the scene passes through.
 
 Input   the saved run (every stage before this one has been written to disk)
@@ -75,6 +75,35 @@ class SceneGraphStage(PipelineStage):
         (self.output / PAGE_FILE).write_text(page, encoding="utf-8")
         (self.output / GRAPH_FILE).write_text(json.dumps(doc["graph"], indent=1), encoding="utf-8")
         (self.output / PHYSICAL_FILE).write_text(json.dumps(view.physical_table(doc), indent=1), encoding="utf-8")
+
+        # The run's top-level scene_graph.json is the agent's working copy. It is kept in
+        # step with this graph (a stale one beside a fresh page misleads); what agents wrote
+        # in its edit log is applied again on top, and the log itself is left as it is.
+        try:
+            from pipeline.scene_graph.graph import LOG_FILE, SceneGraph
+            working = SceneGraph.from_json(json.loads(json.dumps(doc["graph"])))
+            log, applied = run_dir / LOG_FILE, 0
+            if log.is_file():
+                for line in log.read_text().splitlines():
+                    try:
+                        e = json.loads(line)
+                    except Exception:
+                        continue
+                    n = working.find(str(e.get("node")))
+                    if n is None:
+                        continue
+                    if e.get("attr"):
+                        old = n.attrs.get(e["attr"])
+                        n.set(e["attr"], e.get("new"), e.get("evidence") or "fitted", old.unit if old else "", 1.0, str(e.get("who") or "agent"))
+                        applied += 1
+                    elif e.get("note"):
+                        n.notes.append(f"[{e.get('who') or 'agent'}] {e['note']}")
+                        applied += 1
+            (run_dir / GRAPH_FILE).write_text(json.dumps(working.to_json(), indent=1), encoding="utf-8")
+            if applied:
+                self.log_info(f"Scene Graph: the run's working copy refreshed with {applied} logged agent edit(s) and note(s) on top")
+        except Exception as e:
+            self.log_warning(f"Scene Graph: the run's working copy was not refreshed ({type(e).__name__}: {e})")
 
         graph = doc["graph"]
         meshes = sum(1 for r in doc["placements"]["rows"] if not r[6] & 8)

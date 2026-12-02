@@ -152,7 +152,7 @@ td img{width:28px;height:28px;object-fit:contain;display:block}
 .ev{display:inline-flex;align-items:center;gap:4px;font-size:11px;white-space:nowrap;border-radius:999px;padding:0 7px 0 5px;border:1px solid currentColor}
 .ev::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
 .ev.measured{color:var(--ev-measured)} .ev.plan-visible{color:var(--ev-plan-visible)} .ev.fitted{color:var(--ev-fitted)}
-.ev.plan-inferred{color:var(--ev-plan-inferred)} .ev.generated{color:var(--ev-generated)} .ev.default{color:var(--ev-default)}
+.ev.plan-inferred{color:var(--ev-plan-inferred)} .ev.generated{color:var(--ev-generated)} .ev.default{color:var(--ev-default)} .ev.unknown{color:var(--warn);border-style:dashed}
 button.ev{background:var(--raise)} button.ev[aria-pressed="false"]{opacity:.4}
 .link{border:0;background:none;padding:0;color:var(--accent);text-decoration:underline;text-underline-offset:2px;text-align:left;overflow-wrap:anywhere}
 .tags{display:flex;flex-wrap:wrap;gap:4px}
@@ -247,7 +247,7 @@ const V = JSON.parse(document.getElementById('view-data').textContent);
 const G = V.graph, NODES = G.nodes, RELS = G.relations, MODELS = V.models, DETS = V.detections, ROWS = V.placements.rows;
 const $ = (id) => document.getElementById(id);
 const SVGNS = 'http://www.w3.org/2000/svg';
-const EVIDENCE = ['measured', 'plan-visible', 'fitted', 'plan-inferred', 'generated', 'default'];
+const EVIDENCE = ['measured', 'plan-visible', 'fitted', 'plan-inferred', 'generated', 'default', 'unknown'];
 const EV_NOTE = {measured: 'read from the photograph or the built scene', 'plan-visible': 'the Scene Plan saw it in the photograph',
   fitted: 'fitted against the photograph', 'plan-inferred': 'the Scene Plan inferred it', generated: 'made by a generator', 'default': 'a default or a class prior'};
 const TYPE_ORDER = ['World', 'Style', 'Camera', 'Light', 'Medium', 'Surface', 'Mass', 'Linear', 'Backdrop', 'Population', 'Thing', 'Asset'];
@@ -896,7 +896,7 @@ function detailNode(n) {
   if (attrs.length) root.push(sec('Attributes · ' + shown.length + (shown.length < attrs.length ? ' of ' + attrs.length : ''), shown.map(([k, a]) => attrBlock(k, a))));
   if ((n.affordances || []).length) root.push(sec('What an agent may do to it', h('div', {class: 'tags'}, n.affordances.map((a) => h('span', {class: 'tag', text: typeof a === 'string' ? a : brief(a, 60)})))));
   const rels = relsByNode.get(n.id) || [];
-  if (rels.length) root.push(sec('Relations · ' + rels.length, rels.map((r) => h('div', {class: 'rel'}, r.s === n.id ? [h('span', {class: 'p', text: r.p.replace(/_/g, ' ') + ' →'}), nodeLink(r.o)] : [nodeLink(r.s), h('span', {class: 'p', text: r.p.replace(/_/g, ' ') + ' → this'})], evPill(r.evidence)))));
+  if (rels.length) root.push(sec('Relations · ' + rels.length, rels.map((r) => h('div', {class: 'rel'}, r.s === n.id ? [h('span', {class: 'p', text: r.p.replace(/_/g, ' ') + ' →'}), nodeLink(r.o)] : [nodeLink(r.s), h('span', {class: 'p', text: r.p.replace(/_/g, ' ') + ' → this'})], evPill(r.evidence), r.data ? h('span', {class: 'a-src', text: Object.entries(r.data).map(([k, v]) => k.replace(/_/g, ' ') + ' ' + (typeof v === 'object' ? JSON.stringify(v) : v)).join(' · ')}) : null))));
   if (n.geometry && Object.keys(n.geometry).length) root.push(sec('Geometry', tree(n.geometry, undefined, true)));
   const models = modelsByNode.get(n.id) || [];
   if (models.length) root.push(sec('Model files · ' + models.length, models.map(modelRow)));

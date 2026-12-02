@@ -19,7 +19,9 @@ SCHEMA_VERSION = 1
 
 # Evidence classes, strongest first. `generated` marks what an expansion tool or a video
 # clip supplied: a hypothesis that is never graded against the photograph.
-EVIDENCE = ("measured", "plan-visible", "fitted", "plan-inferred", "generated", "default")
+# `unknown` marks a slot nothing has filled yet (value null): a question the graph asks,
+# such as a plant's stiffness before the physics rounds have read it from a clip.
+EVIDENCE = ("measured", "plan-visible", "fitted", "plan-inferred", "generated", "default", "unknown")
 
 # Structural types: the closed set tools consume (§13). Kinds are open strings.
 NODE_TYPES = ("World", "Style", "Camera", "Light", "Medium", "Surface", "Mass", "Linear",
@@ -29,8 +31,10 @@ NODE_TYPES = ("World", "Style", "Camera", "Light", "Medium", "Surface", "Mass", 
 AFFORDANCES = ("walkable", "collides", "floats", "climbable", "boardable", "emits_light",
                "casts_shadow", "animated", "transparent")
 
+# The second row is read off the built geometry (built.py), each with its numbers in `data`.
 RELATIONS = ("on", "in", "beside", "behind", "bounded_by", "lines", "moored_to",
-             "excluded_from", "along", "lit_by", "made_of")
+             "excluded_from", "along", "lit_by", "made_of",
+             "rests_on", "floats_in", "rooted_in", "attached_to", "part_of", "adjacent", "contains")
 
 GRAPH_FILE = "scene_graph.json"
 LOG_FILE = "scene_graph.log.jsonl"
@@ -114,16 +118,19 @@ class Relation:
     object: str
     evidence: str = "default"
     source: str = ""
+    data: dict = field(default_factory=dict)     # the numbers behind it (gap, contact share, counts)
 
     def to_json(self) -> dict:
         d = {"s": self.subject, "p": self.predicate, "o": self.object, "evidence": self.evidence}
         if self.source:
             d["source"] = self.source
+        if self.data:
+            d["data"] = self.data
         return d
 
     @classmethod
     def from_json(cls, d: dict) -> "Relation":
-        return cls(d["s"], d["p"], d["o"], d.get("evidence", "default"), d.get("source", ""))
+        return cls(d["s"], d["p"], d["o"], d.get("evidence", "default"), d.get("source", ""), dict(d.get("data") or {}))
 
 
 class SceneGraph:
@@ -234,13 +241,18 @@ class SceneGraph:
         d = json.loads(path.read_text())
         if d.get("schema_version") != SCHEMA_VERSION:
             raise ValueError(f"{path}: schema {d.get('schema_version')}, this code reads {SCHEMA_VERSION}")
+        g = cls.from_json(d)
+        g._log_path = path.with_name(LOG_FILE)
+        return g
+
+    @classmethod
+    def from_json(cls, d: dict) -> "SceneGraph":
         g = cls(d.get("run_id", ""), d.get("photo_sha256", ""))
         g.created = d.get("created", g.created)
         g.meta = dict(d.get("meta", {}))
         for nd in d.get("nodes", []):
             g.nodes[nd["id"]] = Node.from_json(nd)
         g.relations = [Relation.from_json(r) for r in d.get("relations", [])]
-        g._log_path = path.with_name(LOG_FILE)
         return g
 
     @classmethod

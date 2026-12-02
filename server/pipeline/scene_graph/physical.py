@@ -56,6 +56,30 @@ PRIORS: dict[str, dict[str, Any]] = {
     "animal":     dict(material="body", density=1000, hull_fill=0.50, solid=1.0, friction=(0.70, 0.50), restitution=0.05, body="kinematic", collider="capsule"),
     "bird":       dict(material="body", density=750, hull_fill=0.40, solid=1.0, friction=(0.50, 0.40), restitution=0.05, body="kinematic", collider="sphere"),
 }
+PRIORS.update({
+    "streetlight": dict(material="cast iron", density=7200, hull_fill=0.06, solid=1.0, friction=(0.60, 0.45), restitution=0.10, body="static", collider="capsule (post)"),
+    "bollard":     dict(material="cast iron", density=7200, hull_fill=0.60, solid=1.0, friction=(0.60, 0.45), restitution=0.10, body="static", collider="capsule"),
+    "railing":     dict(material="wrought iron", density=7700, hull_fill=0.04, solid=1.0, friction=(0.60, 0.45), restitution=0.10, body="static", collider="box"),
+    "wall":        dict(material="stone masonry", density=2300, hull_fill=0.85, solid=1.0, friction=(0.75, 0.60), restitution=0.05, body="static", collider="mesh"),
+    "pavement":    dict(material="stone paving", density=2400, hull_fill=0.90, solid=1.0, friction=(0.75, 0.60), restitution=0.05, body="static", collider="mesh"),
+    "facade":      dict(material="masonry (hollow)", density=2200, hull_fill=0.85, solid=0.30, friction=(0.70, 0.60), restitution=0.05, body="static", collider="mesh"),
+    "roof":        dict(material="zinc and slate on timber", density=1200, hull_fill=0.85, solid=0.08, friction=(0.50, 0.40), restitution=0.05, body="static", collider="mesh"),
+    "cart":        dict(material="timber and iron", density=650, hull_fill=0.30, solid=1.0, friction=(0.70, 0.55), restitution=0.10, body="dynamic", collider="box"),
+    "carriage":    dict(material="timber and iron", density=650, hull_fill=0.35, solid=1.0, friction=(0.70, 0.55), restitution=0.10, body="dynamic", collider="box"),
+    "fountain":    dict(material="stone basin", density=2500, hull_fill=0.45, solid=1.0, friction=(0.70, 0.60), restitution=0.05, body="static", collider="mesh"),
+    "skyscraper":  dict(material="steel and glass (hollow)", density=2500, hull_fill=0.90, solid=0.12, friction=(0.60, 0.50), restitution=0.05, body="static", collider="mesh"),
+    "house":       dict(material="timber frame (hollow)", density=600, hull_fill=0.85, solid=0.15, friction=(0.60, 0.50), restitution=0.05, body="static", collider="mesh"),
+    "grass":       dict(material="plant tissue", density=700, hull_fill=0.005, solid=1.0, friction=(0.40, 0.30), restitution=0.0, body="rooted", collider="none"),
+    "shrub":       dict(material="green wood and leaf", density=700, hull_fill=0.02, solid=1.0, friction=(0.50, 0.40), restitution=0.05, body="rooted", collider="none (trigger)"),
+})
+PRIORS["lamp"] = PRIORS["streetlight"]
+# The Urban Riverbank stage names its meshes urban_<piece> (camera_urban_<piece> for the
+# viewer's own building): the first word found in the name gives the class.
+URBAN_WORDS = (("lamp", "streetlight"), ("bollard", "bollard"), ("bench", "bench"), ("railing", "railing"), ("rail", "railing"),
+               ("bridge_walk", "pavement"), ("bridge", "bridge"), ("quaywall", "wall"), ("ashlar", "wall"), ("coping", "wall"),
+               ("plain", "wall"), ("cobbles", "pavement"), ("flagstones", "pavement"), ("road", "pavement"), ("walk", "pavement"),
+               ("shopfront", "facade"), ("facade", "facade"), ("mansard", "roof"), ("zinc", "roof"))
+
 # Models that are the ground, the water or a painted backdrop: no mass, and a collider
 # only where something can stand on or run into it.
 FIXED: dict[str, dict[str, Any]] = {
@@ -72,7 +96,7 @@ DEFAULT = dict(material="unknown", density=600, hull_fill=0.5, solid=1.0, fricti
 def model_class(key: str) -> tuple[str, str]:
     """(class, kind) of a scene mesh key. kind: reconstruction, card, terrain, formation,
     water, backdrop, landmark, structure, other."""
-    m = re.match(r"category_mesh_([a-z_]+?)_(\d+)(?:_v\d+)?(_card)?$", key)
+    m = re.match(r"category_mesh_([a-z_]+?)_(\d+)(?:_v\d+)?(?:_hue\d+)?(_card)?$", key)
     if m:
         return m.group(1), "card" if m.group(3) else "model"
     if key in ("terrain_mesh", "terrain_physics_mesh"):
@@ -87,12 +111,18 @@ def model_class(key: str) -> tuple[str, str]:
         return "landmark", "landmark"
     if key.startswith("structure_"):
         return "structure", "structure"
+    if key.startswith("urban_") or "_urban_" in key:
+        piece = key.split("urban_", 1)[1]
+        for word, cls in URBAN_WORDS:
+            if word in piece:
+                return cls, "urban"
+        return "other", "urban"
     return "other", "other"
 
 
 def base_key(key: str) -> str:
     """category_mesh_tree_0_v1 / _card -> category_mesh_tree_0 (the model its variants share)."""
-    return re.sub(r"(_v\d+)?(_card)?$", "", key) if key.startswith("category_mesh_") else key
+    return re.sub(r"(_v\d+)?(_hue\d+)?(_card)?$", "", key) if key.startswith("category_mesh_") else key
 
 
 def glb_json(path: Path) -> dict:
