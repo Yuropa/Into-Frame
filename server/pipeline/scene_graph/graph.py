@@ -24,7 +24,12 @@ SCHEMA_VERSION = 1
 # `agent-visible` is what a reviewing model saw in the photograph and the pipeline did not
 # record (an object never built, a relation geometry cannot show); `agent-review` is its
 # correction of something the pipeline did record.
-EVIDENCE = ("measured", "plan-visible", "fitted", "agent-visible", "plan-inferred", "agent-review", "generated", "default", "unknown")
+# Dynamics Fit's own kinds (dynamics_link.py): `video-shape` a dimensionless reading of a
+# generated clip, `video-clock` a clip frequency put into real time by a pendulum in frame,
+# `physics-scaling` from size, mass and material, `agent-prior` the agent's number for this
+# object, `class-prior` the class table alone.
+EVIDENCE = ("measured", "plan-visible", "fitted", "agent-visible", "plan-inferred", "agent-review", "generated", "default", "unknown",
+            "video-shape", "video-clock", "physics-scaling", "agent-prior", "class-prior")
 
 # Structural types: the closed set tools consume (§13). Kinds are open strings.
 NODE_TYPES = ("World", "Style", "Camera", "Light", "Medium", "Surface", "Mass", "Linear",

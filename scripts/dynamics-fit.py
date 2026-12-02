@@ -27,6 +27,11 @@ def main():
     ap.add_argument("--frames", type=int, default=169); ap.add_argument("--steps", type=int, default=30)
     ap.add_argument("--no-api", action="store_true"); ap.add_argument("--no-video", action="store_true")
     ap.add_argument("--list", action="store_true")
+    ap.add_argument("--prompt", choices=["v1", "v2"], default="v2", help="v2: real time, and a gust that stops (default)")
+    ap.add_argument("--framing", choices=["tight", "wide"], default="tight")
+    ap.add_argument("--clock", action="store_true", help="a pendulum in frame, to read the clip's time scale")
+    ap.add_argument("--no-check", action="store_true", help="skip the agent's look at each kept clip")
+    ap.add_argument("--video-per-class", type=int, default=2, help="clips for this many assets of each class; the rest take a sibling's shape")
     a = ap.parse_args()
     from pipeline.dynamics import fit
     if a.list:
@@ -34,7 +39,8 @@ def main():
             print(f"{x['key']:36s} {x['cls']:10s} x{x['instances']:<5d} {x['size_m'][1]:.2f} m  {x['prior'].get('body')}  {x['prior'].get('mass_kg')} kg")
         return
     doc = fit.fit_run(Path(a.run), Path(a.out), ROOT / "cache" / "dynamics_fit", only=a.only, max_assets=a.max_assets,
-                      use_api=not a.no_api, use_video=not a.no_video, seeds=tuple(a.seeds), frames=a.frames, steps=a.steps)
+                      use_api=not a.no_api, use_video=not a.no_video, seeds=tuple(a.seeds), frames=a.frames, steps=a.steps,
+                      opts=dict(prompt=a.prompt, framing=a.framing, clock=a.clock, check=not a.no_check), video_per_class=a.video_per_class)
     print(json.dumps(doc["summary"]))
 
 

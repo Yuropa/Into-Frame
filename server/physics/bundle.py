@@ -201,6 +201,7 @@ def build(bundle: Path, run: Path | None = None, wind_n: int = 128, wind_size_m:
                 props = json.loads(cand.read_text())
                 break
     fitted = _load_skeletons(run)
+    dyn = _load_dynamics(run)
 
     model_bounds, model_glb = {}, {}
     for key, rel in (manifest.get("models") or {}).items():
@@ -380,7 +381,8 @@ def build(bundle: Path, run: Path | None = None, wind_n: int = 128, wind_size_m:
             L = float(mo.get("lengthM") or max(ext[0], ext[2]))
             B = float(mo.get("beamM") or min(ext[0], ext[2]))
             pp = (_lookup(props, key) or {}).get("physical") or {}
-            mass = float(pp.get("mass_kg") or 0.0)
+            dr = _lookup(dyn, key) or {}
+            mass = float((dr.get("rigid") or {}).get("mass_kg") or pp.get("mass_kg") or 0.0)
             if not (0.05 * 1000 * L * B <= mass <= 1.5 * 1000 * L * B):
                 mass = 300.0 * L * B                          # a draft of 0.3 m when the estimate is out of range
             # heading = the mover's yaw less this: a boat underway carries its own yawOffsetDeg (and a
@@ -388,7 +390,12 @@ def build(bundle: Path, run: Path | None = None, wind_n: int = 128, wind_size_m:
             off = float(mo.get("yawOffsetDeg") or 0.0) if mo.get("type") == "floating_underway" else (90.0 if ext[0] > ext[2] else 0.0)
             bodies.append({"mover": i, "key": key, "lengthM": round(L, 3), "beamM": round(B, 3), "massKg": round(mass, 1),
                            "headingOffsetDeg": off,
-                           "heightM": round(float(max(ext[1], 1.0)), 3), "dampingRatio": 0.35,
+                           "heightM": round(float(max(ext[1], 1.0)), 3),
+                           # the fitted heave damping where Dynamics Fit read this hull (never under 0.1: the
+                           # grid's own radiation damping is weak at this cell size)
+                           "dampingRatio": round(float(np.clip((dr.get("fit") or {}).get("heave_damping_ratio") or 0.35, 0.1, 0.8)), 3),
+                           "rollHz": (dr.get("fit") or {}).get("roll_hz"), "rollDampingRatio": (dr.get("fit") or {}).get("roll_damping_ratio"),
+                           "evidence": ((dr.get("fit") or {}).get("evidence") or "default"),
                            "underway": mo.get("type") == "floating_underway"})
         water_json = prm.to_json()
         water_json.update({"file": "physics_water.bin", "layout": ["bed", "currentX", "currentZ", "sponge"], "bodies": bodies,
@@ -423,7 +430,9 @@ def build(bundle: Path, run: Path | None = None, wind_n: int = 128, wind_size_m:
         own = fitted.get(key)
         models[key] = add_slice(key, own) if own is not None else kinds.get(e["sway"], 0)
     n_fit = sum(1 for s in skeletons.values() if (s.get("fit") or {}).get("source") == "video")
-    log(f"physics: {len(slices)} sway slice(s) for {len(models)} swaying model(s); {n_fit} fitted from video, the rest priors")
+    n_dyn = sum(1 for s in skeletons.values() if isinstance((s.get("fit") or {}).get("evidence"), dict))
+    log(f"physics: {len(slices)} sway slice(s) for {len(models)} swaying model(s); {n_dyn} from Dynamics Fit "
+        f"({n_fit} with a clip's shape or decay), the rest kind priors")
 
     # ── rigid bodies ──
     rigid = {}
@@ -442,6 +451,24 @@ def build(bundle: Path, run: Path | None = None, wind_n: int = 128, wind_size_m:
                       "restitution": ph.get("restitution", 0.1), "collider": str(ph.get("collider") or "box").split(" ")[0],
                       "boundsMin": [round(float(v), 4) for v in lo], "boundsMax": [round(float(v), 4) for v in hi],
                       "evidence": "default" if ph else "none"}
+        # Dynamics Fit's reading of this model, where it has one: the agent's body type
+        # (a boat floats, a loose rock is dynamic) and its mass, friction and bounce
+        dr = _lookup(dyn, key)
+        if dr:
+            bt, rg = dr.get("body_type") or {}, dr.get("rigid") or {}
+            if bt.get("value") and not str(mover_keys.get(key, "")).startswith("floating"):
+                rigid[key]["body"] = bt["value"]
+            if rg.get("mass_kg"):
+                rigid[key]["massKg"] = rg["mass_kg"]
+            if rg.get("friction_static") is not None:
+                rigid[key]["friction"] = [rg["friction_static"], rg.get("friction_dynamic", rigid[key]["friction"][1])]
+            if rg.get("restitution") is not None:
+                rigid[key]["restitution"] = rg["restitution"]
+            if rg.get("collider"):
+                rigid[key]["collider"] = str(rg["collider"]).split(" ")[0]
+            rigid[key]["evidence"] = rg.get("evidence") or bt.get("evidence") or "agent-prior"
+            if bt.get("corrected"):
+                rigid[key]["bodyWas"] = bt.get("prior")
     out = {"version": 1, "frame": "GL", "wind": wind_json, "water": water_json,
            "sway": {"slices": slices, "kinds": kinds, "models": models, "gain": 1.0},
            "skeletons": skeletons, "bodies": rigid}
@@ -451,6 +478,26 @@ def build(bundle: Path, run: Path | None = None, wind_n: int = 128, wind_size_m:
     total = sum(f.stat().st_size for f in bundle.rglob("*") if f.is_file() and f.name != "manifest.json")
     manifest["bytes"] = int(total)
     (bundle / "manifest.json").write_text(json.dumps(manifest, indent=1))
+    return out
+
+
+def _load_dynamics(run) -> dict:
+    """Dynamics Fit's records by model key (every member of a fitted asset), or {}."""
+    if run is None:
+        return {}
+    cands = [c for c in [Path(run) / "Dynamics Fit" / "dynamics.json"] + sorted(Path(run).glob("*/dynamics.json")) if c.exists()]
+    if not cands:
+        return {}
+    try:
+        doc = json.loads(max(cands, key=lambda c: c.stat().st_mtime).read_text())
+    except Exception:  # noqa: BLE001
+        return {}
+    out = {}
+    for key, rec in (doc.get("assets") or {}).items():
+        if rec.get("error"):
+            continue
+        for k in set([key] + list(rec.get("members") or [])):
+            out[k] = rec
     return out
 
 

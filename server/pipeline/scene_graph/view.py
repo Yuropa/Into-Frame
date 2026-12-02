@@ -421,6 +421,18 @@ def build_view(run_dir: Path, config_path: Path = DEFAULT_CONFIG, title: Optiona
     except Exception as e:
         run.warn(f"graph review not applied ({type(e).__name__}: {e})")
 
+    # what the Dynamics Fit stage found, when it has run (it runs after this stage, so this
+    # is a second pass or a replay): skeletons, frequencies, damping, each with its evidence.
+    # After the review, whose cache is keyed on the graph before these slots are filled.
+    try:
+        from pipeline.scene_graph import dynamics_link
+        ds = dynamics_link.apply(g, run_dir, log)
+        dynamics_link.grass(g)
+        if ds.get("file") and log:
+            log(f"Scene Graph: dynamics linked from {ds['file']}: {ds['linked']} node(s), {ds['corrected']} body correction(s), by evidence {ds['by_evidence']}")
+    except Exception as e:
+        run.warn(f"dynamics not linked ({type(e).__name__}: {e})")
+
     placed_by_source: dict[int, dict[str, int]] = {}
     for r in rows:
         if r[7] >= 0:

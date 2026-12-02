@@ -108,3 +108,65 @@ def from_prior(asset: dict) -> dict:
                 sway_freq_hz=frequency_prior(h), friction_static=float(pr.get("friction_static") or 0.6),
                 friction_dynamic=float(pr.get("friction_dynamic") or 0.45), restitution=float(pr.get("restitution") or 0.1),
                 collider=str(pr.get("collider") or "convex hull").split(" ")[0] if pr.get("collider") else "convex hull", confidence=0.2)
+
+
+# ── the agent looks at a clip ─────────────────────────────────────────────────
+
+CHECK_TOOL = "record_clip_check"
+CHECK_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "same_object": {"type": "boolean", "description": "The object keeps its identity, parts and size through the clip."},
+        "plausible": {"type": "boolean", "description": "The motion is what this object would physically do in the stated wind or water."},
+        "tempo": {"type": "string", "enum": ["real-time", "slow motion", "fast", "cannot tell"]},
+        "slowdown": {"type": "number", "description": "How many times slower than real life the clip plays (1 = real time, 3 = a third of real speed)."},
+        "amplitude": {"type": "string", "enum": ["too small", "about right", "exaggerated", "far exaggerated"],
+                      "description": "The size of the motion against what the stated wind would really do to this object at this size."},
+        "bends_where": {"type": "string", "enum": ["at the base (tilts as one piece)", "evenly along its length", "mostly in the upper part (stiff base, whippy top)", "parts move separately", "does not bend"]},
+        "moves_as": {"type": "string", "enum": ["one piece", "stem and top separately", "many loose parts"]},
+        "returns_to_rest": {"type": "string", "enum": ["yes, with visible swings", "yes, without swinging", "no", "not shown"]},
+        "trust_shape": {"type": "boolean"}, "trust_amplitude": {"type": "boolean"}, "trust_tempo": {"type": "boolean"}, "trust_decay": {"type": "boolean"},
+        "note": {"type": "string"},
+    },
+    "required": ["same_object", "plausible", "tempo", "slowdown", "amplitude", "bends_where", "moves_as", "returns_to_rest",
+                 "trust_shape", "trust_amplitude", "trust_tempo", "trust_decay", "note"],
+}
+CHECK_SYSTEM = (
+    "You check generated video clips that are used to set up physics for objects in a 3D scene. Each clip was made "
+    "by an image-to-video model from a render of one object and a prompt naming a wind or a wave. Such clips are "
+    "plausible pictures, not measurements: they often play in slow motion, exaggerate the motion, or change the "
+    "object. Judge as a physicist would and say which readings from the clip deserve trust."
+)
+
+
+def check_clip(asset: dict, entry: dict, sheet, cache_dir: Optional[Path], model_id: str = MODEL, no_api: bool = False) -> dict:
+    """The agent's reading of one clip from frames sampled through it (a contact sheet, each
+    frame stamped with its time). {"reply": {...}, "usd", "cached"}; raises without the API."""
+    from pipeline.scene_plan.client import PlanModel
+    import io
+    size = asset.get("size_m") or []
+    user = (
+        f"The image is {entry.get('frames_shown', 8)} frames sampled evenly through a 7 second clip at 24 fps, in reading order, each "
+        f"stamped with its time.\n\nObject: {asset['key']} ({asset['cls']}), about {float(size[1]) if len(size) > 1 else 1.0:.2f} m tall as placed.\n"
+        f"The clip was asked for as: \"{entry['prompt']}\"\nStated wind: {entry.get('wind_ms', 0)} m/s. Kind: {entry['kind']}.\n"
+        f"Measured from the clip: {json.dumps(entry.get('summary') or {})}\n\n"
+        "The first frame is a flat render; the video model usually repaints the backdrop and ground after it (a studio wall, "
+        "soil at the foot) and may relight the object. That is expected and is not a change of identity: same_object is "
+        "false only when the object itself turns into something else, grows or loses parts, or changes size.\n"
+        "Say whether the object stays itself, whether the motion is physically plausible for it, whether the clip is in real "
+        "time, how the size of the motion compares with reality, where along its length it bends, whether it moves as one "
+        "piece, and whether it comes back to rest. Then say which of shape, amplitude, tempo and decay can be trusted."
+    )
+    buf = io.BytesIO(); sheet.save(buf, format="JPEG", quality=80)
+    key = hashlib.sha256(json.dumps([model_id, CHECK_SYSTEM, user, hashlib.sha256(buf.getvalue()).hexdigest()], sort_keys=True).encode()).hexdigest()[:20]
+    cache = Path(cache_dir) / f"check_{key}.json" if cache_dir else None
+    if cache is not None and cache.is_file():
+        rec = json.loads(cache.read_text()); rec["cached"] = True
+        return rec
+    reply = PlanModel(model_id, no_api=no_api).read_photo(sheet, CHECK_SYSTEM, user, CHECK_TOOL, CHECK_SCHEMA, max_tokens=1200,
+                                                          purpose="Record whether this generated clip can be trusted and for what.")
+    rec = dict(reply=reply.data, model=reply.model, usd=round(float(reply.usd), 4), cached=False)
+    if cache is not None:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_text(json.dumps(rec, indent=1))
+    return rec

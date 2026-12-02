@@ -166,6 +166,60 @@ def _taper(s: float) -> float:
     return d ** 4
 
 
+TAPER_DEFAULT = 0.65
+TAPER_GRID = (0.0, 0.2, 0.35, 0.5, 0.65, 0.75, 0.83, 0.9, 0.95)
+
+
+def set_taper(sk: dict, tau: float) -> None:
+    """Bend weights for a stem whose diameter falls to (1 - tau) of its base at the tip
+    (EI ~ d^4). tau 0: an even rod, all of it bending; tau near 1: a stiff foot and a whip."""
+    h = max(sk["height_m"], 1e-9)
+    for b in sk["bend"]:
+        s = float(np.clip(sk["nodes"][b["b"]]["p"][1] / h, 0.0, 1.0))
+        scale = 0.35 if b["c"] not in sk["axis"] else 1.0        # a bough's joint, as build() weights it
+        b["w"] = scale * max(1.0 - tau * s, 0.02) ** 4
+    sk["taper"] = float(tau)
+
+
+def shape_exponent(sk: dict) -> Optional[float]:
+    """p in displacement ~ height^p for the skeleton's lean in a steady wind (what a clip's
+    mode_exponent measures), from the stem nodes above 15% of the height."""
+    set_stiffness(sk, 1.0, 0.0)
+    sim = Sim(sk)
+    K, idx = sim.stiffness_matrix()
+    F = (0.5 * RHO_AIR * sim.cda[idx][:, None] * np.array([1.0, 0.0, 0.0])[None, :]).ravel()
+    x = np.linalg.lstsq(K, F, rcond=None)[0].reshape(-1, 3)
+    pos = {int(i): x[k, 0] for k, i in enumerate(idx)}
+    h = max(sk["height_m"], 1e-9)
+    hs, ds = [], []
+    for i in sk["axis"]:
+        fr = sk["nodes"][i]["p"][1] / h
+        if fr >= 0.15 and pos.get(i, 0.0) > 0:
+            hs.append(fr); ds.append(pos[i])
+    if len(hs) < 3:
+        return None
+    return float(np.polyfit(np.log(hs), np.log(ds), 1)[0])
+
+
+def fit_taper(sk: dict, exponent: float) -> dict:
+    """The taper whose lean has the clip's mode exponent, from TAPER_GRID. Leaves sk at it."""
+    table = []
+    for tau in TAPER_GRID:
+        set_taper(sk, tau)
+        p = shape_exponent(sk)
+        if p is not None:
+            table.append((tau, p))
+    if not table:
+        set_taper(sk, TAPER_DEFAULT)
+        return dict(taper=TAPER_DEFAULT, reached=None, wanted=exponent, note="no shape could be computed")
+    tau, p = min(table, key=lambda t: abs(t[1] - exponent))
+    set_taper(sk, tau)
+    lo, hi = min(t[1] for t in table), max(t[1] for t in table)
+    return dict(taper=float(tau), reached=round(float(p), 3), wanted=round(float(exponent), 3),
+                reachable=[round(float(lo), 3), round(float(hi), 3)],
+                clipped=bool(exponent < lo - 0.15 or exponent > hi + 0.15))
+
+
 def set_stiffness(sk: dict, k_base: float, zeta: float, f1: Optional[float] = None) -> None:
     """Bend stiffness k_base x each element's taper weight; damping stiffness-proportional
     for damping ratio zeta at f1; stretch springs stiff enough to stay out of the way."""

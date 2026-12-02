@@ -113,7 +113,9 @@ def listing(graph: dict) -> str:
         attrs = n.get("attrs") or {}
         kept = {}
         for k, a in attrs.items():
-            if k in KEEP or any(t in k for t in ("stiff", "damp", "anchor", "wind", "flow", "skeleton", "joint", "spring")):
+            if k in KEEP or any(t in k for t in ("stiff", "damp", "anchor", "wind", "flow", "skeleton", "joint", "spring",
+                                                   # dynamics round 2: the fitted slots (frequency, lean per wind, bend shape, body)
+                                                   "dynamics.", "field", "height_profile", "turbulence")):
                 kept[k] = _short(a.get("value") if isinstance(a, dict) else a)
         extra = sorted(k for k in attrs if k not in kept)
         aff = n.get("affordances") or []

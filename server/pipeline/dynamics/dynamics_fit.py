@@ -29,7 +29,8 @@ DYNAMICS_FILE = "dynamics.json"
 class DynamicsFitConfiguration(PipelineStageConfiguration):
     def __init__(self, name: str, device, torch_dtype: Any, log: Logger, keys=None, seed: int = 0,
                  max_assets: int = 8, use_api: bool = True, use_video: bool = True, clips_per_request: int = 1,
-                 num_frames: int = 169, num_inference_steps: int = 30, only: Any = None):
+                 num_frames: int = 169, num_inference_steps: int = 30, only: Any = None,
+                 video_per_class: int = 2, clock: bool = False, check_clips: bool = True):
         super().__init__(name, device, torch_dtype, log, keys, seed=seed)
         self.max_assets = int(max_assets)            # the most numerous assets first
         self.use_api = bool(use_api)                 # False: class priors stand in for the agent
@@ -38,6 +39,9 @@ class DynamicsFitConfiguration(PipelineStageConfiguration):
         self.num_frames = int(num_frames)            # 8k+1; 169 = 7 s at 24 fps
         self.num_inference_steps = int(num_inference_steps)
         self.only = list(only) if only else None     # asset keys, for a replay on a few
+        self.video_per_class = int(video_per_class)  # clips for this many assets per class; the rest take a sibling's shape
+        self.clock = bool(clock)                     # a pendulum in frame (the video model rarely keeps it physical)
+        self.check_clips = bool(check_clips)         # the agent looks at each kept clip
 
 
 class DynamicsFitStage(PipelineStage):
@@ -58,8 +62,10 @@ class DynamicsFitStage(PipelineStage):
             super().clean_up()
             doc = fit.fit_run(run_dir, self.output, cache, only=cfg.only, max_assets=cfg.max_assets, use_api=cfg.use_api,
                               use_video=cfg.use_video, seeds=tuple(self.seed + i for i in range(max(cfg.clips_per_request, 1))),
-                              frames=cfg.num_frames, steps=cfg.num_inference_steps, log=self.log_info)
+                              frames=cfg.num_frames, steps=cfg.num_inference_steps, log=self.log_info,
+                              opts=dict(clock=cfg.clock, check=cfg.check_clips), video_per_class=cfg.video_per_class)
             s = doc["summary"]
+            self.log_info(f"Dynamics Fit: by source {s.get('by_source')}")
             self.log_info(f"Dynamics Fit: {s['assets']} asset(s), {s['skeletons']} skeleton(s), {s['clips']} clip(s) "
                           f"({s['clips_rejected']} rejected), agent ${s['agent_usd']:.2f}, {s['seconds']:.0f} s -> {self.output / DYNAMICS_FILE}")
         except Exception as e:  # noqa: BLE001

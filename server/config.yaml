@@ -2883,8 +2883,16 @@ stages:
     # Writes Dynamics Fit/dynamics.json. A generated clip is a plausible motion, not a
     # measurement: every number records its source (video, agent, prior) and any bound that
     # clipped it. Off by default: about 1.5 GPU minutes per clip and one agent call per asset.
+    # What a clip is trusted for (round 2): the dimensionless things that survive its unknown
+    # playback speed and exaggerated motion: where along the height the object bends, the
+    # flutter share, swings to settle. Frequency comes from size and stiffness class, the lean
+    # from the drag balance. Every number carries its evidence (video-shape, video-clock,
+    # physics-scaling, agent-prior, class-prior); Scene Graph links them on its next pass.
     max_assets: 8            # the most numerous assets first
     clips_per_request: 1     # seeds per requested clip; 2 shows the spread between clips
+    video_per_class: 2       # clips for this many assets of each class; the rest take a sibling's shape
+    check_clips: true        # the agent looks at frames of each kept clip and says what to trust
+    clock: false             # a pendulum drawn in frame to read the clip's time scale
     use_video: true          # false: fit from the agent's priors alone (no GPU)
     use_api: true            # false: class priors stand in for the agent
 
