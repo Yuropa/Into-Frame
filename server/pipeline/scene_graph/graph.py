@@ -21,7 +21,10 @@ SCHEMA_VERSION = 1
 # clip supplied: a hypothesis that is never graded against the photograph.
 # `unknown` marks a slot nothing has filled yet (value null): a question the graph asks,
 # such as a plant's stiffness before the physics rounds have read it from a clip.
-EVIDENCE = ("measured", "plan-visible", "fitted", "plan-inferred", "generated", "default", "unknown")
+# `agent-visible` is what a reviewing model saw in the photograph and the pipeline did not
+# record (an object never built, a relation geometry cannot show); `agent-review` is its
+# correction of something the pipeline did record.
+EVIDENCE = ("measured", "plan-visible", "fitted", "agent-visible", "plan-inferred", "agent-review", "generated", "default", "unknown")
 
 # Structural types: the closed set tools consume (§13). Kinds are open strings.
 NODE_TYPES = ("World", "Style", "Camera", "Light", "Medium", "Surface", "Mass", "Linear",
@@ -34,7 +37,9 @@ AFFORDANCES = ("walkable", "collides", "floats", "climbable", "boardable", "emit
 # The second row is read off the built geometry (built.py), each with its numbers in `data`.
 RELATIONS = ("on", "in", "beside", "behind", "bounded_by", "lines", "moored_to",
              "excluded_from", "along", "lit_by", "made_of",
-             "rests_on", "floats_in", "rooted_in", "attached_to", "part_of", "adjacent", "contains")
+             "rests_on", "floats_in", "rooted_in", "attached_to", "part_of", "adjacent", "contains",
+             # seen by the reviewing model (review.py), evidence `agent-visible`
+             "holds", "pulled_by", "grows_along", "leans_on")
 
 GRAPH_FILE = "scene_graph.json"
 LOG_FILE = "scene_graph.log.jsonl"

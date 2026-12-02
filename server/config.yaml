@@ -2865,6 +2865,28 @@ stages:
     # friction and collider from class priors, marked "default" until something measures them).
     # Reads the saved run, CPU only, a few seconds; a failure is a warning, never a failed run.
     sample_points: 5000   # points sampled per model for the page's turntable (0: none)
+    # A reviewing model reads the photograph against the graph (scene_graph/review.py): objects
+    # in the picture that were never built become nodes with status "unbuilt", wrong nodes are
+    # corrected or flagged, and what needs geometry goes to scene_graph_todo.json. "call": one
+    # paid call (about $0.04) when this graph has not been reviewed, cached by photograph and
+    # graph; "cached": never calls; "off": no review.
+    agent_review: call
+
+  - name: Dynamics Fit
+    stage: DynamicsFitStage
+    enabled: false
+    # Physical dynamics for the scene's assets, guided by generated video. Per distinct movable
+    # asset (Scene Graph/physical_properties.json): an agent says how it moves and which clips
+    # to generate ("this fir in a steady moderate breeze, 5 m/s"); each clip starts from a clean
+    # render of the asset alone; tracked points give sway frequency, amplitude and decay; a
+    # mass-spring skeleton (rooted things) or a floating / rigid body is fitted to them.
+    # Writes Dynamics Fit/dynamics.json. A generated clip is a plausible motion, not a
+    # measurement: every number records its source (video, agent, prior) and any bound that
+    # clipped it. Off by default: about 1.5 GPU minutes per clip and one agent call per asset.
+    max_assets: 8            # the most numerous assets first
+    clips_per_request: 1     # seeds per requested clip; 2 shows the spread between clips
+    use_video: true          # false: fit from the agent's priors alone (no GPU)
+    use_api: true            # false: class priors stand in for the agent
 
   - name: Report
     stage: ReportGenerationStage

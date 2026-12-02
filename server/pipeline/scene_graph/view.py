@@ -235,7 +235,8 @@ def _relative(v):
 
 
 def build_view(run_dir: Path, config_path: Path = DEFAULT_CONFIG, title: Optional[str] = None,
-               sample_points: int = physical.SAMPLE_POINTS, images: bool = True) -> dict:
+               sample_points: int = physical.SAMPLE_POINTS, images: bool = True,
+               agent_review: str = "cached", review_model: str = "", log=None) -> dict:
     """Everything the run holds about its scene, as one JSON-able document."""
     run_dir = Path(run_dir).resolve()
     run = _Run(run_dir, Path(config_path))
@@ -403,6 +404,23 @@ def build_view(run_dir: Path, config_path: Path = DEFAULT_CONFIG, title: Optiona
     except Exception as e:  # the page and the older graph survive a failure here
         run.warn(f"built objects not added ({type(e).__name__}: {e})")
 
+    # a tidy of what was built (one structure for one builder's meshes, plant parts, the
+    # grass asset, instance tables), then what a reviewing model sees in the photograph
+    # that the run never recorded: unbuilt objects, wrong nodes, relations between things
+    todo: dict = {}
+    try:
+        from pipeline.scene_graph import review as _review
+        _review.tidy(g, models, rows)
+        rv = _review.agent_review(run_dir, g, agent_review, review_model or _review.DEFAULT_MODEL, log) if agent_review != "off" else None
+        if rv:
+            dets = []
+            for d in detections:
+                if d.get("pbox") and d.get("pos") and d.get("in_photo") is not False:
+                    dets.append((d["pbox"], d["pos"]))
+            todo = _review.apply_review(g, rv, run, dets, (photo["w"], photo["h"]) if photo else (3, 2))
+    except Exception as e:
+        run.warn(f"graph review not applied ({type(e).__name__}: {e})")
+
     placed_by_source: dict[int, dict[str, int]] = {}
     for r in rows:
         if r[7] >= 0:
@@ -451,7 +469,7 @@ def build_view(run_dir: Path, config_path: Path = DEFAULT_CONFIG, title: Optiona
             "placements": {"cols": ["x", "z", "y", "yaw", "scale", "model", "flags", "source"], "rows": rows},
             "images": {"photo": photo, "panorama": pano, "map": ground_map},
             "camera": {"fov_deg": fov or tp.get("hfov_deg"), "position": [0.0, 0.0]},
-            "plan": ex.plan, "scene": globals_, "stages": list(run.saved_order), "warnings": list(run.warnings)})
+            "todo": todo, "plan": ex.plan, "scene": globals_, "stages": list(run.saved_order), "warnings": list(run.warnings)})
 
 
 def physical_table(view: dict) -> dict:

@@ -79,7 +79,9 @@ SCHEMA = {"type": "object", "required": ["objects", "relations", "dynamics", "sc
 KEEP = ("position", "distance_m", "height_m", "width_m", "size_m", "count", "count_placed", "instances", "instances_placed", "area_m2",
         "mean_height_m", "median_distance_m", "bearing_deg", "material", "body", "collider", "mass_kg", "density_kg_m3",
         "friction_static", "restitution", "volume_m3", "present", "plan_species", "terrain_kind", "slope_pct", "height_m",
-        "elevation_deg", "azimuth_deg", "haze_near_m", "place_name", "place_kind", "medium", "water_level_m", "flow", "speed", "wind")
+        "elevation_deg", "azimuth_deg", "haze_near_m", "place_name", "place_kind", "medium", "water_level_m", "flow", "speed", "wind",
+        # round 2: whether a node is built or only seen, how it moves, a part's share of its plant
+        "status", "moves", "part", "height_share", "mass_share")
 
 
 def find_graph(run: Path) -> Path:

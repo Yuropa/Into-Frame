@@ -10,6 +10,8 @@ and writes into its own folder:
                                detections, tables, and the raw documents (open it in a browser)
     scene_graph.json           the graph the page shows (nodes, attributes with evidence, relations)
     physical_properties.json   per model file: geometry, material, mass, friction, collider
+    scene_graph_todo.json      what a reviewing model saw that the run never built or got wrong
+                               (review.py): objects to build, sizes and types to fix
 
 The agent's working graph (<run>/scene_graph.json) is refreshed to the same graph, with
 the edits and notes in its log applied again on top. It runs on the CPU in a few seconds and never fails a run: anything
@@ -32,16 +34,23 @@ from pipeline.pipeline_stage import PipelineStage, PipelineStageConfiguration
 PAGE_FILE = "scene_graph.html"
 GRAPH_FILE = "scene_graph.json"
 PHYSICAL_FILE = "physical_properties.json"
+TODO_FILE = "scene_graph_todo.json"
 
 
 class SceneGraphConfiguration(PipelineStageConfiguration):
     def __init__(self, name: str, device, torch_dtype: Any, log: Logger, keys=None, seed: int = 0,
-                 sample_points: int = 5000, title: str = ""):
+                 sample_points: int = 5000, title: str = "", agent_review: str = "cached",
+                 review_model: str = "anthropic:claude-sonnet-5-5"):
         super().__init__(name, device, torch_dtype, log, keys, seed=seed)
         # Points sampled on each model's surface for the page's turntable (0: none).
         self.sample_points = int(sample_points)
         # Page title; empty: the sample photograph's name, else the run id.
         self.title = str(title or "")
+        # The reviewing model's reading of the photograph against the graph (review.py):
+        # "call" makes one paid call when this graph has not been reviewed, "cached" uses
+        # what is in cache/scene_graph_review and never calls, "off" skips it.
+        self.agent_review = str(agent_review or "cached")
+        self.review_model = str(review_model or "anthropic:claude-sonnet-5-5")
 
 
 class SceneGraphStage(PipelineStage):
@@ -70,11 +79,15 @@ class SceneGraphStage(PipelineStage):
         from pipeline.scene_graph import view
 
         t0 = time.time()
-        doc = view.build_view(run_dir, title=cfg.title or None, sample_points=cfg.sample_points)
+        doc = view.build_view(run_dir, title=cfg.title or None, sample_points=cfg.sample_points,
+                              agent_review=cfg.agent_review, review_model=cfg.review_model, log=self.log_info)
         page = view.render_html(doc)
         (self.output / PAGE_FILE).write_text(page, encoding="utf-8")
         (self.output / GRAPH_FILE).write_text(json.dumps(doc["graph"], indent=1), encoding="utf-8")
         (self.output / PHYSICAL_FILE).write_text(json.dumps(view.physical_table(doc), indent=1), encoding="utf-8")
+        if doc.get("todo"):
+            # what the review found that only geometry can settle: objects to build, sizes to fix
+            (self.output / TODO_FILE).write_text(json.dumps(doc["todo"], indent=1), encoding="utf-8")
 
         # The run's top-level scene_graph.json is the agent's working copy. It is kept in
         # step with this graph (a stale one beside a fresh page misleads); what agents wrote

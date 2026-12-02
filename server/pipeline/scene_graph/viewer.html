@@ -153,6 +153,9 @@ td img{width:28px;height:28px;object-fit:contain;display:block}
 .ev::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
 .ev.measured{color:var(--ev-measured)} .ev.plan-visible{color:var(--ev-plan-visible)} .ev.fitted{color:var(--ev-fitted)}
 .ev.plan-inferred{color:var(--ev-plan-inferred)} .ev.generated{color:var(--ev-generated)} .ev.default{color:var(--ev-default)} .ev.unknown{color:var(--warn);border-style:dashed}
+:root{--ev-agent-visible:var(--ev-plan-visible);--ev-agent-review:var(--ev-plan-inferred)}
+.ev.agent-visible{color:var(--ev-plan-visible);border-style:dotted} .ev.agent-review{color:var(--ev-plan-inferred);border-style:dotted}
+.itable{max-height:260px;overflow:auto;border:1px solid var(--line2);border-radius:4px} .itable table{font-size:11.5px} .itable th{cursor:default}
 button.ev{background:var(--raise)} button.ev[aria-pressed="false"]{opacity:.4}
 .link{border:0;background:none;padding:0;color:var(--accent);text-decoration:underline;text-underline-offset:2px;text-align:left;overflow-wrap:anywhere}
 .tags{display:flex;flex-wrap:wrap;gap:4px}
@@ -247,7 +250,7 @@ const V = JSON.parse(document.getElementById('view-data').textContent);
 const G = V.graph, NODES = G.nodes, RELS = G.relations, MODELS = V.models, DETS = V.detections, ROWS = V.placements.rows;
 const $ = (id) => document.getElementById(id);
 const SVGNS = 'http://www.w3.org/2000/svg';
-const EVIDENCE = ['measured', 'plan-visible', 'fitted', 'plan-inferred', 'generated', 'default', 'unknown'];
+const EVIDENCE = ['measured', 'plan-visible', 'fitted', 'agent-visible', 'plan-inferred', 'agent-review', 'generated', 'default', 'unknown'];
 const EV_NOTE = {measured: 'read from the photograph or the built scene', 'plan-visible': 'the Scene Plan saw it in the photograph',
   fitted: 'fitted against the photograph', 'plan-inferred': 'the Scene Plan inferred it', generated: 'made by a generator', 'default': 'a default or a class prior'};
 const TYPE_ORDER = ['World', 'Style', 'Camera', 'Light', 'Medium', 'Surface', 'Mass', 'Linear', 'Backdrop', 'Population', 'Thing', 'Asset'];
@@ -836,6 +839,7 @@ function renderData() {
   sec('Scene file, without its objects', 'What the client receives besides the placed objects: sky, light, fog, grass field, camera.', V.scene, false);
   sec('Inventory Review', 'The reviewer’s decisions on the detections.', V.review, false);
   sec('Accepted scene edits', 'Edits the fix loop kept, replayed on every rebuild.', V.edits, false);
+  if (V.todo && (V.todo.build || V.todo.fix)) sec('To build and to fix', 'What a reviewing model saw in the photograph that the run never built, and what it found wrong that only geometry can settle.', V.todo, false);
   sec('Stages run', '', V.stages, false);
   sec('The whole graph', 'Nodes and relations as saved.', {nodes: NODES, relations: RELS}, false);
 }
@@ -843,10 +847,19 @@ function renderData() {
 // ── detail ───────────────────────────────────────────────────────────────────────
 const sec = (title, ...kids) => h('div', {class: 'd-sec'}, title ? h('h3', {text: title}) : null, kids.flat());
 function kv(pairs) { const dl = h('dl', {class: 'kv'}); pairs.forEach(([k, v]) => { if (v === null || v === undefined || v === '') return; dl.append(h('dt', {text: k}), h('dd', null, v instanceof Node ? v : String(v))); }); return dl; }
+// A compact table an attribute carries (a population's instances): the first rows, scrollable.
+const isTable = (v) => v && typeof v === 'object' && Array.isArray(v.cols) && Array.isArray(v.rows);
+function instTable(v) {
+  const show = v.rows.slice(0, 400), ai = v.cols.indexOf('asset');
+  const tb = h('table', null, h('thead', null, h('tr', null, v.cols.map((c) => h('th', {text: c})))),
+    h('tbody', null, show.map((r) => h('tr', null, r.map((c, i) => h('td', {class: i === ai ? '' : 'r', text: i === ai && v.assets ? String(v.assets[c] || c).replace(/^asset_/, '') : String(c)}))))));
+  return h('div', null, h('div', {class: 'a-src', text: (v.total || v.rows.length) + ' instance(s)' + (v.rows.length < (v.total || 0) ? ', ' + v.rows.length + ' kept' : '') + (show.length < v.rows.length ? '; first ' + show.length + ' shown' : '')}),
+    h('div', {class: 'itable'}, tb));
+}
 function attrBlock(name, a) {
   const p = plain(a.value);
   return h('div', {class: 'attr'}, h('div', {class: 'a-top'}, h('span', {class: 'a-name', text: name}), evPill(a.evidence)),
-    p === null ? tree(a.value, undefined, false) : h('div', {class: 'a-val', text: p + (a.unit ? ' ' + a.unit : '')}),
+    p === null ? (isTable(a.value) ? instTable(a.value) : tree(a.value, undefined, false)) : h('div', {class: 'a-val', text: p + (a.unit ? ' ' + a.unit : '')}),
     (a.source || (a.confidence !== undefined && a.confidence !== 1)) ? h('div', {class: 'a-src', text: [a.source, a.confidence !== undefined && a.confidence !== 1 ? 'confidence ' + num(a.confidence, 2) : ''].filter(Boolean).join(' · ')}) : null);
 }
 function modelRow(m) { return h('div', {class: 'rel'}, link(m.key, {kind: 'model', id: m.key}), h('span', {class: 'muted', text: '×' + num(m.n) + (m.phys.mass_kg !== undefined && m.phys.mass_kg !== null ? ' · ' + mass(m.phys.mass_kg) : '')})); }
