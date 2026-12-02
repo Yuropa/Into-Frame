@@ -370,6 +370,24 @@ def fit_asset(asset: dict, photo, out_dir: Path, clips: Optional[ClipMaker], cac
         video["agent_check"] = dict(tempo=[c["tempo"] for c in checks], slowdown=[c["slowdown"] for c in checks], amplitude=[c["amplitude"] for c in checks],
                                     bends_where=[c["bends_where"] for c in checks], plausible=[c["plausible"] for c in checks])
     fit["video"] = video
+    # The levels beside the stem's mode (physics/plant.py): boughs and leaves. Their shape is
+    # the mesh's, their frequency a scaling of the stem's, their size a class prior that a
+    # kept clip may scale between a half and double (how much of its motion was the boughs'
+    # own, how hard its leaves fluttered). server/physics/bundle.py derives the same for the
+    # bundle; this is the record of it beside the fit.
+    try:
+        from physics import plant as plant_mod
+        prof = plant_mod.crown_profile(np.asarray(v, np.float64))
+        seen = {}
+        if steady:
+            seen = plant_mod.levels_from_clip(steady[0]["measure"].get("bands"), (video.get("shape") or {}).get("flutter_ratio"),
+                                              prof.get("crownBase", 0.35))
+        height = float(np.ptp(np.asarray(v)[:, 1]))
+        fit["levels"] = plant_mod.levels(height, asset["cls"], float(fit["freq_hz"]), prof, seen)
+        ev["crown"] = fit["levels"]["levelsEvidence"]["crown_amplitude"]
+        ev["flutter"] = fit["levels"]["levelsEvidence"]["flutter"]
+    except Exception as e:  # noqa: BLE001
+        notes.append(f"no crown levels ({type(e).__name__}: {e})")
     fit["prior"] = dict(freq_hz=round(f_rule, 3), agent_freq_hz=f_agent or None, damping_ratio=z_prior, stiffness_class=stiff)
     fit["instance_scaling"] = "an instance s x the reference size: frequency x s^-0.6, mass x s^3, drag area x s^2, bend k x s^4 (then rescaled to that frequency)"
     rec["skeleton"] = sk_mod.public(sk)

@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT / "server"))
 from physics.wind import WindParams, WindField, SwayResponse      # noqa: E402
 from physics.water import WaterParams, WaterField, FloatingBody   # noqa: E402
 from physics.skeleton import Skeleton                             # noqa: E402
+from physics import plant                                         # noqa: E402
 from physics import bundle as pb                                  # noqa: E402
 
 SITES = [ROOT / "scratch/phys/bundles", ROOT / "scratch/r6/final/site/viewer/scenes", ROOT / "docs/viewer/scenes"]
@@ -85,7 +86,7 @@ def main() -> int:
                     jacobi=wj["jacobi"], z_ref_m=wj["z_ref_m"], z0_m=wj["z0_m"], seed=wj["seed"])
     wind = WindField(wp, solid=g[0], drag=g[1], ground=g[2])
     slices = phys["sway"]["slices"]
-    sway = SwayResponse(wind, slices) if slices else None
+    sway = plant.PlantResponse(wind, slices) if slices else None
 
     water = None
     bodies = []
@@ -123,10 +124,13 @@ def main() -> int:
     picks.sort()
     step = max(1, len(picks) // 14)
     skels = []
+    crowns = []                                                # (slice, x, z, crown radius): a bough's end downwind of each
     for _, key, si, x, z in picks[::step][:14]:
         spec = phys["skeletons"].get(slices[si]["key"])
         if spec:
             skels.append((Skeleton(spec), si, x, z))
+        if (slices[si].get("crownAmpRad") or 0) > 0:
+            crowns.append((si, x, z, slices[si]))
 
     S = 512
     W, H = 2 * S + 12, S + 44
@@ -188,6 +192,17 @@ def main() -> int:
             cy = 44 + S - (z - wp.origin[1]) / wp.dx * px
             d.ellipse([cx - 2, cy - 2, cx + 2, cy + 2], fill=(255, 80, 60))
             d.line([cx, cy, cx + td[0] * 400, cy - td[1] * 400], fill=(255, 80, 60), width=2)
+        bough = []
+        for si, x, z, sl in crowns:
+            # a bough's end at the crown's edge, mid-crown: plant.vertex_offset, as the shader moves it
+            Ht, R, c0 = sl["heightM"], sl["crownRadiusM"], sl["crownBase"]
+            P = np.array([[x + R, (c0 + 0.6 * (1 - c0)) * Ht, z]])
+            o = plant.vertex_offset(sway, si, (x, 0.0, z), P, wind.t)
+            mv = o["crown"][0] + o["flutter"][0]
+            bough.append(float(np.hypot(*o["crown"][0])))
+            cx = (x - wp.origin[0]) / wp.dx * px
+            cy = 44 + S - (z - wp.origin[1]) / wp.dx * px
+            d.line([cx, cy, cx + mv[0] * 60, cy - mv[1] * 60], fill=(255, 215, 80), width=2)
         if water is not None:
             e = water.eta()
             rng = 0.15 if water.p.kind != "sea" else 0.4
@@ -205,14 +220,21 @@ def main() -> int:
                 d.polygon(pts, outline=(255, 220, 60))
             right = f"water height, +/-{rng:.2f} m ({water.p.kind}, {water.p.n}x{water.p.n} at {water.p.dx:.2f} m); yellow: floating bodies"
         elif sway is not None:
-            th = np.hypot(sway.theta[0, 0], sway.theta[0, 1])
-            top = max(4.0 * abs(slices[0]["ampRad"]), 1e-3)
+            # the crown response of the first kind that has one (the boughs' swing), else the trunk mode
+            ci = next((k for k, sl in enumerate(slices) if (sl.get("crownAmpRad") or 0) > 0), None)
+            if ci is not None:
+                th = np.hypot(sway.crown[ci, 0], sway.crown[ci, 1]) * slices[ci]["crownLenM"]
+                top = max(4.0 * slices[ci]["crownAmpRad"] * slices[ci]["crownLenM"] * (wp.speed_ms / slices[ci].get("crownWindMs", 5.0)) ** 2, 1e-3)
+                right = f"boughs of '{slices[ci]['key']}' ({slices[ci]['crownFreqHz']:.2f} Hz): their ends' swing, 0..{100 * top:.1f} cm"
+            else:
+                th = np.hypot(sway.theta[0, 0], sway.theta[0, 1])
+                top = max(4.0 * abs(slices[0]["ampRad"]) * (wp.speed_ms / slices[0]["windMs"]) ** 2, 1e-3)
+                right = f"sway response of '{slices[0]['key']}' ({slices[0]['freqHz']:.2f} Hz), 0..{top:.3f} rad"
             frame.paste(Image.fromarray(_up(_ramp(th / top, SEQ)[::-1], S)), (S + 12, 44))
-            right = f"sway response of '{slices[0]['key']}' ({slices[0]['freqHz']:.2f} Hz), 0..{top:.3f} rad"
         else:
             right = "no water and nothing that sways"
         d.text((6, 4), f"{slug}  t = {fi * dt_frame:5.1f} s   wind speed 0..{vmax:.1f} m/s at 10 m ({n}x{n} at {wp.dx:.2f} m); grey: solid, green: porous", fill=(235, 235, 235))
-        d.text((6, 22), "red: skeleton tips, their lean x400 px/rad", fill=(255, 120, 100))
+        d.text((6, 22), "red: trunk lean x400 px/rad   yellow: a bough's end, x60 px/m (crown + flutter)", fill=(255, 150, 100))
         d.text((S + 18, 22), right, fill=(235, 235, 235))
         for p in st.encode(av.VideoFrame.from_image(frame)):
             oc.mux(p)
@@ -223,6 +245,9 @@ def main() -> int:
                             "bodies": [{"y": round(float(b.y), 3), "pitch": round(float(b.pitch), 4), "roll": round(float(b.roll), 4)} for b, _ in bodies]})
             if tips:
                 row["tip_rad_max"] = round(float(max(np.hypot(*t[2]) for t in tips)), 4)
+            if bough:
+                row["bough_end_m_max"] = round(float(max(bough)), 4)
+                row["bough_end_m_mean"] = round(float(np.mean(bough)), 4)
             log["frames"].append(row)
     for p in st.encode():
         oc.mux(p)

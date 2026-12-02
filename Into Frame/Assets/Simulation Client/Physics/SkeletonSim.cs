@@ -109,6 +109,8 @@ public class SkeletonSim
     }
 
     /// <summary>skeleton.py substeps(): enough that the stiffest bend stays inside the explicit limit.</summary>
+    float _h = 1f / 240f;
+
     public int Substeps(float dt)
     {
         float wmax = 0f;
@@ -126,6 +128,7 @@ public class SkeletonSim
     {
         int n = Substeps(dt);
         float h = dt / n;
+        _h = h;
         for (int it = 0; it < n; it++)
         {
             for (int i = 0; i < _f.Length; i++) _f[i] = Vector3.zero;
@@ -175,6 +178,14 @@ public class SkeletonSim
             Vector3 r1 = p0[b] - p0[a], r2 = p0[c] - p0[b];
             Vector3 e1 = p[b] - p[a], e2 = p[c] - p[b];
             float l1 = e1.magnitude, l2 = e2.magnitude;
+            // skeleton.py _bend_forces: a bend no stiffer and no more damped than this substep
+            // can hold for the lighter of its two moving nodes (a light bough on a heavy stem),
+            // so a capped substep count cannot blow up.
+            float lm = m[bc[i]];
+            if (w[bb[i]] > 0f) lm = Mathf.Min(lm, m[bb[i]]);
+            float rest2 = Mathf.Max((p0[bc[i]] - p0[bb[i]]).sqrMagnitude, 1e-12f);
+            float kk = Mathf.Min(bk[i], lm * rest2 * 0.25f / (_h * _h));
+            float dd = Mathf.Min(bd[i], lm * rest2 * 0.5f / _h);
             if (l1 < 1e-9f || l2 < 1e-9f || r1.sqrMagnitude < 1e-18f || r2.sqrMagnitude < 1e-18f) continue;
             Vector3 d0 = Quaternion.FromToRotation(r1.normalized, e1 / l1) * r2.normalized;
             Vector3 d = e2 / l2;
@@ -184,10 +195,10 @@ public class SkeletonSim
             if (s > 1e-9f)
             {
                 float theta = Mathf.Atan2(s, Vector3.Dot(d, d0));
-                f = bk[i] * theta / l2 * Vector3.Cross(wv / s, d);
+                f = kk * theta / l2 * Vector3.Cross(wv / s, d);
             }
             Vector3 vrel = v[c] - v[b];
-            f -= bd[i] * (vrel - Vector3.Dot(vrel, d) * d) / (l2 * l2);
+            f -= dd * (vrel - Vector3.Dot(vrel, d) * d) / (l2 * l2);
             _f[c] += f;
             _f[b] -= f;
         }

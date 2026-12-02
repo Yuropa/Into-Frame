@@ -171,6 +171,11 @@ class WindField:
             return a[zi][:, xi]
 
         div = (nbe(u, 0, 1) - nbe(u, 0, -1) + nbe(v, 1, 0) - nbe(v, -1, 0)) / (2.0 * dx)
+        # A gust front is air arriving from aloft: in this horizontal slice it is a source,
+        # not a flow to be squeezed flat. Projecting to zero divergence removed four fifths
+        # of every gust; the flow is projected to the divergence of the gust pattern instead,
+        # so fronts cross the grid at full strength and obstacles still part the wind.
+        div = div - (nbe(tu, 0, 1) - nbe(tu, 0, -1) + nbe(tv, 1, 0) - nbe(tv, -1, 0)) / (2.0 * dx) * free
         bl = {(0, 1): nbe(blocked, 0, 1), (0, -1): nbe(blocked, 0, -1), (1, 0): nbe(blocked, 1, 0), (-1, 0): nbe(blocked, -1, 0)}
         pr = np.zeros((n, n), np.float32)
 

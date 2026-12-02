@@ -8,6 +8,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 from physics.wind import WindParams, WindField, log_profile          # noqa: E402
 from physics.water import WaterParams, WaterField, FloatingBody, G   # noqa: E402
 from physics.skeleton import Skeleton, chain, measure, prior_skeleton, modal_reduce  # noqa: E402
+from physics import plant                                           # noqa: E402
 
 
 def test_wind_stable_60s():
@@ -167,6 +168,120 @@ def test_prior_skeleton_matches_its_numbers():
     r = modal_reduce(spec)
     assert abs(r["heightM"] - 0.6) < 1e-6 and r["freqHz"] > 0
     return m
+
+def _tree_with_boughs(mass_kg=6000.0, height=15.0):
+    """A heavy stem chain with light lateral boughs on stiff bends: the case that blew up."""
+    spec = prior_skeleton("tree", height, 0.4, 0.002, wind_ms=5.0, mass_kg=mass_kg, segments=6)
+    nodes, bend, cda = spec["nodes"], spec["bend"], spec["drag"]["cdA"]
+    stem = [i for i, n in enumerate(nodes) if not n.get("fixed")]
+    kmax = max(b["k"] for b in bend)
+    for i in stem[2:]:
+        for sx in (-1.0, 1.0):
+            p = nodes[i]["p"]
+            nodes.append({"p": [p[0] + sx * 3.0, p[1] + 0.5, p[2]], "m": 2.0, "fixed": False})
+            j = len(nodes) - 1
+            spec["springs"].append({"a": i, "b": j, "k": 1e6, "c": 0.0})
+            bend.append({"a": i - 1, "b": i, "c": j, "k": kmax, "d": 0.1 * kmax})   # a 2 kg bough held as stiffly as the stem
+            cda.append(1.5)
+    return spec
+
+
+def test_bough_nodes_stay_stable_on_a_6t_tree():
+    """2 kg boughs held as stiffly as a 6 t stem want 400 substeps a frame; at 20 (a frame's
+    budget, as SkeletonSim.cs caps it) the bend bound has to hold them."""
+    spec = _tree_with_boughs()
+    s = Skeleton(spec)
+    assert s.substeps(1 / 60) > 100
+    dt = 1 / 60
+    rng = np.random.default_rng(0)
+    worst = 0.0
+    for k in range(int(20 / dt)):
+        gust = 5.0 * (1.0 + 0.6 * np.sin(0.7 * k * dt)) + rng.normal(0, 1.0)
+        s.step(dt, np.array([gust, 0.0, 0.3 * gust]), substeps=20)
+        worst = max(worst, float(np.abs(s.p - s.p0).max()))
+    assert np.isfinite(s.p).all()
+    assert worst < 3.0, worst                     # boughs move, nothing flies off
+    assert s.clamped > 0                          # and it was the bound that kept it so
+    return worst
+
+
+def _paris_tree_slices():
+    tr = dict(freqHz=0.45, dampingRatio=0.1, ampRad=0.0007, windMs=5.0, heightM=15.0)
+    tr.update(plant.levels(15.0, "tree", 0.45, {"crownBase": 0.35, "crownRadiusFrac": 0.3, "source": "mesh"}))
+    fl = dict(freqHz=2.0, dampingRatio=0.12, ampRad=0.047, windMs=2.5, heightM=0.34)
+    fl.update(plant.levels(0.34, "flower", 2.0))
+    return tr, fl
+
+
+def test_plant_levels_rules():
+    tr, fl = _paris_tree_slices()
+    # boughs answer faster than the stem, by sqrt(H / L) (Rodriguez et al. 2008)
+    assert abs(tr["crownFreqHz"] - 0.45 * np.sqrt(15.0 / tr["crownLenM"])) < 1e-3
+    assert tr["crownFreqHz"] > 1.2 * 0.45 and tr["flutterHz"] > tr["crownFreqHz"]
+    assert tr["crownAmpRad"] > 10 * tr["ampRad"]              # the crown moves far more than the trunk leans
+    assert fl["crownAmpRad"] == 0.0 and fl["crownLenM"] == 0.0  # a flower is its skeleton's first mode
+    # a clip scales the prior between a half and double, never beyond
+    bands = [dict(height_frac=h, disp_px_rms=d, points=100) for h, d in ((0.1, 0.0), (0.3, 5.0), (0.5, 5.5), (0.7, 10.4), (0.9, 4.5))]
+    c = plant.levels_from_clip(bands, flutter_ratio=7.0)
+    assert 0.5 <= c["crown_scale"] <= 2.0 and c["flutter_scale"] == 2.0
+    lv = plant.levels(15.0, "tree", 0.45, None, c)
+    assert abs(lv["crownAmpRad"] - plant.BOUGH_SWING * c["crown_scale"]) < 1e-4
+
+
+def test_plant_response_tree_at_5ms():
+    """A 15 m tree in 5 m/s with gusts: the trunk's tip moves about a centimetre, a bough's
+    end around ten, leaves a couple; all bounded over 60 s."""
+    tr, fl = _paris_tree_slices()
+    w = WindField(WindParams(n=64, size_m=100.0, origin=(-50, -50), speed_ms=5.0, gustiness=0.5))
+    r = plant.PlantResponse(w, [tr, fl])
+    pts = np.array([[0, 15, 0], [4.5, 10, 0], [0, 10, 4.5], [0.2, 2.0, 0.0]], float)
+    trunk, crown, flut, low = [], [], [], []
+    for k in range(int(60.0 / w.p.dt)):
+        w.step(); r.step()
+        if k * w.p.dt > 20.0:
+            o = plant.vertex_offset(r, 0, (0.0, 0.0, 0.0), pts, w.t)
+            trunk.append(np.hypot(*o["trunk"][0])); crown.append(np.hypot(*o["crown"][1]))
+            flut.append(np.hypot(*o["flutter"][1])); low.append(np.linalg.norm(o["offset"][3]))
+    assert np.isfinite(r.crown).all() and np.abs(r.crown).max() < 0.9
+    assert 0.003 < np.mean(trunk) < 0.05, np.mean(trunk)
+    assert 0.04 < np.mean(crown) < 0.4, np.mean(crown)
+    assert np.mean(crown) > 5 * np.mean(trunk)
+    assert 0.003 < np.max(flut) < 0.08, np.max(flut)
+    assert np.max(low) < 0.01                      # the bare trunk below the crown barely moves
+    return (float(np.mean(trunk)), float(np.max(trunk)), float(np.mean(crown)), float(np.max(crown)), float(np.max(flut)))
+
+
+def test_crown_gust_front_crosses_a_row():
+    """Two trees 30 m apart along the wind: the downwind crown answers a gust 30 m / U later."""
+    U = 5.0
+    tr, _ = _paris_tree_slices()
+    w = WindField(WindParams(n=64, size_m=128.0, origin=(-64, -64), dir=(1, 0), speed_ms=U, gustiness=0.6, turn_rad=0.0))
+    r = plant.PlantResponse(w, [tr])
+    w.run(10.0)
+    a, b = [], []
+    for _ in range(int(80.0 / w.p.dt)):
+        w.step(); r.step()
+        ax, az = r.sample_crown(0, -15.0, 0.0); bx, bz = r.sample_crown(0, 15.0, 0.0)
+        a.append(float(ax)); b.append(float(bx))
+    # the slow part of the swing (the gust), not the boughs' own ringing
+    k = int(2.0 / w.p.dt)
+    sm = lambda v: np.convolve(np.array(v) - np.mean(v), np.ones(k) / k, mode="valid")
+    a, b = sm(a), sm(b)
+    lags = np.arange(0, int(15.0 / w.p.dt))
+    cc = [float(np.dot(a[:len(a) - j], b[j:])) for j in lags]
+    lag_s = lags[int(np.argmax(cc))] * w.p.dt
+    assert abs(lag_s - 30.0 / U) < 1.5, lag_s
+    return lag_s
+
+
+def test_crown_profile_from_points():
+    rng = np.random.default_rng(1)
+    stem = np.stack([rng.normal(0, 0.1, 400), rng.uniform(0, 5, 400), rng.normal(0, 0.1, 400)], 1)
+    ang, rad = rng.uniform(0, 6.28, 4000), rng.uniform(0, 4.0, 4000)
+    crown = np.stack([rad * np.cos(ang), rng.uniform(5, 14, 4000), rad * np.sin(ang)], 1)
+    pr = plant.crown_profile(np.concatenate([stem, crown]))
+    assert 0.25 <= pr["crownBase"] <= 0.45, pr
+    assert 0.2 < pr["crownRadiusFrac"] < 0.32, pr
 
 
 if __name__ == "__main__":

@@ -87,6 +87,17 @@ def _rooted(n: Node, rec: dict, key: str) -> None:
             _set(n, k_out, shape[k_in], "video-shape")
     if video.get("cycles_to_half") is not None:
         _set(n, "dynamics.swings_to_half", video["cycles_to_half"], "video-shape", "swings")
+    # the levels beside the stem's mode: the boughs' own swing and the leaves' flutter
+    lv = fit.get("levels") or {}
+    if (lv.get("crownAmpRad") or 0) > 0:
+        lev = lv.get("levelsEvidence") or {}
+        cev = "video-shape" if str(lev.get("crown_amplitude", "")).startswith("video") else "class-prior"
+        _set(n, "dynamics.crown_frequency_hz", lv.get("crownFreqHz"), "physics-scaling", "Hz (the stem's x sqrt(height / bough length))")
+        _set(n, "dynamics.crown_swing_m_at_5ms", round(float(lv["crownAmpRad"]) * float(lv.get("crownLenM") or 0.0), 4), cev, "m at a bough's end in 5 m/s")
+        _set(n, "dynamics.crown_base", lv.get("crownBase"), "measured" if lev.get("crown_geometry") == "mesh" else "class-prior", "share of the height")
+    if lv.get("flutterAmpM"):
+        fev = "video-shape" if str((lv.get("levelsEvidence") or {}).get("flutter", "")).startswith("video") else "class-prior"
+        _set(n, "dynamics.leaf_flutter_m_at_5ms", lv.get("flutterAmpM"), fev, "m")
     if sk.get("mass_kg") is not None:
         _set(n, "dynamics.mass_kg", sk["mass_kg"], ev.get("mass_kg", agent_ev), "kg at the reference height")
     _set(n, "dynamics.drag_area_m2", float(sum((sk.get("drag") or {}).get("cdA") or [])), ev.get("drag_area", "class-prior"), "m2 (Cd x area, summed over the skeleton)")

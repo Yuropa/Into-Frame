@@ -311,8 +311,12 @@ cell (iz, ix) has its centre at `(x0 + (ix + 0.5) dx, z0 + (iz + 0.5) dx)`.
             "bodies": [{"mover": 1, "key": "<key>", "lengthM": 21.7, "beamM": 10.1, "massKg": 63130,
                         "heightM": 5.9, "dampingRatio": 0.35, "headingOffsetDeg": 0.0, "underway": true}]},     // or null
   "sway": {"slices": [{"key": "<kind or model key>", "freqHz": 0.5, "dampingRatio": 0.15,
-                       "ampRad": 0.03, "windMs": 2.4, "heightM": 13.4, "source": "prior" | "video"}],
-           "kinds": {"<kind key>": 0}, "models": {"<static key>": 0}, "gain": 1.0},
+                       "ampRad": 0.03, "windMs": 2.4, "heightM": 13.4, "source": "prior" | "video",
+                       "crownBase": 0.25, "crownRadiusM": 4.6, "crownLenM": 4.6, "crownFreqHz": 0.68,       // the boughs (0 / absent: none)
+                       "crownDampingRatio": 0.15, "crownAmpRad": 0.03, "crownWindMs": 5.0, "turbulence": 0.25,
+                       "flutterHz": 2.9, "flutterAmpM": 0.025, "class": "tree", "levelsEvidence": {...}}],
+           "kinds": {"<kind key>": 0}, "models": {"<static key>": 0}, "gain": 1.0,
+           "levels": ["trunk", "crown", "flutter"]},
   "skeletons": {"<slice key>": {skeleton}},
   "bodies": {"<key>": {"body": "static" | "rooted" | "floating" | "dynamic" | "kinematic" | "none",
                        "class": "tree", "material": "green wood", "massKg": 13400.0,
@@ -328,7 +332,9 @@ G, 0.1)` turned by `turn_rad gustiness T`, where G and T are three sine octaves 
 carried downwind at `speed_ms`, `phases` their phases and weights; per-step blend `1 -
 exp(-dt / tau)`, `edge_tau_s` in the outer `edge_cells` falling to `tau_s` inside), *Advect*
 (semi-Lagrangian, bilinear), *Obstacle* (`u /= 1 + dt drag |u|`, then `u *= 1 - solid`),
-*Project* (central-difference divergence, `jacobi` Jacobi sweeps with p = 0 beyond the grid and
+*Project* (central-difference divergence less the target's own divergence in free cells: a gust
+front is air arriving from aloft, a source in this slice, and projecting it to zero flattens every
+gust; then `jacobi` Jacobi sweeps with p = 0 beyond the grid and
 a solid neighbour (`solid > 0.5`) standing in as the cell itself, subtract the gradient, `u *= 1
 - solid`). `solid` is buildings, rock and ground that stands 3 m and more over its surroundings
 (0..1), `drag` the crowns of plants over 2 m (1/m), `ground` the ground's height (the water's
@@ -341,6 +347,35 @@ to 0.9; two substeps a wind step), the first bending mode of the slice's skeleto
 a model in `sway.models` bends by its cell's theta of that slice in place of the analytic `bend`
 of "instances.json": `off = theta x gain x f^2 x heightM`, the flutter term scaled by `|U| /
 speed_ms`. The grass takes `sway.kinds[manifest.grass.sway]`.
+
+**Levels** (`server/physics/plant.py`; `PhysicsCommon.hlsl` `IF_SwayField`). A tree's trunk
+leans a centimetre in 5 m/s while its boughs swing ten and its leaves never stop, so a slice with
+`crownAmpRad > 0` moves as three levels:
+
+- *trunk*: the oscillator above.
+- *crown*: a second oscillator per cell at `crownFreqHz` (the trunk's times `sqrt(heightM /
+  crownLenM)`: frequency goes as D / L^2 and diameter as L^(3/2), Rodriguez et al. 2008), damping
+  `crownDampingRatio`, driven by `crownAmpRad (|U| / crownWindMs)^2 U / |U|` with U turned and
+  scaled by frozen turbulence carried at the base wind: `U (1 + ti n1) + perp(U) 0.6 ti n2`, ti =
+  `turbulence`, n1 and n2 two sines each at 0.6 and 1.7 (0.68 and 1.9) times `crownFreqHz` in
+  `t - s / speed_ms` (s the distance along the wind), their phases bent across it (`plant.py
+  turbulence`). In the GPU's array texture the crown of slice i is layer `slices + i`.
+- *flutter*: per vertex, stateless: `flutterAmpM (|U| / 5)^1.5` (capped at |U|^1.5 = 35) at
+  `flutterHz`, across the wind, 0.4 along it and 0.5 up.
+
+A vertex h above the instance's origin and r from its vertical axis, f = h / heightM, rr = min(r
+/ crownRadiusM, 1), g = smoothstep(crownBase, crownBase + 0.3 (1 - crownBase), f):
+`off = trunk theta x f^2 x heightM + crown theta x g (0.3 + 0.7 rr) x crownLenM + flutter x g
+(0.25 + 0.75 rr)`, the crown's theta sampled `1.5 rr` cells out along the bough and `f -
+crownBase` cells downwind, so a crown does not move as one piece; y falls by `0.35 |crown off|
+rr`. `crownBase` and `crownRadiusM` are read from the model's own mesh (radius about the stem's
+axis per height slab); `crownAmpRad` is 3% of the bough's length at 5 m/s and `flutterAmpM` 2.5
+cm, a class prior that a clip of the plant may scale between a half and double
+(`levelsEvidence`). A slice without a crown (flowers, grass, saplings under 1.5 m) bends by its
+trunk mode alone and flutters by `flutterAmpM` x f^2.
+A slice with a crown drives both its oscillators with the wind `clamp(crownRadiusM / dx + 1, 1,
+4)` cells upwind of the cell (bilinear): the air arriving at the crown, not the air the grid's
+porous drag has already slowed inside it, the amplitudes being given for the open wind.
 
 **Skeleton** (`server/physics/skeleton.py`): `{"asset", "nodes": [{"p": [x, y, z] (model frame,
 m), "m": kg, "fixed": bool}], "springs": [{"a", "b", "k": N/m, "c": N s/m}], "bend": [{"a", "b",

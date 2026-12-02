@@ -25,8 +25,13 @@ import numpy as np
 from .wind import WindParams
 from .water import WaterParams
 from .skeleton import prior_skeleton, modal_reduce
+from . import plant
 
 MAX_SLICES = 16
+# A kind with no fit takes the scene's analytic sway as its lean in at least this much wind
+# (a gentle breeze, as the fitted kinds' clips ask for): a scene's own wind speed can be a
+# pattern speed under 1 m/s, in which nothing leans that far.
+PRIOR_REF_WIND = 2.5
 _CT = {5120: np.int8, 5121: np.uint8, 5122: np.int16, 5123: np.uint16, 5125: np.uint32, 5126: np.float32}
 _NC = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}
 
@@ -407,6 +412,33 @@ def build(bundle: Path, run: Path | None = None, wind_n: int = 128, wind_size_m:
     veg = motion.get("vegetation") or {}
     skeletons, slices, kinds, models = {}, [], {}, {}
 
+    profiles = {}
+
+    def plant_levels(name, r):
+        # The crown and flutter levels beside the trunk mode (plant.py): the crown's shape
+        # from the model's own mesh, its class from Dynamics Fit or the scene graph, and
+        # what a clip of it showed of its boughs and leaves.
+        key = name if name in model_glb else next((k for k, e in statics.items() if e.get("sway") == name and k in model_glb), None)
+        if key is not None and key not in profiles:
+            try:
+                lo, hi = model_bounds[key]
+                profiles[key] = plant.crown_profile(model_glb[key].surface_points(max(float(hi[1] - lo[1]) / 40.0, 1e-3), cap=60000))
+            except Exception as exc:  # noqa: BLE001
+                log(f"physics: crown profile of {key}: {type(exc).__name__}: {exc}")
+                profiles[key] = {}
+        dr = _lookup(dyn, name) or (_lookup(dyn, key) if key else None) or {}
+        cls = dr.get("cls") or (_lookup(props, name) or {}).get("class") or next((c for c in ("tree", "bush", "flower", "grass", "plant") if c in name.lower()), "")
+        clip = {}
+        kept = [c.get("measure") or {} for c in (dr.get("clips") or []) if not (c.get("measure") or {}).get("reject")]
+        kept = [m for m in kept if m.get("bands")]
+        if kept:
+            steady = kept[0]
+            clip = plant.levels_from_clip(steady.get("bands"), (((dr.get("fit") or {}).get("video") or {}).get("shape") or {}).get("flutter_ratio")
+                                          or (steady.get("shape") or {}).get("flutter_ratio"),
+                                          (profiles.get(key) or {}).get("crownBase", 0.35))
+        r.update(plant.levels(r["heightM"], cls, r["freqHz"], profiles.get(key), clip))
+        r["class"] = cls
+
     def add_slice(name, spec):
         if len(slices) >= MAX_SLICES:
             # the nearest in frequency stands in
@@ -414,6 +446,7 @@ def build(bundle: Path, run: Path | None = None, wind_n: int = 128, wind_size_m:
             return int(np.argmin([abs(s["freqHz"] - r["freqHz"]) for s in slices]))
         r = modal_reduce(spec)
         r["key"] = name
+        plant_levels(name, r)
         slices.append(r)
         skeletons[name] = spec
         return len(slices) - 1
@@ -422,7 +455,7 @@ def build(bundle: Path, run: Path | None = None, wind_n: int = 128, wind_size_m:
         spec = _lookup(fitted, kind)
         if spec is None:
             spec = prior_skeleton(kind, max(float(v.get("heightM", 1.0)), 0.05), max(float(v.get("frequencyHz", 0.5)), 0.05),
-                                  0.6 * float(v.get("amplitudeRad", 0.05)), wind_ms=wp.speed_ms)
+                                  0.6 * float(v.get("amplitudeRad", 0.05)), wind_ms=max(wp.speed_ms, PRIOR_REF_WIND))
         kinds[kind] = add_slice(kind, spec)
     for key, e in statics.items():
         if not e.get("sway"):
@@ -431,6 +464,9 @@ def build(bundle: Path, run: Path | None = None, wind_n: int = 128, wind_size_m:
         models[key] = add_slice(key, own) if own is not None else kinds.get(e["sway"], 0)
     n_fit = sum(1 for s in skeletons.values() if (s.get("fit") or {}).get("source") == "video")
     n_dyn = sum(1 for s in skeletons.values() if isinstance((s.get("fit") or {}).get("evidence"), dict))
+    n_crown = sum(1 for s in slices if s.get("crownAmpRad", 0) > 0)
+    n_clip = sum(1 for s in slices if s.get("clip"))
+    log(f"physics: {n_crown} of {len(slices)} slice(s) carry a crown level ({n_clip} scaled by a clip)")
     log(f"physics: {len(slices)} sway slice(s) for {len(models)} swaying model(s); {n_dyn} from Dynamics Fit "
         f"({n_fit} with a clip's shape or decay), the rest kind priors")
 
@@ -470,7 +506,7 @@ def build(bundle: Path, run: Path | None = None, wind_n: int = 128, wind_size_m:
             if bt.get("corrected"):
                 rigid[key]["bodyWas"] = bt.get("prior")
     out = {"version": 1, "frame": "GL", "wind": wind_json, "water": water_json,
-           "sway": {"slices": slices, "kinds": kinds, "models": models, "gain": 1.0},
+           "sway": {"slices": slices, "kinds": kinds, "models": models, "gain": 1.0, "levels": ["trunk", "crown", "flutter"]},
            "skeletons": skeletons, "bodies": rigid}
     (bundle / "physics.json").write_text(json.dumps(out, separators=(",", ":")))
     entry = {"file": "physics.json", "version": 1}

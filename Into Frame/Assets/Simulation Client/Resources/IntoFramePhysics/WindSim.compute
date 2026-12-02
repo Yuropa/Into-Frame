@@ -21,7 +21,7 @@
 #pragma kernel Clear
 
 #define IF_TAU 6.2831853
-#define MAX_SLICES 16
+#define MAX_SLICES 32
 
 Texture2D<float4>   _Static;        // r solid 0..1, g drag 1/m, b ground height, a per-step relax
 Texture2D<float4>   _VelIn;
@@ -30,7 +30,8 @@ Texture2D<float4>   _PressIn;
 RWTexture2D<float4> _PressOut;
 RWTexture2D<float4> _Scalar;        // divergence
 Texture2D<float4>   _ScalarIn;
-Texture2DArray<float4>   _SwayIn;   // per slice: xy lean (rad, GL x and z), zw its rate
+Texture2DArray<float4>   _SwayIn;   // per layer: xy lean (rad, GL x and z), zw its rate. Layers 0..S-1 are the kinds'
+                                    // trunk modes, S..2S-1 their crowns (server/physics/plant.py)
 RWTexture2DArray<float4> _SwayOut;
 
 int    _N;
@@ -42,6 +43,9 @@ float4 _Wind;                       // dir x, dir z (unit), speed m/s, gustiness
 float4 _Gust;                       // gust_scale_m, turn_rad
 float4 _Phases[3];                  // along, cross, turn, weight
 float4 _Slice[MAX_SLICES];          // w (rad/s), zeta, ampRad / windMs^2, max lean (rad)
+float4 _SliceB[MAX_SLICES];         // turbulence intensity (0: a trunk mode), the crown's own frequency (Hz),
+                                    // cells upwind the layer reads the wind (0: its own cell), 0
+float  _SwayTime;                   // the time of this substep
 float  _SwayDt;
 float  _Reset;
 
@@ -117,7 +121,14 @@ void Divergence(uint3 id : SV_DispatchThreadID)
     int2 p = id.xy;
     float ur = _VelIn[Clamp2(p + int2(1, 0))].x, ul = _VelIn[Clamp2(p - int2(1, 0))].x;
     float vu = _VelIn[Clamp2(p + int2(0, 1))].y, vd = _VelIn[Clamp2(p - int2(0, 1))].y;
-    _Scalar[id.xy] = float4((ur - ul + vu - vd) / (2.0 * _Dx), 0, 0, 0);
+    float div = (ur - ul + vu - vd) / (2.0 * _Dx);
+    // wind.py: project to the gust pattern's own divergence (a front is air arriving from
+    // aloft), not to zero, which would flatten every gust. Neighbours clamped as above.
+    float2 xr = _Origin.xy + (float2(Clamp2(p + int2(1, 0))) + 0.5) * _Dx, xl = _Origin.xy + (float2(Clamp2(p - int2(1, 0))) + 0.5) * _Dx;
+    float2 zu = _Origin.xy + (float2(Clamp2(p + int2(0, 1))) + 0.5) * _Dx, zd = _Origin.xy + (float2(Clamp2(p - int2(0, 1))) + 0.5) * _Dx;
+    float tdiv = (Target(xr, _Time).x - Target(xl, _Time).x + Target(zu, _Time).y - Target(zd, _Time).y) / (2.0 * _Dx);
+    div -= tdiv * (1.0 - _Static[p].r);
+    _Scalar[id.xy] = float4(div, 0, 0, 0);
 }
 
 // a neighbour's pressure: 0 beyond the grid, the cell's own where the neighbour is solid
@@ -151,15 +162,42 @@ void Project(uint3 id : SV_DispatchThreadID)
     _VelOut[p] = float4(u, length(u), 0.0);
 }
 
-// The sway response (wind.py SwayResponse.step): one damped oscillator per cell and slice,
-// one substep per dispatch. Dispatch with z = the number of slices.
+// plant.py turbulence(): frozen turbulence carried by the base wind, two bands either side
+// of the crown's own frequency, along (x) and across (y) the wind. -1 .. 1 each.
+float2 Turbulence(float2 xz, float t, float fc)
+{
+    float2 d = _Wind.xy;
+    float U = max(_Wind.z, 0.5);
+    float s = dot(xz, d);
+    float c = -xz.x * d.y + xz.y * d.x;
+    float tau = t - s / U;
+    float n1 = 0.6 * sin(IF_TAU * 0.6 * fc * tau + 1.7 * sin(0.11 * c)) + 0.4 * sin(IF_TAU * 1.7 * fc * tau + 2.3 * sin(0.07 * c + 1.0));
+    float n2 = 0.6 * sin(IF_TAU * 0.68 * fc * tau + 1.3 + 1.9 * sin(0.13 * c)) + 0.4 * sin(IF_TAU * 1.9 * fc * tau + 4.1 + 2.1 * sin(0.09 * c));
+    return float2(n1, n2);
+}
+
+// The sway response (wind.py SwayResponse.step and plant.py PlantResponse.step): one damped
+// oscillator per cell and layer, one substep per dispatch. Dispatch with z = the number of
+// layers (twice the slices: each kind's trunk mode, then each kind's crown). A crown is also
+// driven by the turbulence of the wind it stands in.
 [numthreads(8, 8, 1)]
 void Sway(uint3 id : SV_DispatchThreadID)
 {
     float4 sl = _Slice[id.z];
-    float2 u = _VelIn[id.xy].xy;
+    float4 sb = _SliceB[id.z];
+    // A crowned plant reads the air arriving at its crown, sb.z cells upwind, not the air its
+    // own leaves have slowed (plant.py upwind_cells).
+    float2 u = sb.z > 0.0 ? Bilinear(_VelIn, float2(id.xy) - _Wind.xy * sb.z) : _VelIn[id.xy].xy;
     float sp = length(u);
-    float2 tgt = clamp(sl.z * sp * u, -sl.w, sl.w);
+    float2 drive = u;
+    if (sb.x > 0.0)
+    {
+        float2 xz = _Origin.xy + (float2(id.xy) + 0.5) * _Dx;
+        float2 n = Turbulence(xz, _SwayTime, sb.y);
+        drive = float2(u.x * (1.0 + sb.x * n.x) - u.y * 0.6 * sb.x * n.y,
+                       u.y * (1.0 + sb.x * n.x) + u.x * 0.6 * sb.x * n.y);
+    }
+    float2 tgt = clamp(sl.z * sp * drive, -sl.w, sl.w);
     float4 s = _SwayIn[id];
     float2 acc = sl.x * sl.x * (tgt - s.xy) - 2.0 * sl.y * sl.x * s.zw;
     float2 rate = s.zw + _SwayDt * acc;

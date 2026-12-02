@@ -83,6 +83,8 @@ class Skeleton:
         self.g = gravity
         self.t = 0.0
         self._lam = np.zeros(len(self.springs))
+        self._h = 1.0 / 240.0
+        self.clamped = 0              # bend evaluations held to the substep's limit
 
     # ── forces ────────────────────────────────────────────────────────────────
     def _bend_forces(self, F):
@@ -95,6 +97,15 @@ class Skeleton:
             l1, l2 = np.linalg.norm(e1), np.linalg.norm(e2)
             if l1 < 1e-9 or l2 < 1e-9:
                 continue
+            # No stiffer and no more damped than this substep can hold for the lighter of the
+            # bend's two moving nodes (a light bough on a heavy stem): with the substep count
+            # capped, an explicit bend beyond h w = 1/2 is what blew up a 6 t tree's boughs.
+            lm = self.m[c] if self.fixed[b] else min(self.m[c], self.m[b])
+            rest2 = max(float(np.dot(r2, r2)), 1e-12)
+            k_lim, d_lim = lm * rest2 * 0.25 / (self._h * self._h), lm * rest2 * 0.5 / self._h
+            if k > k_lim or cd > d_lim:
+                self.clamped += 1
+                k, cd = min(k, k_lim), min(cd, d_lim)
             R = _rotation_between(r1 / np.linalg.norm(r1), e1 / l1)
             d0 = R @ (r2 / np.linalg.norm(r2))
             d = e2 / l2
@@ -113,6 +124,7 @@ class Skeleton:
         """wind: None, a 3-vector, an (n, 3) array, or a callable p (n, 3) -> (n, 3)."""
         n = substeps or self.substeps(dt)
         h = dt / n
+        self._h = h
         for _ in range(n):
             F = np.zeros_like(self.p)
             F[:, 1] -= self.m * self.g

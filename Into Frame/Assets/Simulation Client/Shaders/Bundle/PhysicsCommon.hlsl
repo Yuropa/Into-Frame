@@ -7,15 +7,28 @@
 #define INTOFRAME_PHYSICS_COMMON
 
 TEXTURE2D(_IF_WindTex);        SAMPLER(sampler_IF_WindTex);     // xy: wind at 10 m (GL x, z), z: speed
-TEXTURE2D_ARRAY(_IF_SwayTex);  SAMPLER(sampler_IF_SwayTex);     // slice per kind: xy lean (rad, GL x, z)
+TEXTURE2D_ARRAY(_IF_SwayTex);  SAMPLER(sampler_IF_SwayTex);     // xy lean (rad, GL x, z). Layer s: the trunk mode of
+                                                                // slice s; layer slices + s: its crown (the boughs)
 TEXTURE2D(_IF_WaterTex);       SAMPLER(sampler_IF_WaterTex);    // r: surface over rest (m), g: depth, a: wet
 float4 _IF_WindRect;           // x0, z0 (GL), 1 / size, on
 float4 _IF_WaterRect;          // x0, z0 (GL), 1 / size, on
-float4 _IF_PhysSway;           // lean gain, base wind speed (m/s), slices, 0
+float4 _IF_PhysSway;           // lean gain, base wind speed (m/s), slices, crown gain
+float4 _IF_SliceCrown[16];     // per slice: crown base (share of height), crown radius (m), flutter m per (m/s)^1.5, flutter Hz
+float4 _IF_SliceCrownB[16];    // per slice: bough length (m), has a crown, has its own flutter, flutter gain
+float  _IF_WindTexel;         // 1 / the wind grid's cells across
 float  _IF_WaterGain;          // how much of the simulated height moves the mesh
 
+float IF_Hash2(float2 p, float2 k, float m) { return frac(sin(dot(p, k)) * m); }
+
 // The sway of FORMAT "instances.json" with the analytic gust and oscillator replaced by the
-// response field: the lean (radians, along GL x and z) of this kind in the instance's cell.
+// response field, as three levels (server/physics/plant.py vertex_offset is this function):
+//   trunk    the lean (radians, along GL x and z) of this kind in the instance's cell;
+//   crown    the boughs' own swing, from the kind's crown layer, sampled a little way out
+//            along the bough and up the crown so that a crown does not move as one piece
+//            and a gust is seen passing through it;
+//   flutter  leaves, per vertex, as hard as the wind there blows.
+// A vertex belongs to the crown by its height over the crown's base and its distance from
+// the stem's axis (the instance's origin), which holds for meshes and for flat cards alike.
 // sway = (amplitudeRad, frequencyHz, heightM, gustiness) as IF_Sway takes it; slice < 0, the
 // field off, or an instance outside the grid: IF_Sway itself.
 float3 IF_SwayField(float3 worldPos, float3 originWS, float3 localPos, float4 sway, float slice)
@@ -30,19 +43,56 @@ float3 IF_SwayField(float3 worldPos, float3 originWS, float3 localPos, float4 sw
     float h = max(w.y - b.y, 0.0);
     float tall = max(sway.z, 0.05);
     float f = clamp(h / tall, 0.0, 1.5);
+    int si = (int)clamp(slice + 0.5, 0.0, 15.0);
+    float4 ca = _IF_SliceCrown[si];
+    float4 cb = _IF_SliceCrownB[si];
     float2 lean = SAMPLE_TEXTURE2D_ARRAY_LOD(_IF_SwayTex, sampler_IF_SwayTex, uv, slice, 0).xy * _IF_PhysSway.x;
     float3 wind = SAMPLE_TEXTURE2D_LOD(_IF_WindTex, sampler_IF_WindTex, uv, 0).xyz;
-    // neighbours in one cell are not one plant: each answers a little more or less
-    float own = 0.8 + 0.4 * frac(sin(dot(b.xz, float2(12.9898, 78.233))) * 43758.5453);
-    float2 off = lean * own * f * f * tall;
-    // Leaves flutter across the wind as in IF_Sway, as hard as the wind there blows.
-    float gust = clamp(wind.z / max(_IF_PhysSway.y, 0.1), 0.0, 3.0);
     float2 wd = wind.z > 1e-4 ? wind.xy / wind.z : _IF_Wind.xy;
-    float lp = frac(sin(dot(lp3.xz + lp3.yy, float2(41.3, 289.1))) * 9871.0) * IF_TAU;
-    float fl = sin(IF_TAU * sway.y * 3.1 * t + lp) * (0.6 + 0.4 * sin(IF_TAU * sway.y * 0.7 * t + lp * 1.7));
-    off += float2(-wd.y, wd.x) * sway.x * 0.22 * fl * gust * f * f * tall;
+    // neighbours in one cell are not one plant: each answers a little more or less
+    float own = 0.8 + 0.4 * IF_Hash2(b.xz, float2(12.9898, 78.233), 43758.5453);
+    float2 trunk = lean * own * f * f * tall;
+    float2 off = trunk;
+    float drop = 0.0;
+    float2 rxz = w.xz - b.xz;
+    float r = length(rxz);
+    float rr = saturate(r / max(ca.y, 0.02));
+    float wl = f * f;
+    if (cb.y > 0.5)
+    {
+        float c0 = ca.x;
+        float g = smoothstep(c0, c0 + 0.3 * (1.0 - c0), f);
+        float cell = _IF_WindTexel;                         // one wind cell, in uv
+        float2 uvc = uv + (rxz / max(r, 1e-4) * rr * 1.5 + wd * (f - c0)) * cell;
+        float2 cl = SAMPLE_TEXTURE2D_ARRAY_LOD(_IF_SwayTex, sampler_IF_SwayTex, uvc, slice + _IF_PhysSway.z, 0).xy * _IF_PhysSway.w;
+        float own2 = 0.75 + 0.5 * IF_Hash2(b.zx, float2(12.9898, 78.233), 43758.5453);
+        float wb = g * (0.3 + 0.7 * rr);
+        float2 crown = cl * own2 * wb * cb.x;
+        off += crown;
+        drop = 0.35 * length(crown) * rr;
+        wl = g * (0.25 + 0.75 * rr);
+    }
+    float bob = 0.0;
+    if (cb.z > 0.5)
+    {
+        // Leaves and twigs: amplitude in metres, growing as the wind's speed to the 3/2.
+        float a = ca.z * min(pow(max(wind.z, 0.0), 1.5), 35.0) * wl * cb.w * _IF_PhysSway.x;
+        float lp = IF_Hash2(rxz + (w.y - b.y), float2(41.3, 289.1), 9871.0) * IF_TAU;
+        float fl1 = sin(IF_TAU * ca.w * t + lp) * (0.6 + 0.4 * sin(IF_TAU * ca.w * 0.23 * t + 1.7 * lp));
+        float fl2 = sin(IF_TAU * ca.w * 1.31 * t + 2.1 * lp);
+        off += float2(-wd.y, wd.x) * a * fl1 + wd * 0.4 * a * fl2;
+        bob = 0.5 * a * fl2;
+    }
+    else
+    {
+        // A bundle written before the levels: the flutter of IF_Sway, as hard as the wind blows.
+        float gust = clamp(wind.z / max(_IF_PhysSway.y, 0.1), 0.0, 3.0);
+        float lp = frac(sin(dot(lp3.xz + lp3.yy, float2(41.3, 289.1))) * 9871.0) * IF_TAU;
+        float fl = sin(IF_TAU * sway.y * 3.1 * t + lp) * (0.6 + 0.4 * sin(IF_TAU * sway.y * 0.7 * t + lp * 1.7));
+        off += float2(-wd.y, wd.x) * sway.x * 0.22 * fl * gust * f * f * tall;
+    }
     w.xz += off;
-    w.y -= 0.5 * dot(off, off) / max(h, 0.1);
+    w.y += bob - drop - 0.5 * dot(trunk, trunk) / max(h, 0.1);
     return IF_FromGL(w);
 }
 

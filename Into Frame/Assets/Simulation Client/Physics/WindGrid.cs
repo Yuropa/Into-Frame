@@ -46,7 +46,9 @@ public class WindGrid : MonoBehaviour
     float _sizeM, _dx, _dt, _speed, _gustiness, _gustScaleM, _turn, _zRef, _z0, _profileMax, _jsonGain = 1f;
     Vector2 _origin, _dir;
     readonly Vector4[] _phases = new Vector4[3];
-    readonly Vector4[] _slices = new Vector4[16];
+    // Layers of the sway texture: 0..S-1 each kind's trunk mode, S..2S-1 its crown (plant.py).
+    readonly Vector4[] _slices = new Vector4[32], _slicesB = new Vector4[32];
+    readonly Vector4[] _crownA = new Vector4[16], _crownB = new Vector4[16];
     readonly float[] _sliceAmp = new float[16], _sliceWind = new float[16];
     ComputeShader _cs;
     int _kForce, _kAdvect, _kDiv, _kJacobi, _kProject, _kSway, _kClear;
@@ -58,7 +60,14 @@ public class WindGrid : MonoBehaviour
     Transform _root;
 
     static readonly int IdWindTex = Shader.PropertyToID("_IF_WindTex"), IdSwayTex = Shader.PropertyToID("_IF_SwayTex"),
-        IdWindRect = Shader.PropertyToID("_IF_WindRect"), IdPhysSway = Shader.PropertyToID("_IF_PhysSway");
+        IdWindRect = Shader.PropertyToID("_IF_WindRect"), IdPhysSway = Shader.PropertyToID("_IF_PhysSway"),
+        IdCrownA = Shader.PropertyToID("_IF_SliceCrown"), IdCrownB = Shader.PropertyToID("_IF_SliceCrownB"),
+        IdWindTexel = Shader.PropertyToID("_IF_WindTexel");
+
+    [Tooltip("Multiplies how far the boughs (the crown level) swing. 1 is the physical estimate, which is subtle below 5 m/s.")]
+    [Range(0f, 8f)] public float crownGain = 1f;
+    [Tooltip("Multiplies the leaves' flutter.")]
+    [Range(0f, 8f)] public float flutterGain = 1f;
 
     /// <summary>wind: physics.json's "wind"; slices: its sway.slices; bin: the grid file's bytes.</summary>
     public bool Init(object wind, List<object> slices, float jsonGain, byte[] bin, Transform root)
@@ -127,6 +136,27 @@ public class WindGrid : MonoBehaviour
             _slices[i] = new Vector4(2f * Mathf.PI * Mathf.Max(BundleJson.F(slices[i], "freqHz", 0.5f), 0.01f),
                                      Mathf.Clamp(BundleJson.F(slices[i], "dampingRatio", 0.15f), 0.02f, 1.5f),
                                      _sliceAmp[i] / (_sliceWind[i] * _sliceWind[i]), 0.9f);
+            // The crown level of this kind (absent in a bundle written before it: all zero,
+            // and the shader keeps the single-mode sway).
+            float cHz = BundleJson.F(slices[i], "crownFreqHz", 0f), cAmp = BundleJson.F(slices[i], "crownAmpRad", 0f);
+            float cWind = Mathf.Max(BundleJson.F(slices[i], "crownWindMs", 5f), 0.1f);
+            float cLen = BundleJson.F(slices[i], "crownLenM", 0f);
+            bool crown = cHz > 0f && cAmp > 0f && cLen > 0f;
+            int j = _sliceCount + i;
+            _slices[j] = crown
+                ? new Vector4(2f * Mathf.PI * cHz, Mathf.Clamp(BundleJson.F(slices[i], "crownDampingRatio", 0.15f), 0.02f, 1.5f),
+                              cAmp / (cWind * cWind), 0.9f)
+                : new Vector4(1f, 1f, 0f, 0f);
+            // plant.py upwind_cells: a crowned plant reads the wind a crown's radius and a cell upwind
+            float up = crown ? Mathf.Clamp(Mathf.Max(BundleJson.F(slices[i], "crownRadiusM", 0f), 0f) / Mathf.Max(_dx, 1e-3f) + 1f, 1f, 4f) : 0f;
+            _slicesB[i] = new Vector4(0f, 0f, up, 0f);
+            _slicesB[j] = crown ? new Vector4(Mathf.Clamp(BundleJson.F(slices[i], "turbulence", 0.25f), 0.01f, 0.6f), cHz, up, 0f) : Vector4.zero;
+            float fAmp = BundleJson.F(slices[i], "flutterAmpM", 0f);
+            // flutter per (m/s)^1.5: its amplitude is given at 5 m/s (plant.py REF_WIND)
+            _crownA[i] = new Vector4(Mathf.Clamp01(BundleJson.F(slices[i], "crownBase", 0.5f)),
+                                     Mathf.Max(BundleJson.F(slices[i], "crownRadiusM", 0.25f), 0.02f),
+                                     fAmp / Mathf.Pow(5f, 1.5f), Mathf.Max(BundleJson.F(slices[i], "flutterHz", 3f), 0.1f));
+            _crownB[i] = new Vector4(crown ? cLen : 0f, crown ? 1f : 0f, fAmp > 0f ? 1f : 0f, 0f);
         }
 
         _cs = SystemInfo.supportsComputeShaders ? Resources.Load<ComputeShader>("IntoFramePhysics/WindSim") : null;
@@ -143,7 +173,7 @@ public class WindGrid : MonoBehaviour
         _velA = MakeRT(_n, "wind velocity A"); _velB = MakeRT(_n, "wind velocity B");
         _pressA = MakeRT(_n, "wind pressure A", 0, FilterMode.Point); _pressB = MakeRT(_n, "wind pressure B", 0, FilterMode.Point);
         _div = MakeRT(_n, "wind divergence", 0, FilterMode.Point);
-        if (_sliceCount > 0) { _swayA = MakeRT(_n, "sway A", _sliceCount); _swayB = MakeRT(_n, "sway B", _sliceCount); }
+        if (_sliceCount > 0) { _swayA = MakeRT(_n, "sway A", 2 * _sliceCount); _swayB = MakeRT(_n, "sway B", 2 * _sliceCount); }
         _cpuVel = null;
         _reset = true;
         _time = 0f; _acc = 0f;
@@ -176,7 +206,15 @@ public class WindGrid : MonoBehaviour
         if (_root == null) return;
         bool on = simulate && Ready;
         Shader.SetGlobalVector(IdWindRect, new Vector4(_origin.x, _origin.y, 1f / _sizeM, on ? 1f : 0f));
-        Shader.SetGlobalVector(IdPhysSway, new Vector4(swayGain * _jsonGain, Mathf.Max(BaseSpeed, 0.1f), _sliceCount, 0f));
+        // z: the number of slices, which is also the layer offset of a slice's crown; w: the crown's gain
+        Shader.SetGlobalVector(IdPhysSway, new Vector4(swayGain * _jsonGain, Mathf.Max(BaseSpeed, 0.1f), _sliceCount, crownGain * _jsonGain));
+        Shader.SetGlobalFloat(IdWindTexel, 1f / Mathf.Max(_n, 1));
+        if (_sliceCount > 0)
+        {
+            for (int i = 0; i < 16; i++) _crownB[i].w = flutterGain;
+            Shader.SetGlobalVectorArray(IdCrownA, _crownA);
+            Shader.SetGlobalVectorArray(IdCrownB, _crownB);
+        }
         if (!on) { _time += Time.deltaTime; return; }
         _acc = Mathf.Min(_acc + Time.deltaTime, 4f * _dt);       // at most four wind steps a frame
         while (_acc >= _dt) { StepOnce(); _acc -= _dt; }
@@ -216,6 +254,7 @@ public class WindGrid : MonoBehaviour
         _cs.Dispatch(_kForce, g, g, 1);
         _cs.SetTexture(_kAdvect, "_Static", _static); _cs.SetTexture(_kAdvect, "_VelIn", _velB); _cs.SetTexture(_kAdvect, "_VelOut", _velA);
         _cs.Dispatch(_kAdvect, g, g, 1);
+        _cs.SetTexture(_kDiv, "_Static", _static);       // the gust pattern's divergence is left in free cells only
         _cs.SetTexture(_kDiv, "_VelIn", _velA); _cs.SetTexture(_kDiv, "_Scalar", _div);
         _cs.Dispatch(_kDiv, g, g, 1);
         _cs.SetTexture(_kClear, "_PressOut", _pressA);
@@ -238,11 +277,13 @@ public class WindGrid : MonoBehaviour
             const int sub = 2;
             _cs.SetFloat("_SwayDt", _dt / sub);
             _cs.SetVectorArray("_Slice", _slices);
+            _cs.SetVectorArray("_SliceB", _slicesB);
             _cs.SetTexture(_kSway, "_VelIn", _velA);
             for (int i = 0; i < sub; i++)
             {
+                _cs.SetFloat("_SwayTime", _time + i * _dt / sub);
                 _cs.SetTexture(_kSway, "_SwayIn", _swayA); _cs.SetTexture(_kSway, "_SwayOut", _swayB);
-                _cs.Dispatch(_kSway, g, g, _sliceCount);
+                _cs.Dispatch(_kSway, g, g, 2 * _sliceCount);
                 (_swayA, _swayB) = (_swayB, _swayA);
             }
         }
