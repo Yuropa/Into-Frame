@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+"""The improvement loop over one cached scene: review, build, judge, keep or roll back.
+
+    scripts/scene-loop.py "Paris" [--iterations 2] [--deadline 07:15] [--from auto]
+        [--site scratch/r6/final/site] [--port 8870] [--near-model-m 120] [--dry-run]
+
+One iteration:
+  a. Scene Graph is replayed, so its review (pipeline/scene_graph/review.py) rewrites the
+     to-do: what the photograph shows and the run never built, and what is built wrong.
+  b. The ring judge (scripts/ring-judge.py) looks all round the scene in the web viewer; a
+     second call turns its defects into to-do fixes where Graph Build has a mechanism
+     (a population or treeline the picture does not have, a wrong size, a wrong distance).
+     Defects with no mechanism are kept in the history for a person to read.
+  c. The cheapest rerun stage that covers the pending actions is chosen: Graph Build for
+     cards and overrides; Inventory Review when a single thing the object path can model
+     stands nearer than --near-model-m or moves (a boat, a cart), so it becomes a 3D model
+     and not a card. --from names a stage outright; a near thing that wants a model is then
+     held back rather than stood up as a flat card beside the viewer.
+  d. The run is rebuilt from that stage (scripts/hybrid-run.sh) under the GPU lock, with a
+     memory watchdog. The state before is kept as a transient snapshot.
+  e. The scene is exported to the site and judged by both judges (ring, coverage).
+  f. Kept when the ring score is not lower by more than --ring-drop (0.4, the spread of two
+     rebuilds) and coverage by more than --coverage-drop (0.5). Otherwise the snapshot and
+     the site bundle are put back and the iteration's actions are listed as rejected, so
+     the next iteration does not try them again.
+  g. scratch/loop/<slug>/history.json records it. The loop stops when nothing new is
+     pending, the deadline leaves no room, or two iterations in a row were rejected.
+
+The loop changes nothing but the to-do: it is the scene graph that drives the build.
+"""
+import argparse
+import datetime as dt
+import hashlib
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "server"))
+PY = sys.executable
+MODEL = "claude-sonnet-5-5"
+EST_MIN = {"Graph Build": 34, "Inventory Review": 110}      # rebuild + export + both judges, measured
+TMP_TAG = "looppre"
+ENV = dict(os.environ, HF_HUB_OFFLINE="1")
+CPU = dict(ENV, CUDA_VISIBLE_DEVICES="")
+
+
+def say(msg: str, log: Path) -> None:
+    line = f"{time.strftime('%H:%M:%S')} {msg}"
+    print(line, flush=True)
+    with open(log, "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
+def run_dir(scene: str) -> Path:
+    photo = ROOT / "server" / "samples" / f"{scene}.jpg"
+    return ROOT / "output" / str(uuid.UUID(bytes=hashlib.md5(photo.read_bytes()).digest()))
+
+
+def sh(cmd, env=ENV, out: Path = None, timeout=None) -> int:
+    with open(out, "a") if out else open(os.devnull, "w") as f:
+        return subprocess.run(cmd, cwd=ROOT, env=env, stdout=f, stderr=subprocess.STDOUT, timeout=timeout).returncode
+
+
+def load(path: Path, default=None):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return default
+
+
+def counts_3d(site: Path, slug: str) -> dict:
+    """Objects in the exported bundle outside terrain, water, backdrops and built pieces."""
+    inst = load(site / "viewer" / "scenes" / slug / "instances.json", {}) or {}
+    c = {"models_3d": 0, "placed_3d": 0, "models_flat": 0, "placed_flat": 0, "movers": len(inst.get("movers") or [])}
+    for k, m in (inst.get("static") or {}).items():
+        if k.startswith(("terrain", "water", "urban_", "structure_")) or "backdrop" in k or "treeline" in k:
+            continue
+        flat = bool(m.get("billboard")) or k.startswith(("graph_card_", "image:", "landmark_card"))
+        n = len(m.get("matrices") or [])
+        c["models_flat" if flat else "models_3d"] += 1
+        c["placed_flat" if flat else "placed_3d"] += n
+    return c
+
+
+def watchdog(stop: threading.Event, log: Path, limit_gb: float = 100.0) -> None:
+    """Stop a pipeline run whose process group passes limit_gb of resident memory."""
+    while not stop.wait(30):
+        ps = subprocess.run(["ps", "-eo", "pid,pgid,rss,args"], capture_output=True, text=True).stdout.splitlines()[1:]
+        rows = [(int(a), int(b), int(c), d) for a, b, c, d in (l.split(None, 3) for l in ps if len(l.split(None, 3)) == 4)]
+        for pid, pgid, _, args in rows:
+            if "main.py --log-mode plain run" in args:
+                tot = sum(r[2] for r in rows if r[1] == pgid) / 1048576.0
+                if tot > limit_gb:
+                    say(f"WATCHDOG: pipeline pid {pid} at {tot:.0f} GB; stopping it", log)
+                    os.kill(pid, 15)
+
+
+def picture_fixes(ring: dict, graph: dict, listing: str) -> tuple[list, list]:
+    """Ring-judge defects -> to-do fixes Graph Build can apply, and the ones it cannot."""
+    import anthropic
+    from pipeline.scene_plan.client import resolve_anthropic_key
+    defects = []
+    for r in ring.get("runs", []):
+        for v in r.get("views", []):
+            defects += [f"view {v.get('view')}: {d}" for d in v.get("defects", [])]
+        defects += [f"top fix: {d}" for d in r.get("top_fixes", [])]
+    schema = {"type": "object", "required": ["fixes", "unactionable"], "properties": {
+        "fixes": {"type": "array", "items": {"type": "object", "required": ["node", "issue", "detail"], "properties": {
+            "node": {"type": "string"}, "issue": {"type": "string", "enum": ["spurious", "wrong_size", "wrong_position"]},
+            "detail": {"type": "string"}, "height_m": {"type": "number"}, "distance_m": {"type": "number"}}}},
+        "unactionable": {"type": "array", "items": {"type": "string"}}}}
+    text = ("A reviewer looked all round a 3D scene rebuilt from one photograph and listed defects. Below are the defects and "
+            "the scene graph's nodes. The builder can do exactly three things to an existing node: remove it when the "
+            "picture has none of it (issue `spurious`: only a population node `pop_*` or the node `treeline`), give it a "
+            "new height in metres (`wrong_size`, with height_m), or a new distance from the camera in metres "
+            "(`wrong_position`, with distance_m). For each defect that one of these would fix, give the node id exactly as "
+            "listed, the issue and the number; give a number only when the defect or the node's own values justify it. "
+            "Put every other defect, in a few words each and merged where they repeat, in `unactionable` (textures, water "
+            "shading, missing geometry, seams, lighting). Do not invent node ids. Call the tool.\n\nDEFECTS\n"
+            + "\n".join(dict.fromkeys(defects)) + "\n\nSCENE GRAPH\n" + listing)
+    client = anthropic.Anthropic(api_key=resolve_anthropic_key(), timeout=300, max_retries=2)
+    ids = {n["id"] for n in graph.get("nodes", [])}
+    for _ in range(3):
+        msg = client.messages.create(model=MODEL, max_tokens=3000, tool_choice={"type": "auto"},
+                                     tools=[{"name": "actions", "description": "Record the actions.", "input_schema": schema}],
+                                     messages=[{"role": "user", "content": text}])
+        got = next((b.input for b in msg.content if b.type == "tool_use"), None)
+        if isinstance(got, dict) and "fixes" in got:
+            fixes = []
+            for f in got.get("fixes") or []:
+                if f.get("node") not in ids:
+                    continue
+                if f["issue"] == "spurious" and not (f["node"].startswith("pop_") or f["node"] == "treeline"):
+                    continue
+                sug = {k: f[k] for k in ("height_m", "distance_m") if f.get(k)}
+                if f["issue"] != "spurious" and not sug:
+                    continue
+                fixes.append({"node": f["node"], "issue": f["issue"], "detail": "picture review: " + str(f.get("detail"))[:200],
+                              "suggested": sug, "source": "ring judge"})
+            return fixes, list(got.get("unactionable") or [])
+    return [], ["the picture review returned nothing in three tries"]
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("scene")
+    ap.add_argument("--iterations", type=int, default=2)
+    ap.add_argument("--deadline", default=None, help="HH:MM today: no iteration starts that cannot finish by then")
+    ap.add_argument("--from", dest="stage", default="auto", help="auto, or a stage name to rerun from")
+    ap.add_argument("--site", type=Path, default=ROOT / "scratch" / "r6" / "final" / "site")
+    ap.add_argument("--port", type=int, default=8870)
+    ap.add_argument("--near-model-m", type=float, default=120.0)
+    ap.add_argument("--ring-drop", type=float, default=0.4)
+    ap.add_argument("--coverage-drop", type=float, default=0.5)
+    ap.add_argument("--dry-run", action="store_true", help="stop after choosing the stage")
+    a = ap.parse_args()
+
+    scene, slug = a.scene, a.scene.lower().replace(" ", "-")
+    run = run_dir(scene)
+    work = ROOT / "scratch" / "loop" / slug
+    work.mkdir(parents=True, exist_ok=True)
+    log, hist_path = work / "loop.log", work / "history.json"
+    extra_path, reject_path = work / "picture_todo.json", work / "rejected.json"
+    history = load(hist_path, {"scene": scene, "run": run.name, "iterations": []})
+    rejected = load(reject_path, []) or []
+    deadline = None
+    if a.deadline:
+        h, m = (int(x) for x in a.deadline.split(":"))
+        deadline = dt.datetime.now().replace(hour=h, minute=m, second=0, microsecond=0)
+    spec = importlib.util.spec_from_file_location("sgj", ROOT / "scripts" / "scene-graph-judge.py")
+    sgj = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sgj)
+    from pipeline.scene_graph.graph_build import merged_ledger, model_candidate
+    site_scene = a.site / "viewer" / "scenes" / slug
+    snap_dir = ROOT / "output" / "snapshots" / scene / TMP_TAG
+    env_build = dict(ENV, FRAME_GRAPH_TODO_EXTRA=str(extra_path), FRAME_GRAPH_REJECT=str(reject_path), RENDER_GRASS_MAX="60000")
+    os.environ["FRAME_GRAPH_TODO_EXTRA"], os.environ["FRAME_GRAPH_REJECT"] = str(extra_path), str(reject_path)
+
+    def coverage(label: str):
+        sh([PY, "scripts/scene-graph-judge.py", str(run), "--slug", slug, "--label", label], CPU, work / f"cov_{label}.log")
+        return (load(ROOT / "scratch" / "sg" / slug / f"judge_{label}.json", {}) or {}).get("overall")
+
+    def ring(i: int):
+        d = work / f"ring_{i}"
+        if not (d / "judge.json").is_file():
+            # A telephoto photograph gives a telescope view all round: judge at a normal field of view.
+            fov = (load(site_scene / "manifest.json", {}) or {}).get("camera", {}).get("fovYDeg") or 60
+            q = ["--query", "fov=55"] if float(fov) < 30 else []
+            sh([PY, "scripts/ring-judge.py", str(run), slug, str(d), "--port", str(a.port)] + q, CPU, work / f"ring_{i}.log")
+        return load(d / "judge.json")
+
+    def refresh_graph() -> int:
+        return sh([PY, "scripts/replay-stage.py", str(run), "Scene Graph", "--out", str(run / "Scene Graph")], CPU, work / "graph.log")
+
+    n0 = len(history["iterations"])
+    rejects_in_a_row = 0
+    for i in range(n0, n0 + a.iterations):
+        it = {"iteration": i, "started": time.strftime("%Y-%m-%dT%H:%M:%S")}
+        say(f"[{slug}] iteration {i}", log)
+        # a. the graph's own review
+        if refresh_graph() != 0:
+            say(f"[{slug}] Scene Graph replay failed (graph.log); stopping", log)
+            it["stopped"] = "Scene Graph replay failed"
+            history["iterations"].append(it)
+            break
+        graph = load(run / "Scene Graph" / "scene_graph.json", {}) or {}
+        # b. the picture review
+        r0 = ring(i)
+        if not r0:
+            say(f"[{slug}] no ring judgment for the standing build (ring_{i}.log); stopping", log)
+            it["stopped"] = "ring judge failed"
+            history["iterations"].append(it)
+            break
+        fixes, unactionable = picture_fixes(r0, graph, sgj.listing(graph))
+        extra_path.write_text(json.dumps({"build": [], "fix": fixes}, indent=1))
+        reject_path.write_text(json.dumps(rejected, indent=1))
+        c0 = coverage(f"loop{i}pre")
+        it.update({"ring_before": r0["overall"], "coverage_before": c0, "picture_fixes": fixes, "unactionable": unactionable,
+                   "counts_before": counts_3d(a.site, slug)})
+        say(f"[{slug}] standing: ring {r0['overall']:.2f}, coverage {c0}; picture review: {len(fixes)} fix(es), "
+            f"{len(unactionable)} defect(s) with no mechanism", log)
+        # c. what is pending, and the cheapest stage that covers it
+        led_file = load(run / "graph_build.json", {}) or {}
+        seen = {str(x.get("key")) for x in (led_file.get("applied") or []) + (led_file.get("skipped") or [])}
+        modelled = {str(x.get("key")) for x in (led_file.get("skipped") or []) if "placed detection now covers" in str(x.get("why"))}
+        items = merged_ledger(run).get("items", [])
+        new = [x for x in items if str(x.get("key")) not in seen]
+        to_model = []
+        for x in items:
+            e = x.get("entry") or {}
+            if x.get("kind") != "build" or str(x.get("key")) in modelled:
+                continue
+            cat, _ = model_candidate(e)
+            p = e.get("position") or [0, 0, 1e9]
+            dist = float((p[0] ** 2 + p[2] ** 2) ** 0.5)
+            moving = str(e.get("body")) in ("floating", "dynamic") or str(e.get("moves")) in ("floats", "rigid", "rolls")
+            if cat and (dist <= a.near_model_m or moving):
+                to_model.append({"key": x["key"], "category": cat, "distance_m": round(dist, 1), "moves": moving})
+        tried_model = {k for h in history["iterations"] for k in h.get("to_model_keys", []) if h.get("stage") == "Inventory Review"}
+        to_model = [m for m in to_model if m["key"] not in tried_model]
+        stage = a.stage
+        if stage == "auto":
+            stage = "Inventory Review" if to_model else ("Graph Build" if new else None)
+        it.update({"pending_new": [x["key"] for x in new], "to_model": to_model, "to_model_keys": [m["key"] for m in to_model]})
+        if stage is None:
+            say(f"[{slug}] nothing new is pending; stopping", log)
+            it["stopped"] = "nothing actionable"
+            history["iterations"].append(it)
+            break
+        left = (deadline - dt.datetime.now()).total_seconds() / 60.0 if deadline else 1e9
+        if EST_MIN.get(stage, 110) > left and stage == "Inventory Review" and new and EST_MIN["Graph Build"] <= left:
+            say(f"[{slug}] {len(to_model)} thing(s) want a 3D model but {left:.0f} min is left; Graph Build only", log)
+            it["downgraded"] = "Inventory Review did not fit before the deadline"
+            stage = "Graph Build"
+        if EST_MIN.get(stage, 110) > left:
+            say(f"[{slug}] {stage} needs about {EST_MIN.get(stage, 110)} min and {left:.0f} are left; stopping", log)
+            it["stopped"] = "deadline"
+            history["iterations"].append(it)
+            break
+        it["stage"] = stage
+        # A thing that wants a 3D model and cannot get one this time is not stood up as a
+        # flat card right beside the viewer: held back until an iteration reaches the object path.
+        hold = [m["key"] for m in to_model if stage == "Graph Build" and m["distance_m"] <= a.near_model_m / 4.0]
+        it["held_for_3d"] = hold
+        reject_path.write_text(json.dumps(sorted(set(rejected) | set(hold)), indent=1))
+        say(f"[{slug}] rerun from {stage}: {len(new)} new to-do item(s), {len(to_model)} to model in 3D", log)
+        if a.dry_run:
+            history["iterations"].append(it)
+            break
+        # d. keep the state, rebuild
+        if sh(["bash", "-c", f"source ~/miniconda3/etc/profile.d/conda.sh; conda activate frame; python scripts/scene-snapshot.py save '{scene}' --tag {TMP_TAG} --force --note 'scene-loop: state before iteration {i}'"],
+              CPU, work / "snapshot.log") != 0:
+            say(f"[{slug}] could not keep the state before (snapshot.log); stopping", log)
+            it["stopped"] = "snapshot failed"
+            history["iterations"].append(it)
+            break
+        site_pre = work / "site_pre"
+        shutil.rmtree(site_pre, ignore_errors=True)
+        shutil.copytree(site_scene, site_pre)
+        stop = threading.Event()
+        threading.Thread(target=watchdog, args=(stop, log), daemon=True).start()
+        label = f"loop{i}"
+        chain = ROOT / "scratch" / "hybrid" / label / "chain.log"
+        mark = chain.stat().st_size if chain.is_file() else 0
+        sh(["flock", "scratch/gpu.lock", "scripts/hybrid-run.sh", scene, "--from", stage, "--label", label, "--no-check"],
+           env_build, work / f"run_{i}.out")
+        stop.set()
+        ok = chain.is_file() and f"[{scene}] pipeline exit 0" in chain.read_text(errors="replace")[mark:]
+        new_ring = new_cov = None
+        if ok:
+            # e. export and judge
+            ok = sh(["flock", "scratch/gpu.lock", PY, "scripts/export-web-scene.py", str(run), "--out", str(site_scene),
+                     "--slug", slug, "--name", scene, "--round", label], ENV, work / f"export_{i}.log") == 0
+        if ok:
+            r1 = ring(i + 1)
+            new_ring = r1["overall"] if r1 else None
+            new_cov = coverage(label)
+            ok = new_ring is not None
+        it.update({"ring_after": new_ring, "coverage_after": new_cov, "counts_after": counts_3d(a.site, slug)})
+        # f. keep or roll back
+        keep = bool(ok and new_ring >= r0["overall"] - a.ring_drop
+                    and (c0 is None or new_cov is None or new_cov >= c0 - a.coverage_drop))
+        if keep:
+            rejects_in_a_row = 0
+            it["decision"] = "accepted"
+            say(f"[{slug}] accepted: ring {r0['overall']:.2f} -> {new_ring:.2f}, coverage {c0} -> {new_cov}", log)
+        else:
+            rejects_in_a_row += 1
+            it["decision"] = "rejected" if ok else "failed"
+            say(f"[{slug}] {it['decision']}: ring {r0['overall']:.2f} -> {new_ring}, coverage {c0} -> {new_cov}; putting the state back", log)
+            # The snapshot tool refuses while any pipeline or render is alive: wait for it, up to ten minutes.
+            for _ in range(60):
+                rc = sh(["bash", "-c", f"source ~/miniconda3/etc/profile.d/conda.sh; conda activate frame; python scripts/scene-snapshot.py restore '{scene}' --tag {TMP_TAG}"],
+                        CPU, work / "snapshot.log")
+                if rc == 0:
+                    break
+                time.sleep(10)
+            it["restored"] = rc == 0
+            if rc != 0:
+                say(f"[{slug}] RESTORE FAILED (snapshot.log): the run folder holds the rejected build; snapshot {TMP_TAG} kept", log)
+            shutil.rmtree(site_scene, ignore_errors=True)
+            shutil.copytree(site_pre, site_scene)
+            rejected = sorted(set(rejected) | {x["key"] for x in new} | {m["key"] for m in to_model})
+            reject_path.write_text(json.dumps(rejected, indent=1))
+            nxt = work / f"ring_{i + 1}"
+            if nxt.is_dir():
+                nxt.rename(work / f"ring_{i + 1}_rejected_{int(time.time())}")
+            if (work / f"ring_{i}").is_dir():
+                shutil.copytree(work / f"ring_{i}", nxt)        # the standing build's judgment carries over
+        if keep or it.get("restored"):
+            if snap_dir.is_dir() and snap_dir.name == TMP_TAG and snap_dir.parent.parent == ROOT / "output" / "snapshots":
+                shutil.rmtree(snap_dir)
+        shutil.rmtree(site_pre, ignore_errors=True)
+        reject_path.write_text(json.dumps(rejected, indent=1))
+        refresh_graph()          # the graph and its to-do describe the state that stands
+        it["finished"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        history["iterations"].append(it)
+        hist_path.write_text(json.dumps(history, indent=1))
+        if rejects_in_a_row >= 2:
+            say(f"[{slug}] two iterations in a row rejected; stopping", log)
+            break
+    hist_path.write_text(json.dumps(history, indent=1))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

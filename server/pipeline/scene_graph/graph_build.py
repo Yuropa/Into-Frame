@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import math
 import re
 import time
@@ -66,6 +67,87 @@ SURFACE_CLASSES = {"trail", "path", "road", "pavement", "paving", "ground", "wat
 # Things whose whole box is the thing (a facade fills its box; SAM would cut a window out).
 LANDFORM_CLASSES = {"rock", "cliff", "hill", "mountain", "ridge", "slope", "crag", "dune", "bank"}
 BOX_CLASSES = {"building", "wall", "facade", "house", "bridge", "structure", "block", "quay"}
+
+
+# What the object path can model, by the words a review uses for it.
+MODEL_CLASS = {"carriage": "cart", "cab": "cart", "wagon": "cart", "coach": "cart", "omnibus": "bus", "tram": "bus",
+               "barge": "boat", "houseboat": "boat", "dinghy": "boat", "rowboat": "boat", "ferry": "ship",
+               "lamp": "streetlight", "lamppost": "streetlight", "lamp_post": "streetlight", "streetlamp": "streetlight",
+               "boulder": "rock", "outcrop": "rock", "stone": "rock", "sculpture": "statue", "suitcase": "luggage",
+               "stall": "kiosk", "booth": "kiosk", "van": "truck", "lorry": "truck", "bike": "bicycle"}
+MODEL_CLASSES = {"cart", "bus", "boat", "ship", "streetlight", "rock", "statue", "luggage", "kiosk", "truck", "car",
+                 "bicycle", "motorcycle", "bench", "fountain", "animal", "bird", "dock", "sign", "table", "chair",
+                 "umbrella", "trash_bin", "fire_hydrant", "barrier"}
+# Surfaces a review names, and the region type each one is.
+SURFACE_TYPE = {"trail": "TRAIL", "path": "TRAIL", "footpath": "TRAIL", "track": "TRAIL", "road": "ROAD", "street": "ROAD",
+                "water": "WATER", "river": "WATER", "stream": "WATER", "channel": "WATER", "pond": "WATER",
+                "lake": "WATER", "creek": "WATER", "brook": "WATER"}
+
+
+def model_class(entry: dict) -> Optional[str]:
+    """The object category the object path would model this to-do entry as, or None."""
+    words = [_slug(entry.get("class"))] + _slug(entry.get("name")).split("_")
+    for w in words:
+        w = MODEL_CLASS.get(w, w)
+        if w in MODEL_CLASSES:
+            return w
+    return None
+
+
+def model_candidate(entry: dict, landform_min_m: float = 10.0) -> tuple[Optional[str], str]:
+    """(category, "") when the object path should model this to-do entry in 3D, else
+    (None, why not). One thing with a box that stands on something built: people stay
+    erased, what a person carries has nothing to hang on, a surface is the region map's,
+    a landform the terrain's, and a row or a group (a building row, ten carriages) is not
+    one mesh -- Graph Build stands those as cards."""
+    cls = _slug(entry.get("class"))
+    names = _slug(entry.get("name")).split("_")
+    if cls in PEOPLE or any(w in PEOPLE for w in names):
+        return None, "people are not built"
+    if str(entry.get("body")) == "kinematic":
+        return None, "carried or moved by something that is not built"
+    if cls in SURFACE_CLASSES or cls in SURFACE_TYPE:
+        return None, "a surface"
+    if cls in LANDFORM_CLASSES and float(entry.get("height_m") or 0.0) > landform_min_m:
+        return None, "a landform"
+    if cls in BOX_CLASSES:
+        return None, "a building or wall: a card or a placeholder block, not one mesh"
+    if int(entry.get("count") or 1) > 1:
+        return None, "a group: not one mesh"
+    if str(entry.get("rests_on") or "").startswith("unbuilt_"):
+        return None, "it rests on something that is not built"
+    box = entry.get("photo_box")
+    if not box or len(box) != 4:
+        return None, "no box"
+    cat = model_class(entry)
+    if cat is None:
+        return None, f"no builder for a {cls or 'thing'}"
+    return cat, ""
+
+
+def surface_entries(run_dir: Optional[Path]) -> list[dict]:
+    """The ledger's surfaces: {"key", "name", "type" (a RegionType name), "photo_box" [x0, y0, x1, y1]}.
+    A to-do `build` entry of a surface class (a trail the region map never typed), and a
+    `fix` that says a region is mistyped and gives the type it should be and a box."""
+    out = []
+    for it in merged_ledger(run_dir).get("items", []):
+        e = it.get("entry") or {}
+        box = e.get("photo_box")
+        if it.get("kind") == "build":
+            t = SURFACE_TYPE.get(_slug(e.get("class")))
+            if t is None:
+                t = next((SURFACE_TYPE[w] for w in _slug(e.get("name")).split("_") if w in SURFACE_TYPE), None) \
+                    if _slug(e.get("class")) in SURFACE_CLASSES else None
+        elif str(e.get("issue")) == "mistyped":
+            sug = e.get("suggested") if isinstance(e.get("suggested"), dict) else {}
+            t = SURFACE_TYPE.get(_slug(sug.get("type") or sug.get("kind") or e.get("after")))
+            box = box or sug.get("photo_box")
+        else:
+            continue
+        if t and box and len(box) == 4:
+            out.append({"key": str(it.get("key")), "name": str(e.get("name") or e.get("node") or ""), "type": t,
+                        "photo_box": [float(v) for v in box]})
+    return out
 
 
 def _slug(text: str) -> str:
@@ -103,13 +185,24 @@ def merged_ledger(run_dir: Optional[Path]) -> dict:
     led = (load_json(run_dir / LEDGER_FILE) if run_dir is not None else None) or {"version": 1, "items": []}
     items = {str(i.get("key")): i for i in led.get("items", []) if isinstance(i, dict)}
     todo = (load_json(run_dir / TODO_REL) if run_dir is not None else None) or {}
+    # The improvement loop (scripts/scene-loop.py) adds what a picture review asks for and
+    # names the actions an earlier iteration tried and rolled back: two JSON files outside
+    # the run, {"build": [...], "fix": [...]} and a list of ledger keys.
+    extra = load_json(Path(os.environ["FRAME_GRAPH_TODO_EXTRA"])) if os.environ.get("FRAME_GRAPH_TODO_EXTRA") else None
+    if isinstance(extra, dict):
+        todo = {**todo, "build": list(todo.get("build") or []) + list(extra.get("build") or []),
+                "fix": list(todo.get("fix") or []) + list(extra.get("fix") or [])}
+    rejected = load_json(Path(os.environ["FRAME_GRAPH_REJECT"])) if os.environ.get("FRAME_GRAPH_REJECT") else None
+    rejected = {str(k) for k in rejected} if isinstance(rejected, list) else set()
+    for k in rejected:
+        items.pop(k, None)
     built_boxes = [i["entry"].get("photo_box") for i in items.values() if i.get("kind") == "build" and i["entry"].get("photo_box")]
     for e in todo.get("build") or []:
         if not isinstance(e, dict):
             continue
         k = build_key(e)
         box = e.get("photo_box")
-        if k in items:
+        if k in items or k in rejected:
             continue
         # The review words the same thing differently from one call to the next: a new
         # entry over a box the ledger already holds is that thing again.
@@ -126,7 +219,7 @@ def merged_ledger(run_dir: Optional[Path]) -> dict:
         if k in seen:
             continue
         seen.add(k)
-        if k not in items:
+        if k not in items and k not in rejected:
             items[k] = {"key": k, "kind": "fix", "entry": e, "added": time.strftime("%Y-%m-%dT%H:%M:%S")}
     return {"version": 1, "items": list(items.values())}
 
@@ -325,6 +418,7 @@ class GraphBuildStage(PipelineStage):
 
         # 1. things to build
         placed_boxes = []
+        placed_objs: list[dict] = []
         photo = context.input_image(ContextKey.INPUT)
         if photo is not None:
             PW, PH = photo.image.size
@@ -333,7 +427,9 @@ class GraphBuildStage(PipelineStage):
                     pb = (context.input_object(f"metadata_{o['sourceIndex']}") or {}).get("photo_box")
                     if pb and len(pb) == 4:
                         placed_boxes.append([pb[0] / PW, pb[1] / PH, (pb[0] + pb[2]) / PW, (pb[1] + pb[3]) / PH])
+                        placed_objs.append(o)
         builds = []
+        modelled: list[tuple[dict, dict]] = []
         for it in led["items"]:
             if it.get("kind") != "build":
                 continue
@@ -353,6 +449,7 @@ class GraphBuildStage(PipelineStage):
                 skipped.append({"key": it["key"], "why": f"it rests on {e.get('rests_on')}, which is not built"})
             elif any(_iou(e["photo_box"], b) > 0.5 for b in placed_boxes):
                 skipped.append({"key": it["key"], "why": "a placed detection now covers its box (built by the object path)"})
+                modelled.append((it, placed_objs[int(np.argmax([_iou(e["photo_box"], b) for b in placed_boxes]))]))
             elif cfg.min_salience == "major" and str(e.get("salience")) == "minor":
                 skipped.append({"key": it["key"], "why": "minor; the stage is set to build major things only"})
             else:
@@ -404,6 +501,29 @@ class GraphBuildStage(PipelineStage):
             do({"action": "place", "mesh": mesh, "class": cls, "name": str(e.get("name") or cls), "on": on,
                 "at": {"world": [float(p[0]), float(p[1]), float(p[2])]}, "height_m": round(float(height), 3), "yaw_deg": round(yaw, 2)},
                it["key"], f"the scene graph lists it as seen and not built; {how}{note}")
+
+        # 1b. things the object path modelled since: held to the reviewer's size and distance.
+        # The model's size comes from its depth, which for a small thing is the depth of
+        # what stands behind it; the review read the thing itself.
+        for it, o in modelled:
+            e = it["entry"]
+            ext = ed.object_extent(o)
+            if ext is None:
+                continue
+            want = float(e["height_m"]) if e.get("height_m") else None
+            if want:
+                was = float(ext[1])
+                k = want / max(was, 1e-6)
+                if max(k, 1.0 / k) >= cfg.size_clamp:
+                    to = float(np.clip(was, want / cfg.size_clamp, want * cfg.size_clamp))
+                    do({"action": "scale", "target": o["id"], "height_m": round(to, 3), "force": True}, it["key"] + ":size",
+                       f"modelled {was:.1f} m tall against the reviewer's {want:g} m; held within x{cfg.size_clamp:g}")
+            if e.get("position") is not None:
+                b_now, d_now = ed.bearing_distance(ext[2])
+                d_rev = float(np.hypot(e["position"][0] - ed.t[0], e["position"][2] - ed.t[2]))
+                if d_rev > 0 and max(d_now / d_rev, d_rev / max(d_now, 1e-6)) > cfg.ray_factor:
+                    do({"action": "move", "target": o["id"], "force": True, "at": {"bearing_deg": b_now, "distance_m": d_rev}},
+                       it["key"] + ":distance", f"modelled {d_now:.0f} m away against the reviewer's {d_rev:.0f} m")
 
         # 2. sizes, positions, spurious things
         for it in led["items"]:

@@ -472,6 +472,83 @@ def _dominant_label_name(
     return id2label.get(best_id, "unknown")
 
 
+def _graph_todo_surfaces(context, type_idx_map: np.ndarray, temp, log) -> tuple[np.ndarray, list[str]]:
+    """
+    Surfaces the scene graph's review saw in the photograph and the region map never
+    typed (Iceland's dirt trail, read as ground; a meltwater channel read as a trail):
+    each is cut out of the photograph inside the review's box (box-prompted SAM2), carried
+    onto the panorama through the captured cone, and the pixels under it take its type.
+    Only pixels of a surface change (never sky, a building or an object), and only inside
+    the photograph: the review saw nothing outside it. Returns (map, notes).
+    """
+    from pathlib import Path
+    run_dir = getattr(context, "loaded_from", None)
+    if run_dir is None:
+        return type_idx_map, []
+    try:
+        from pipeline.scene_graph.graph_build import surface_entries
+        entries = surface_entries(Path(run_dir))
+    except Exception as exc:  # noqa: BLE001
+        return type_idx_map, [f"the scene graph's to-do was not read ({type(exc).__name__}: {exc})"]
+    if not entries:
+        return type_idx_map, []
+    from pipeline.segmentation.image_segmentation import ImageSeg
+    from pipeline.segmentation.photo_detection import detection_photo
+    from util.captured_cone import captured_cone_from_context
+    from util.device_utils import DeviceStrategy, preferred_device
+    H, W = type_idx_map.shape[:2]
+    cone = captured_cone_from_context(context, W, H)
+    if cone is None:
+        return type_idx_map, ["no captured cone: the to-do's surfaces stay a record"]
+    device, _ = preferred_device(DeviceStrategy.MEMORY)
+    photo_img, _factor = detection_photo(context, device, 1.0, temp, log)
+    if photo_img is None:
+        return type_idx_map, []
+    pw, ph = photo_img.image.size
+    boxes = []
+    for e in entries:
+        x0, y0, x1, y1 = (min(1.0, max(0.0, v)) for v in e["photo_box"])
+        boxes.append([int(x0 * pw), int(y0 * ph), max(1, int((x1 - x0) * pw)), max(1, int((y1 - y0) * ph))])
+    seg = ImageSeg(device)
+    try:
+        masks = seg.segment_boxes(photo_img, boxes, temp)
+    finally:
+        seg.close()
+    surface = [int(RegionType.GROUND), int(RegionType.TERRAIN), int(RegionType.VEGETATION), int(RegionType.TRAIL),
+               int(RegionType.ROAD), int(RegionType.WATER), int(RegionType.OTHER)]
+    out = type_idx_map.copy()
+    notes = []
+    for e, bx, m in zip(entries, boxes, masks):
+        m = np.asarray(m, dtype=bool)
+        inside = m[bx[1]:bx[1] + bx[3], bx[0]:bx[0] + bx[2]]
+        frac = float(inside.mean()) if inside.size else 0.0
+        if not (0.05 <= frac <= 0.92):
+            notes.append(f"{e['name']!r}: the cut-out fills {frac:.0%} of its box; not typed")
+            continue
+        only = np.zeros_like(m)
+        only[bx[1]:bx[1] + bx[3], bx[0]:bx[0] + bx[2]] = inside
+        # panorama pixels of the box, each looked up in the photograph's mask
+        (u0, v0), (u1, v1) = cone.photo_to_pano(e["photo_box"][0] * cone.photo_w, e["photo_box"][1] * cone.photo_h), \
+            cone.photo_to_pano(e["photo_box"][2] * cone.photo_w, e["photo_box"][3] * cone.photo_h)
+        us = np.arange(int(np.floor(min(u0, u1))), int(np.ceil(max(u0, u1))) + 1)
+        vs = np.arange(max(0, int(np.floor(min(v0, v1)))), min(H, int(np.ceil(max(v0, v1))) + 1))
+        if us.size == 0 or vs.size == 0:
+            continue
+        uu, vv = np.meshgrid(us, vs)
+        px, py = cone.pano_to_photo(uu.astype(np.float64), vv.astype(np.float64))
+        ix = np.clip((px / cone.photo_w * pw).astype(int), 0, pw - 1)
+        iy = np.clip((py / cone.photo_h * ph).astype(int), 0, ph - 1)
+        ok = (px >= 0) & (px < cone.photo_w) & (py >= 0) & (py < cone.photo_h) & only[iy, ix]
+        cols = np.mod(uu, W)
+        ok &= np.isin(out[vv, cols], surface)
+        t = int(getattr(RegionType, e["type"]))
+        changed = ok & (out[vv, cols] != t)
+        out[vv[changed], cols[changed]] = t
+        notes.append(f"{e['name']!r}: {int(changed.sum())} px typed {e['type']} "
+                     f"(the scene graph's review saw it in the photograph; cut-out fills {frac:.0%} of its box)")
+    return out, notes
+
+
 class PanoramaRegionConfiguration(PipelineStageConfiguration):
     def __init__(
         self,
@@ -749,6 +826,14 @@ class PanoramaRegionStage(PipelineStage):
                     self.log_info(
                         f"  Reclassified {dried.mean() * 100:.2f}% of panorama from water to ground: "
                         f"the Scene Plan saw no water in the photograph ({scene_plan.get('water.because') or 'no reason given'})")
+
+        if getattr(cfg, "graph_todo_surfaces", True):
+            try:
+                resolved_type_idx_map, todo_notes = _graph_todo_surfaces(context, resolved_type_idx_map, self.temp, self.log_info)
+            except Exception as exc:  # noqa: BLE001
+                todo_notes = [f"not applied ({type(exc).__name__}: {exc})"]
+            for note in todo_notes:
+                self.log_info(f"  Scene graph to-do surface {note}")
 
         # Nadir cleanup only needs to run on the map that actually becomes the
         # canonical output; the raw map is kept purely for debugging (see
