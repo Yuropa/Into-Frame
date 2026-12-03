@@ -109,6 +109,9 @@ def model_class(key: str) -> tuple[str, str]:
         return "backdrop", "backdrop"
     if key.startswith("landmark_card"):
         return "landmark", "landmark"
+    if key.startswith("graph_card_"):
+        # Graph Build's stand-ins: graph_card_<class>_<name>, one photo cut-out on a card.
+        return key[len("graph_card_"):].split("_", 1)[0] or "other", "card"
     if key.startswith("structure_"):
         return "structure", "structure"
     if key.startswith("urban_") or "_urban_" in key:

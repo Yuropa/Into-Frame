@@ -2757,6 +2757,24 @@ stages:
     object_gain_range: [0.7, 1.4]   # a gain past this is wrong content, not wrong albedo: Rainier measured x0.49 off a wall of yellow
                                     # lousewort where the photograph has dark meadow, and it greyed the trees and the paintbrush
 
+  - name: Graph Build
+    stage: GraphBuildStage
+    # The scene graph's to-do list changes the built scene (pipeline/scene_graph/graph_build.py).
+    # Reads the previous pass's Scene Graph/scene_graph_todo.json: things the photograph shows
+    # and the run never built are cut out of the photograph (box-prompted SAM2) and stood as
+    # cards where their box's foot meets the ground or water; sizes and distances more than
+    # the factors below away from the reviewer's are overridden; populations the review found
+    # no trace of are removed; placements flagged as resting on nothing are set down. Every
+    # action is kept in <run>/graph_build.json and replayed. No to-do: pass-through.
+    enabled: true
+    build_cards: true
+    size_factor: 1.5             # override a built height only when it is further than this from the reviewer's
+    distance_factor: 1.3
+    far_m: 300.0                 # past this a resized object keeps its angular size (its distance moves with it)
+    size_clamp: 2.0              # a card's height stays within the reviewer's height x or / this
+    max_cards: 24
+    min_salience: minor          # major: build only what the reviewer called major or hero
+
   - name: Scene Edits
     stage: SceneEditsStage
     # Replays the agent's accepted scene actions (<run>/scene_edits.json, written by

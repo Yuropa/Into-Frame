@@ -672,7 +672,11 @@ def add_built(g: SceneGraph, run: Any, ex: Any, scene: dict, objects: list[dict]
                         nid = f"{stem}_{serial[stem]}"
                     meta = meta_by_i.get(i) if isinstance(i, int) else None
                     n = g.add(Node(nid, "Thing", cls if cls != "other" else kind,
-                                   str((meta or {}).get("name") or cls if cls != "other" else key)))
+                                   str((meta or {}).get("name") or (it["o"].get("name") if key.startswith("graph_card_") else None)
+                                       or cls if cls != "other" else key)))
+                    if key.startswith("graph_card_"):
+                        n.set("status", "built", "measured", "", 1.0, "Graph Build")
+                        n.set("built_from", "the scene graph's to-do: a cut-out of the photograph on a card", "measured", "", 1.0, "Graph Build")
                     if isinstance(i, int):
                         n.set("detection", i, "measured", "", 1.0, "Object Labeling")
                         n.geometry = {"metadata": f"metadata_{i}"}

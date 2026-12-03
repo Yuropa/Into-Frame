@@ -1,0 +1,565 @@
+"""Graph Build: the scene graph's to-do list changes the built scene.
+
+The Scene Graph stage's review (review.py) leaves <run>/Scene Graph/scene_graph_todo.json:
+what the photograph shows and the run never built (`build`, each with a box in the
+photograph, a class, a size and what it rests on) and what it built wrong (`fix`,
+`corrections`). Until this stage nothing read that file. Here it becomes actions on
+the scene, through the same editor the agent uses (agent/editor.py), so the loop is
+
+    Scene Graph -> to-do -> Graph Build -> scene -> Scene Graph (the node is built, the list shrinks)
+
+What it does, per kind of entry (nothing is keyed on a scene):
+
+  build     the thing is cut out of the photograph inside its box (box-prompted SAM2;
+            a building row or a wall takes its whole box) and stood as one upright card
+            facing the camera where the ray through the box's foot meets the ground or
+            the water, at the height the box's top gives there, clamped to the
+            reviewer's size range. A card is a stand-in, not a model: the node says
+            representation `card`. People are not built (the project erases people),
+            ground-level things (a trail, paving) and things with no box foot are left
+            for an upstream rebuild, and each skip records why.
+  size      an object whose built height is more than `size_factor` away from the
+            reviewer's is scaled to it. Something past `far_m` has no ground contact to
+            fix its distance, so it keeps the angular size the photograph gave it: its
+            distance grows with its height (held inside the far clip).
+  position  an object whose distance is more than `distance_factor` away from the
+            reviewer's moves along its own bearing to that distance.
+  spurious  a population the review marked as not in the picture is removed; a
+            flagged treeline backdrop is removed.
+  support   a placement the graph flagged as resting on nothing is set down on its
+            surface; a water class that is not over water moves to the nearest water.
+
+Every action taken is kept in <run>/graph_build.json (a ledger: the to-do file is
+rewritten by each Scene Graph pass and lists only what is still missing, so the stage
+replays the ledger and adds what is new). The stage is dirty when the ledger merged
+with the current to-do differs from what it last applied.
+
+Input   ContextKey.SCENE, INPUT, INTRINSICS, TERRAIN_MESH, WATER_MESH; the previous
+        pass's Scene Graph/scene_graph_todo.json and scene_graph.json
+Output  ContextKey.SCENE (edited), graph_card_<class>_<name> meshes, graph_build_applied
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+import time
+from logging import Logger
+from pathlib import Path
+from typing import Any, Optional
+
+import numpy as np
+
+from pipeline.pipeline_context import ContextKey, PipelineContext
+from pipeline.pipeline_stage import PipelineStage, PipelineStageConfiguration
+from scene.scene import Scene
+
+MARKER = "graph_build_applied"
+LEDGER_FILE = "graph_build.json"
+TODO_REL = Path("Scene Graph") / "scene_graph_todo.json"
+GRAPH_REL = Path("Scene Graph") / "scene_graph.json"
+CARD_PREFIX = "graph_card_"
+PEOPLE = {"person", "people", "pedestrian", "hiker", "crowd", "man", "woman", "child"}
+# Things that are the ground's own surface or have no foot to stand on: not a card's job.
+SURFACE_CLASSES = {"trail", "path", "road", "pavement", "paving", "ground", "water", "river", "roof", "sky", "field", "lawn"}
+# Things whose whole box is the thing (a facade fills its box; SAM would cut a window out).
+LANDFORM_CLASSES = {"rock", "cliff", "hill", "mountain", "ridge", "slope", "crag", "dune", "bank"}
+BOX_CLASSES = {"building", "wall", "facade", "house", "bridge", "structure", "block", "quay"}
+
+
+def _slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", str(text or "").lower()).strip("_")[:48] or "thing"
+
+
+def build_key(entry: dict) -> str:
+    """A to-do build entry's identity across passes: its class and name (the node id's
+    serial changes between reviews)."""
+    return f"build:{_slug(entry.get('class'))}:{_slug(entry.get('name'))}"
+
+
+def fix_key(entry: dict) -> str:
+    return f"fix:{entry.get('node')}:{entry.get('issue')}"
+
+
+def _iou(a, b) -> float:
+    ax0, ay0, ax1, ay1 = a
+    bx0, by0, bx1, by1 = b
+    iw, ih = max(0.0, min(ax1, bx1) - max(ax0, bx0)), max(0.0, min(ay1, by1) - max(ay0, by0))
+    inter = iw * ih
+    union = (ax1 - ax0) * (ay1 - ay0) + (bx1 - bx0) * (by1 - by0) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def load_json(path: Path) -> Optional[dict]:
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def merged_ledger(run_dir: Optional[Path]) -> dict:
+    """The ledger with the current to-do's new entries added (nothing is written)."""
+    led = (load_json(run_dir / LEDGER_FILE) if run_dir is not None else None) or {"version": 1, "items": []}
+    items = {str(i.get("key")): i for i in led.get("items", []) if isinstance(i, dict)}
+    todo = (load_json(run_dir / TODO_REL) if run_dir is not None else None) or {}
+    built_boxes = [i["entry"].get("photo_box") for i in items.values() if i.get("kind") == "build" and i["entry"].get("photo_box")]
+    for e in todo.get("build") or []:
+        if not isinstance(e, dict):
+            continue
+        k = build_key(e)
+        box = e.get("photo_box")
+        if k in items:
+            continue
+        # The review words the same thing differently from one call to the next: a new
+        # entry over a box the ledger already holds is that thing again.
+        if box and any(_iou(box, b) > 0.5 for b in built_boxes):
+            continue
+        items[k] = {"key": k, "kind": "build", "entry": e, "added": time.strftime("%Y-%m-%dT%H:%M:%S")}
+        if box:
+            built_boxes.append(box)
+    seen = set()
+    for e in list(todo.get("fix") or []) + list(todo.get("corrections") or []):
+        if not isinstance(e, dict) or not e.get("node"):
+            continue
+        k = fix_key(e)
+        if k in seen:
+            continue
+        seen.add(k)
+        if k not in items:
+            items[k] = {"key": k, "kind": "fix", "entry": e, "added": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    return {"version": 1, "items": list(items.values())}
+
+
+def ledger_sha(led: dict) -> str:
+    body = [[i.get("key"), i.get("kind"), i.get("entry")] for i in led.get("items", [])]
+    return hashlib.sha256(json.dumps(body, sort_keys=True, default=str).encode()).hexdigest()
+
+
+class GraphBuildConfiguration(PipelineStageConfiguration):
+    def __init__(self, name: str, device, torch_dtype: Any, log: Logger, keys=None, seed: int = 0,
+                 build_cards: bool = True, size_factor: float = 1.5, distance_factor: float = 1.3,
+                 far_m: float = 300.0, far_clip_share: float = 0.9, size_clamp: float = 2.0,
+                 min_box_px: int = 12, mask_fill: tuple = (0.08, 0.97), water_search_m: float = 40.0,
+                 max_cards: int = 24, landform_min_m: float = 10.0, ray_factor: float = 2.0, photo_detect_sr_factor: float = 1.0, min_salience: str = "minor"):
+        super().__init__(name, device, torch_dtype, log, keys, seed=seed)
+        self.build_cards = bool(build_cards)
+        # A built size (or distance) is overridden only when it is further than this
+        # factor from the reviewer's: the reviewer reads sizes to within a half, not a tenth.
+        self.size_factor = float(size_factor)
+        self.distance_factor = float(distance_factor)
+        self.far_m = float(far_m)                    # past this an object's distance has no ground contact behind it
+        self.far_clip_share = float(far_clip_share)  # a pushed-back object stays inside this share of the far clip
+        self.size_clamp = float(size_clamp)          # a card's height stays within the reviewer's height x or / this
+        self.min_box_px = int(min_box_px)
+        self.mask_fill = (float(mask_fill[0]), float(mask_fill[1]))
+        self.water_search_m = float(water_search_m)
+        self.max_cards = int(max_cards)
+        self.landform_min_m = float(landform_min_m)  # a rock or cliff taller than this is terrain, not a card
+        # The foot ray's distance is kept only within this factor of the review's own (which
+        # crossed the ground ray with the thing's size); else the review's distance stands.
+        self.ray_factor = float(ray_factor)
+        self.photo_detect_sr_factor = float(photo_detect_sr_factor)
+        self.min_salience = str(min_salience)
+
+
+class GraphBuildStage(PipelineStage):
+    @classmethod
+    def config_class(cls):
+        return GraphBuildConfiguration
+
+    def _run_dir(self, context: PipelineContext) -> Optional[Path]:
+        d = getattr(context, "loaded_from", None) or (self.output.parent if self.output is not None else None)
+        return Path(d) if d is not None else None
+
+    def has_expected_output(self, context: PipelineContext) -> bool:
+        marker = context.object(MARKER)
+        if not isinstance(marker, dict):
+            return False
+        return marker.get("ledger_sha", "") == ledger_sha(merged_ledger(self._run_dir(context)))
+
+    # ── cut-outs ─────────────────────────────────────────────────────────────
+    def _cards(self, context: PipelineContext, builds: list[dict], skipped: list[dict]) -> dict[str, tuple[str, list]]:
+        """ledger key -> (mesh key, [x, y, w, h] of the cut-out's own extent as photo fractions)."""
+        from PIL import Image as PILImage
+        from pipeline.grass_cover.cards import crossed_card_mesh
+        cfg: GraphBuildConfiguration = self.config
+        photo = context.input_image(ContextKey.INPUT)
+        if photo is None or not builds:
+            return {}
+        rgb = photo.image.convert("RGB")
+        W, H = rgb.size
+        wanted = []
+        for it in builds:
+            e = it["entry"]
+            x0, y0, x1, y1 = [float(v) for v in e["photo_box"]]
+            x0, y0, x1, y1 = max(0.0, x0), max(0.0, y0), min(1.0, x1), min(1.0, y1)
+            if min((x1 - x0) * W, (y1 - y0) * H) < cfg.min_box_px:
+                skipped.append({"key": it["key"], "why": f"its box is under {cfg.min_box_px} px of the photograph"})
+                continue
+            wanted.append((it, (x0, y0, x1, y1)))
+        sam = [(it, b) for it, b in wanted if _slug(it["entry"].get("class")) not in BOX_CLASSES]
+        masks: dict[str, np.ndarray] = {}
+        if sam:
+            try:
+                from pipeline.segmentation.image_segmentation import ImageSeg
+                from pipeline.segmentation.photo_detection import detection_photo
+                from util.device_utils import DeviceStrategy, preferred_device
+                device, _ = preferred_device(DeviceStrategy.MEMORY)
+                photo_img, factor = detection_photo(context, device, cfg.photo_detect_sr_factor, self.temp, self.log_info)
+                pw, ph = photo_img.image.size
+                boxes = [[int(b[0] * pw), int(b[1] * ph), max(1, int((b[2] - b[0]) * pw)), max(1, int((b[3] - b[1]) * ph))]
+                         for _it, b in sam]
+                seg = ImageSeg(device)
+                try:
+                    out = seg.segment_boxes(photo_img, boxes, self.temp)
+                finally:
+                    seg.close()
+                for (it, _b), bx, m in zip(sam, boxes, out):
+                    m = np.asarray(m, dtype=bool)
+                    inside = m[bx[1]:bx[1] + bx[3], bx[0]:bx[0] + bx[2]]
+                    frac = float(inside.mean()) if inside.size else 0.0
+                    if not (cfg.mask_fill[0] <= frac <= cfg.mask_fill[1]):
+                        skipped.append({"key": it["key"], "why": f"the cut-out fills {frac:.0%} of its box: not the thing named"})
+                        continue
+                    # A mask that runs along three of its box's sides is what lies behind the
+                    # thing (the street under a line of carriages), not the thing.
+                    if inside.shape[0] > 4 and inside.shape[1] > 4:
+                        sides = [inside[0].mean(), inside[-1].mean(), inside[:, 0].mean(), inside[:, -1].mean()]
+                        if sum(1 for v in sides if v > 0.5) >= 3:
+                            skipped.append({"key": it["key"], "why": "the cut-out runs along three sides of its box: the background, not the thing"})
+                            continue
+                    # the main piece and anything a twentieth its size; specks go
+                    try:
+                        from scipy import ndimage
+                        lab, nlab = ndimage.label(inside)
+                        if nlab > 1:
+                            sizes = ndimage.sum(inside, lab, range(1, nlab + 1))
+                            inside = np.isin(lab, [k + 1 for k, v in enumerate(sizes) if v >= 0.05 * sizes.max()])
+                    except Exception:  # noqa: BLE001
+                        pass
+                    only = np.zeros_like(m)
+                    only[bx[1]:bx[1] + bx[3], bx[0]:bx[0] + bx[2]] = inside
+                    masks[it["key"]] = np.asarray(PILImage.fromarray(only.astype(np.uint8) * 255).resize((W, H), PILImage.BILINEAR)) > 127
+            except Exception as exc:  # noqa: BLE001
+                self.log_warning(f"Graph Build: no segmentation ({type(exc).__name__}: {exc}); only whole-box cards are built")
+                for it, _b in sam:
+                    skipped.append({"key": it["key"], "why": f"no segmentation: {type(exc).__name__}"})
+        out_cards: dict[str, tuple[str, list]] = {}
+        for it, (x0, y0, x1, y1) in wanted:
+            e = it["entry"]
+            if _slug(e.get("class")) in BOX_CLASSES:
+                mask = np.zeros((H, W), dtype=bool)
+                mask[int(y0 * H):int(math.ceil(y1 * H)), int(x0 * W):int(math.ceil(x1 * W))] = True
+            elif it["key"] in masks:
+                mask = masks[it["key"]]
+            else:
+                continue
+            ys, xs = np.nonzero(mask)
+            if ys.size < 16:
+                skipped.append({"key": it["key"], "why": "an empty cut-out"})
+                continue
+            bx0, bx1, by0, by1 = int(xs.min()), int(xs.max()) + 1, int(ys.min()), int(ys.max()) + 1
+            rgba = np.dstack([np.asarray(rgb)[by0:by1, bx0:bx1], (mask[by0:by1, bx0:bx1] * 255).astype(np.uint8)])
+            img = PILImage.fromarray(rgba, "RGBA")
+            key = f"{CARD_PREFIX}{_slug(e.get('class'))}_{_slug(e.get('name'))}"
+            card = crossed_card_mesh(img, plane_count=1, aspect=img.width / max(img.height, 1))
+            context.add_mesh(key, card)
+            self._new_bounds[key] = (np.asarray(card.mesh.bounds[0], dtype=float), np.asarray(card.mesh.bounds[1], dtype=float))
+            if self.output is not None:
+                img.save(self.output / f"{key}.png")
+            out_cards[it["key"]] = (key, [bx0 / W, by0 / H, (bx1 - bx0) / W, (by1 - by0) / H])
+        return out_cards
+
+    # ── the run ──────────────────────────────────────────────────────────────
+    def run(self, context: PipelineContext) -> PipelineContext:
+        from agent.editor import EditError, Editor, WATER_CLASSES, _v
+        cfg: GraphBuildConfiguration = self.config
+        task = self.create_progress(1)
+        run_dir = self._run_dir(context)
+        scene = context.input_scene(ContextKey.SCENE)
+        led = merged_ledger(run_dir)
+        sha = ledger_sha(led)
+        if scene is None or not led["items"]:
+            self.log_info("Graph Build: " + ("no scene" if scene is None else "no to-do from a scene graph yet") + "; scene unchanged")
+            context.add_object(MARKER, {"ledger_sha": sha, "applied": [], "skipped": []})
+            self.finish_progress(task)
+            return context
+        graph = (load_json(run_dir / GRAPH_REL) if run_dir is not None else None) or {}
+        nodes = {n.get("id"): n for n in graph.get("nodes", []) if isinstance(n, dict)}
+
+        def attr(n: Optional[dict], k: str):
+            a = ((n or {}).get("attrs") or {}).get(k)
+            return a.get("value") if isinstance(a, dict) else a
+
+        ed = Editor(scene.encode(), context=context, run_dir=run_dir, log=self.log_info)
+        applied: list[dict] = []
+        skipped: list[dict] = []
+        far_clip = float(ed.scene.get("farClipPlane") or 0.0)
+
+        def do(action: dict, key: str, why: str) -> Optional[dict]:
+            try:
+                rec = ed.apply({**action, "why": why}, who="graph_build")
+                applied.append({"key": key, "action": action.get("action"), "note": rec.get("note"), "why": why})
+                return rec
+            except EditError as exc:
+                skipped.append({"key": key, "why": f"the editor refused: {exc}"})
+                return None
+
+        def target_of(node_id: str) -> Optional[dict]:
+            """The scene object a graph node stands for."""
+            n = nodes.get(node_id)
+            if str(node_id).startswith("thing_"):
+                try:
+                    return ed.find(node_id)
+                except EditError:
+                    pass
+            mesh = ((n or {}).get("geometry") or {}).get("mesh")
+            p = attr(n, "placed_position") or attr(n, "position")
+            if not mesh or not p:
+                return None
+            same = [o for o in ed.objects if o.get("mesh") == mesh]
+            if not same:
+                return None
+            return min(same, key=lambda o: float(np.linalg.norm(_v(o.get("position")) - np.asarray(p, dtype=float))))
+
+        # 1. things to build
+        placed_boxes = []
+        photo = context.input_image(ContextKey.INPUT)
+        if photo is not None:
+            PW, PH = photo.image.size
+            for o in ed.objects:
+                if isinstance(o.get("sourceIndex"), int):
+                    pb = (context.input_object(f"metadata_{o['sourceIndex']}") or {}).get("photo_box")
+                    if pb and len(pb) == 4:
+                        placed_boxes.append([pb[0] / PW, pb[1] / PH, (pb[0] + pb[2]) / PW, (pb[1] + pb[3]) / PH])
+        builds = []
+        for it in led["items"]:
+            if it.get("kind") != "build":
+                continue
+            e = it["entry"]
+            cls = _slug(e.get("class"))
+            if cls in PEOPLE or any(w in PEOPLE for w in _slug(e.get("name")).split("_")):
+                skipped.append({"key": it["key"], "why": "people are not built (the scene erases people)"})
+            elif cls in LANDFORM_CLASSES and float(e.get("height_m") or 0.0) > cfg.landform_min_m:
+                skipped.append({"key": it["key"], "why": f"a {cls} {float(e.get('height_m')):g} m tall is a landform: the terrain's job, not a card's"})
+            elif str(e.get("body")) == "kinematic":
+                skipped.append({"key": it["key"], "why": "carried or moved by something that is not built (a person's pack, a pole)"})
+            elif cls in SURFACE_CLASSES:
+                skipped.append({"key": it["key"], "why": f"a {cls} is part of a surface: it needs the region map, not a card"})
+            elif not e.get("photo_box") or e.get("position") is None:
+                skipped.append({"key": it["key"], "why": "no box foot on a surface to stand it on"})
+            elif str(e.get("rests_on") or "").startswith("unbuilt_"):
+                skipped.append({"key": it["key"], "why": f"it rests on {e.get('rests_on')}, which is not built"})
+            elif any(_iou(e["photo_box"], b) > 0.5 for b in placed_boxes):
+                skipped.append({"key": it["key"], "why": "a placed detection now covers its box (built by the object path)"})
+            elif cfg.min_salience == "major" and str(e.get("salience")) == "minor":
+                skipped.append({"key": it["key"], "why": "minor; the stage is set to build major things only"})
+            else:
+                builds.append(it)
+        builds = builds[:cfg.max_cards]
+        self._new_bounds: dict = {}
+        cards = self._cards(context, builds, skipped) if cfg.build_cards else {}
+        ed._mesh_bounds.update(self._new_bounds)     # the editor reads bounds from the stage's inputs; these are new
+        for it in builds:
+            if it["key"] not in cards:
+                continue
+            e = it["entry"]
+            mesh, cut = cards[it["key"]]
+            cls = _slug(e.get("class"))
+            on = "water" if (cls in WATER_CLASSES or str(e.get("body")) == "floating") else "ground"
+            try:
+                p, how = ed.resolve_at({"photo_box": cut}, on)
+            except EditError as exc:
+                skipped.append({"key": it["key"], "why": f"its foot finds no surface: {exc}"})
+                continue
+            b_ray, d_ray = ed.bearing_distance(p)
+            d_rev = float(np.hypot(e["position"][0] - ed.t[0], e["position"][2] - ed.t[2]))
+            if d_rev > 0 and max(d_ray / d_rev, d_rev / max(d_ray, 1e-6)) > cfg.ray_factor:
+                # The ray met something else first (a terrace under the camera, a wave of
+                # terrain): the review's distance along the same bearing.
+                try:
+                    p, how2 = ed.resolve_at({"bearing_deg": b_ray, "distance_m": d_rev}, on)
+                except EditError as exc:
+                    skipped.append({"key": it["key"], "why": f"no surface at the review's distance: {exc}"})
+                    continue
+                if "no surface under it" in how2:
+                    skipped.append({"key": it["key"], "why": f"the foot ray lands {d_ray:.0f} m away, the review says {d_rev:.0f} m, and there is no {on} there"})
+                    continue
+                how = f"the foot ray lands {d_ray:.0f} m away against the review's {d_rev:.0f} m; stood at the review's: {how2}"
+            measured = ed.box_height(cut, p)
+            want = float(e["height_m"]) if e.get("height_m") else None
+            height = measured if measured is not None else want
+            if height is None:
+                skipped.append({"key": it["key"], "why": "no height from the box or the reviewer"})
+                continue
+            note = ""
+            if want is not None and measured is not None:
+                clamped = float(np.clip(measured, want / cfg.size_clamp, want * cfg.size_clamp))
+                if abs(clamped - measured) > 1e-6:
+                    note = f" (the box gives {measured:.1f} m there; held to {clamped:.1f} m by the reviewer's {want:g} m)"
+                height = clamped
+            d = np.asarray(p, dtype=float) - ed.t
+            yaw = math.degrees(math.atan2(d[0], d[2]))
+            do({"action": "place", "mesh": mesh, "class": cls, "name": str(e.get("name") or cls), "on": on,
+                "at": {"world": [float(p[0]), float(p[1]), float(p[2])]}, "height_m": round(float(height), 3), "yaw_deg": round(yaw, 2)},
+               it["key"], f"the scene graph lists it as seen and not built; {how}{note}")
+
+        # 2. sizes, positions, spurious things
+        for it in led["items"]:
+            if it.get("kind") != "fix":
+                continue
+            e = it["entry"]
+            node_id, issue = str(e.get("node")), str(e.get("issue"))
+            sug = e.get("suggested") if isinstance(e.get("suggested"), dict) else {}
+            n = nodes.get(node_id)
+            if issue == "spurious":
+                if node_id.startswith("pop_"):
+                    if ed.population(node_id):
+                        do({"action": "edit_population", "population": node_id, "keep_fraction": 0.0}, it["key"],
+                           f"the review finds none in the picture: {str(e.get('detail'))[:120]}")
+                    else:
+                        skipped.append({"key": it["key"], "why": "nothing of it is placed"})
+                elif node_id == "treeline":
+                    if any(o.get("name") == "treeline" for o in ed.objects):
+                        do({"action": "remove", "target": "treeline", "force": True}, it["key"],
+                           f"the review finds no treeline in the picture: {str(e.get('detail'))[:120]}")
+                    else:
+                        skipped.append({"key": it["key"], "why": "no treeline object is in the scene"})
+                else:
+                    skipped.append({"key": it["key"], "why": "a region or surface: retyping it needs the region map (upstream)"})
+                continue
+            if issue == "mistyped" and node_id.startswith("surface_"):
+                skipped.append({"key": it["key"], "why": "a region's type is set by the region map (upstream)"})
+                continue
+            if issue not in ("wrong_size", "wrong_position"):
+                continue
+            if node_id.startswith("pop_") or node_id.startswith("asset_"):
+                want = sug.get("height_m")
+                pop = node_id if node_id.startswith("pop_") else node_id.replace("asset_", "", 1)
+                # The height that is compared is the placed instances' own (the graph's mean
+                # can be the detections': Iceland's rocks read 4.7 m there and stand 0.4 m).
+                hs = [x[1] for x in (ed.object_extent(o) for o in ed.population(pop)) if x is not None]
+                was = float(np.median(hs)) if hs else None
+                if not was or not want:
+                    skipped.append({"key": it["key"], "why": "no built mean height or no suggested height to compare"})
+                    continue
+                f = float(want) / float(was)
+                if max(f, 1.0 / f) < cfg.size_factor:
+                    skipped.append({"key": it["key"], "why": f"built {float(was):.2f} m is within x{cfg.size_factor:g} of the reviewer's {float(want):g} m"})
+                    continue
+                f = float(np.clip(f, 0.1, 10.0))
+                if ed.population(pop):
+                    do({"action": "edit_population", "population": pop, "height_factor": round(f, 4), "width_factor": round(f, 4)},
+                       it["key"], f"mean height {float(was):.2f} m against the reviewer's {float(want):g} m")
+                else:
+                    skipped.append({"key": it["key"], "why": "nothing of it is placed"})
+                continue
+            o = target_of(node_id)
+            if o is None:
+                skipped.append({"key": it["key"], "why": "no placed object stands for this node"})
+                continue
+            ext = ed.object_extent(o)
+            if ext is None:
+                if not sug.get("distance_m"):
+                    skipped.append({"key": it["key"], "why": "the object has no bounds to size"})
+                    continue
+                ext = (0.0, 0.0, _v(o.get("position")))      # a billboard: its position is all a move needs
+                sug = {"distance_m": sug["distance_m"]}
+            _b, dist = ed.bearing_distance(ext[2])
+            bearing = _b
+            if sug.get("height_m"):
+                want, was = float(sug["height_m"]), float(ext[1])
+                k = want / max(was, 1e-6)
+                if max(k, 1.0 / k) >= cfg.size_factor:
+                    if dist >= cfg.far_m and k > 1.0:
+                        # No ground contact fixes a far thing's distance: it keeps the angle the
+                        # photograph gave it, so it stands further off as it stands taller.
+                        new_d = dist * k
+                        cap = far_clip * cfg.far_clip_share if far_clip > 0 else new_d
+                        if new_d > cap:
+                            k, new_d = cap / dist, cap
+                        if k > 1.02:
+                            do({"action": "scale", "target": o["id"], "factor": round(k, 4), "force": True}, it["key"],
+                               f"built {was:.0f} m tall against the reviewer's {want:g} m; past {cfg.far_m:g} m it keeps its angular size"
+                               + (f" (held inside the far clip: {was * k:.0f} m at {new_d:.0f} m)" if new_d >= cap - 1e-6 and far_clip > 0 else ""))
+                            base_y = float(_v(o.get("position"))[1])
+                            eye = float(ed.t[1])
+                            do({"action": "move", "target": o["id"], "force": True, "on": "none",
+                                "at": {"bearing_deg": bearing, "distance_m": new_d, "snap": False}}, it["key"] + ":distance",
+                               f"moved out with its height, from {dist:.0f} m")
+                            # the foot keeps its angle below (or above) the eye
+                            pos = _v(o.get("position"))
+                            o["position"] = {"x": float(pos[0]), "y": eye + (base_y - eye) * k, "z": float(pos[2])}
+                        else:
+                            skipped.append({"key": it["key"], "why": "already at the far clip: it cannot stand further off"})
+                    else:
+                        do({"action": "scale", "target": o["id"], "height_m": want, "force": True}, it["key"],
+                           f"built {was:.1f} m tall against the reviewer's {want:g} m (more than x{cfg.size_factor:g} apart)")
+                else:
+                    skipped.append({"key": it["key"], "why": f"built {was:.1f} m is within x{cfg.size_factor:g} of the reviewer's {want:g} m"})
+            if sug.get("distance_m"):
+                want = float(sug["distance_m"])
+                k = want / max(dist, 1e-6)
+                if max(k, 1.0 / k) >= cfg.distance_factor:
+                    do({"action": "move", "target": o["id"], "force": True, "at": {"bearing_deg": bearing, "distance_m": want}},
+                       it["key"] + ":distance", f"built {dist:.0f} m away against the reviewer's {want:g} m")
+                else:
+                    skipped.append({"key": it["key"] + ":distance", "why": f"built {dist:.0f} m is within x{cfg.distance_factor:g} of {want:g} m"})
+            if not sug.get("height_m") and not sug.get("distance_m"):
+                skipped.append({"key": it["key"], "why": "the review gives no number to move or scale it to"})
+
+        # 3. supports the graph flagged
+        for node_id, n in nodes.items():
+            notes = " ".join(str(x) for x in (n.get("notes") or []))
+            if "rest on nothing" not in notes:
+                continue
+            key = f"support:{node_id}"
+            o = target_of(node_id)
+            if o is None:
+                continue
+            cls = str(n.get("kind") or "")
+            ext = ed.object_extent(o)
+            if ext is None:
+                continue
+            c = ext[2]
+            if cls in WATER_CLASSES:
+                half = 0.5 * ext[0]
+
+                def afloat(x: float, z: float) -> bool:
+                    # the whole length is over water, not only the centre
+                    return all(ed.surface_y(np.array([x + dx, 0.0, z + dz]), "water") is not None
+                               for dx, dz in ((0, 0), (half, 0), (-half, 0), (0, half), (0, -half)))
+                spot = None
+                if afloat(float(c[0]), float(c[2])):
+                    spot = (float(c[0]), float(c[2]))
+                else:
+                    for r in np.arange(2.0, cfg.water_search_m + 1e-6, 2.0):
+                        ring = [(float(c[0] + r * math.sin(a)), float(c[2] + r * math.cos(a))) for a in np.linspace(0, 2 * math.pi, 24, endpoint=False)]
+                        ok = [q for q in ring if afloat(*q)]
+                        if ok:
+                            spot = ok[0]
+                            break
+                if spot is None:
+                    skipped.append({"key": key, "why": f"no open water within {cfg.water_search_m:g} m to float it on"})
+                    continue
+                y = ed.surface_y(np.array([spot[0], 0.0, spot[1]]), "water")
+                do({"action": "move", "target": o["id"], "on": "water", "at": {"world": [spot[0], float(y), spot[1]]}}, key,
+                   "the graph flags it as resting on nothing; set afloat on the nearest open water")
+            else:
+                do({"action": "move", "target": o["id"], "on": "ground", "at": {"world": [float(c[0]), 0.0, float(c[2])]}}, key,
+                   "the graph flags it as resting on nothing; set down on the ground under it")
+
+        for s in skipped:
+            self.log_info(f"  not done {s['key']}: {s['why']}")
+        self.log_info(f"Graph Build: {len(applied)} action(s) from {len(led['items'])} ledger item(s); {len(skipped)} left undone")
+        context.add_scene(ContextKey.SCENE, Scene.decode(ed.scene))
+        context.add_object(MARKER, {"ledger_sha": sha, "applied": applied, "skipped": skipped})
+        if run_dir is not None:
+            try:
+                (run_dir / LEDGER_FILE).write_text(json.dumps({**led, "applied": applied, "skipped": skipped,
+                                                               "time": time.strftime("%Y-%m-%dT%H:%M:%S")}, indent=1, default=str), encoding="utf-8")
+            except Exception as exc:  # noqa: BLE001
+                self.log_warning(f"Graph Build: ledger not written ({type(exc).__name__}: {exc})")
+        self.finish_progress(task)
+        return context

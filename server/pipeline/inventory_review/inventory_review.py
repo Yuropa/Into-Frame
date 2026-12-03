@@ -120,7 +120,7 @@ class InventoryReviewConfiguration(PipelineStageConfiguration):
                  retries: int = 1, max_tokens: int = 8000, base_url: str | None = None, key_service: str = "anthropic",
                  key_user: str = "3dcodeverse", min_box_px: int = 10, max_boxes: int = 80, apply: bool = True,
                  required: bool = False, recover_missing: bool = True, recover_classes: list[str] | None = None,
-                 recover_min_px: int = 12, photo_detect_sr_factor: float = 2.0,
+                 recover_min_px: int = 12, photo_detect_sr_factor: float = 2.0, graph_todo: bool = True,
                  erase_classes: list[str] | None = None, grow_over_parts: bool = True, grow_reach: float = 0.5,
                  grow_max_area: float = 6.0, **kwargs):
         super().__init__(**kwargs)
@@ -137,6 +137,8 @@ class InventoryReviewConfiguration(PipelineStageConfiguration):
         # What the reviewer names as missing, and gives a box for, is segmented in
         # that box and joins the inventory (see _recover_missing).
         self.recover_missing = bool(recover_missing)
+        # The scene graph's to-do (things its review saw and the run never built) joins the missing list.
+        self.graph_todo = bool(graph_todo)
         self.recover_classes = frozenset(str(c).lower() for c in (recover_classes if recover_classes is not None else [
             "person", "animal", "bird", "boat", "ship", "rock", "car", "truck", "bus", "bicycle", "motorcycle",
             "bench", "statue", "dock"]))
@@ -297,6 +299,11 @@ class InventoryReviewStage(PipelineStage):
             except Exception as exc:  # the inventory stands as reviewed
                 self.log_warning(f"Inventory Review: kept boxes not grown over their parts ({type(exc).__name__}: {exc})")
         recovered: list[dict] = []
+        if cfg.apply and cfg.recover_missing and cfg.graph_todo:
+            added = self._graph_todo_missing(context, record, rows, W, H)
+            if added:
+                self.log_info(f"Inventory Review: {added} thing(s) from the scene graph's to-do join the missing list: "
+                              "the last pass saw them in the photograph and nothing was built")
         if cfg.apply and cfg.recover_missing and record.get("missing"):
             try:
                 recovered = self._recover_missing(context, record, count, W, H)
@@ -474,6 +481,46 @@ class InventoryReviewStage(PipelineStage):
                     tile.alpha_composite(c.image.convert("RGBA"))
                     tile.convert("RGB").save(self.output / f"grown_{g['idx']}.png")
         return grown
+
+    def _graph_todo_missing(self, context: PipelineContext, record: dict, rows, W: int, H: int) -> int:
+        """The scene graph's to-do (what the last pass's review saw and the run never built,
+        Scene Graph/scene_graph_todo.json) joins this review's `missing`, so the normal
+        object path segments, completes, models and places it. Only when this stage runs
+        anyway: the to-do never makes the stage dirty (that would rebuild the whole scene
+        for each new entry; Graph Build stands a card in until a rebuild comes this far).
+        An entry over a box this review already kept or listed is left out."""
+        run_dir = getattr(context, "loaded_from", None) or (self.output.parent if self.output is not None else None)
+        if run_dir is None:
+            return 0
+        try:
+            todo = json.loads((Path(run_dir) / "Scene Graph" / "scene_graph_todo.json").read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            return 0
+
+        def iou(a, b) -> float:
+            iw = max(0.0, min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0]))
+            ih = max(0.0, min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1]))
+            u = a[2] * a[3] + b[2] * b[3] - iw * ih
+            return iw * ih / u if u > 0 else 0.0
+        have = [[float(v) for v in m["photo_box"]] for m in record.get("missing", []) if m.get("photo_box")]
+        for _i, meta in rows:
+            pb = meta.get("photo_box")
+            if pb:
+                have.append([pb[0] / W, pb[1] / H, pb[2] / W, pb[3] / H])
+        added = 0
+        for e in todo.get("build") or []:
+            box = e.get("photo_box") if isinstance(e, dict) else None
+            if not box or len(box) != 4:
+                continue
+            b = [float(box[0]), float(box[1]), float(box[2]) - float(box[0]), float(box[3]) - float(box[1])]
+            if b[2] <= 0 or b[3] <= 0 or any(iou(b, h) > 0.5 for h in have):
+                continue
+            record.setdefault("missing", []).append({
+                "name": str(e.get("name") or e.get("class") or "thing"), "category": str(e.get("class") or ""),
+                "count": int(e.get("count") or 1), "photo_box": b, "why": "the scene graph's to-do: seen in the photograph, never built"})
+            have.append(b)
+            added += 1
+        return added
 
     def _recover_missing(self, context: PipelineContext, record: dict, count: int, W: int, H: int) -> list[dict]:
         """Detections for what the reviewer saw and no box covered.
