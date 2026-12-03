@@ -3,8 +3,8 @@
  "name": "Iceland",
  "slug": "iceland",
  "run": "3a2f6724-2ec9-1784-87cf-2968aca8c5cc",
- "round": "r7",
- "built": "2026-11-30T21:29:34+00:00",
+ "round": "sg4",
+ "built": "2026-12-03T01:09:46+00:00",
  "camera": {
   "position": [
    -0.0125,
@@ -23,7 +23,7 @@
   ],
   "fovYDeg": 67.056,
   "aspect": 1.3333,
-  "eyeHeightM": 2.133,
+  "eyeHeightM": 2.072,
   "walkRadiusM": 3.0
  },
  "sky": {
@@ -45,13 +45,12 @@
  "waterCone": null,
  "models": {
   "category_mesh_rock_0": "models/category_mesh_rock_0.glb",
-  "crop_delit_59": "models/crop_delit_59.glb",
-  "category_mesh_flower_0_v2": "models/category_mesh_flower_0_v2.glb"
+  "category_mesh_rock_1": "models/category_mesh_rock_1.glb"
  },
  "instances": "instances.json",
  "grass": {
   "file": "grass.bin",
-  "count": 39006,
+  "count": 39003,
   "bladesNear": 14,
   "bladesFar": 3,
   "bladeWidthM": 0.007,
@@ -68,19 +67,14 @@
  "motion": {
   "wind": {
    "dir": [
-    -1.0,
-    0.000801
+    -0.0,
+    1.0
    ],
    "speedMs": 2.36,
-   "gustiness": 0.3
+   "gustiness": 0.4
   },
   "water": null,
   "vegetation": {
-   "category_mesh_flower_0": {
-    "amplitudeRad": 0.09631,
-    "frequencyHz": 0.822,
-    "heightM": 0.47
-   },
    "grass_field": {
     "amplitudeRad": 0.19321,
     "frequencyHz": 1.4,
@@ -96,16 +90,20 @@
   ],
   "sunColor": [
    1.0,
-   0.9176,
-   0.7451
+   0.9882,
+   0.9765
   ],
-  "sunIntensity": 2.282,
+  "sunIntensity": 1.6,
   "ambient": [
-   1.69238,
-   1.66567,
-   1.16198
+   1.80011,
+   1.77538,
+   1.43181
   ],
   "exposure": 1.0
  },
- "bytes": 46273154
+ "bytes": 43732141,
+ "physics": {
+  "file": "physics.json",
+  "version": 1
+ }
 }

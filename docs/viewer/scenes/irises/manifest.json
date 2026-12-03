@@ -3,8 +3,8 @@
  "name": "Irises",
  "slug": "irises",
  "run": "67245250-27ef-3e5c-dbef-dcb064d30636",
- "round": "r7",
- "built": "2026-11-30T20:32:27+00:00",
+ "round": "loop0",
+ "built": "2026-12-03T04:43:38+00:00",
  "camera": {
   "position": [
    0.0003,
@@ -44,35 +44,23 @@
  "water": null,
  "waterCone": null,
  "models": {
-  "category_mesh_tree_3": "models/category_mesh_tree_3.glb",
+  "category_mesh_flower_0_v1": "models/category_mesh_flower_0_v1.glb",
+  "category_mesh_flower_0_v2": "models/category_mesh_flower_0_v2.glb",
+  "category_mesh_flower_0_v3": "models/category_mesh_flower_0_v3.glb",
+  "category_mesh_flower_1_v3": "models/category_mesh_flower_1_v3.glb",
+  "category_mesh_flower_2_v1": "models/category_mesh_flower_2_v1.glb",
   "category_mesh_flower_2_v2": "models/category_mesh_flower_2_v2.glb",
   "category_mesh_flower_2": "models/category_mesh_flower_2.glb",
-  "category_mesh_flower_0": "models/category_mesh_flower_0.glb",
-  "category_mesh_flower_1_v1": "models/category_mesh_flower_1_v1.glb",
-  "category_mesh_tree_0_v1": "models/category_mesh_tree_0_v1.glb",
-  "category_mesh_tree_1_v2": "models/category_mesh_tree_1_v2.glb",
+  "category_mesh_flower_1": "models/category_mesh_flower_1.glb",
   "category_mesh_flower_2_v3": "models/category_mesh_flower_2_v3.glb",
   "category_mesh_flower_1_v2": "models/category_mesh_flower_1_v2.glb",
-  "category_mesh_tree_2_v1": "models/category_mesh_tree_2_v1.glb",
-  "category_mesh_flower_0_v3": "models/category_mesh_flower_0_v3.glb",
-  "category_mesh_tree_0_v2": "models/category_mesh_tree_0_v2.glb",
-  "category_mesh_tree_2": "models/category_mesh_tree_2.glb",
-  "category_mesh_tree_0": "models/category_mesh_tree_0.glb",
-  "category_mesh_flower_1": "models/category_mesh_flower_1.glb",
-  "category_mesh_tree_1_v1": "models/category_mesh_tree_1_v1.glb",
-  "category_mesh_tree_3_v2": "models/category_mesh_tree_3_v2.glb",
-  "category_mesh_flower_2_v1": "models/category_mesh_flower_2_v1.glb",
-  "category_mesh_flower_0_v2": "models/category_mesh_flower_0_v2.glb",
-  "category_mesh_tree_2_v2": "models/category_mesh_tree_2_v2.glb",
-  "category_mesh_flower_1_v3": "models/category_mesh_flower_1_v3.glb",
-  "category_mesh_tree_1": "models/category_mesh_tree_1.glb",
-  "category_mesh_tree_3_v1": "models/category_mesh_tree_3_v1.glb",
-  "category_mesh_flower_0_v1": "models/category_mesh_flower_0_v1.glb"
+  "category_mesh_flower_0": "models/category_mesh_flower_0.glb",
+  "category_mesh_flower_1_v1": "models/category_mesh_flower_1_v1.glb"
  },
  "instances": "instances.json",
  "grass": {
   "file": "grass.bin",
-  "count": 49363,
+  "count": 25000,
   "bladesNear": 14,
   "bladesFar": 3,
   "bladeWidthM": 0.007,
@@ -93,44 +81,24 @@
     0.000888
    ],
    "speedMs": 2.36,
-   "gustiness": 0.4
+   "gustiness": 0.3
   },
   "water": null,
   "vegetation": {
-   "category_mesh_tree_3": {
-    "amplitudeRad": 0.0576,
-    "frequencyHz": 0.419,
-    "heightM": 2.0
-   },
-   "category_mesh_tree_2": {
-    "amplitudeRad": 0.0576,
-    "frequencyHz": 0.419,
-    "heightM": 2.0
-   },
    "category_mesh_flower_1": {
-    "amplitudeRad": 0.14504,
+    "amplitudeRad": 0.12881,
     "frequencyHz": 1.0,
     "heightM": 0.68
    },
    "category_mesh_flower_0": {
     "amplitudeRad": 0.16109,
-    "frequencyHz": 1.2,
+    "frequencyHz": 1.3,
     "heightM": 0.42
-   },
-   "category_mesh_tree_0": {
-    "amplitudeRad": 0.05695,
-    "frequencyHz": 0.419,
-    "heightM": 2.03
    },
    "category_mesh_flower_2": {
     "amplitudeRad": 0.19321,
-    "frequencyHz": 1.3,
+    "frequencyHz": 1.5,
     "heightM": 0.74
-   },
-   "category_mesh_tree_1": {
-    "amplitudeRad": 0.05751,
-    "frequencyHz": 0.419,
-    "heightM": 2.0
    },
    "grass_field": {
     "amplitudeRad": 0.19321,
@@ -158,5 +126,9 @@
   ],
   "exposure": 1.0
  },
- "bytes": 49568770
+ "bytes": 42162852,
+ "physics": {
+  "file": "physics.json",
+  "version": 1
+ }
 }

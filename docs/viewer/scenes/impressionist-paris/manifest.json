@@ -3,8 +3,8 @@
  "name": "Impressionist Paris",
  "slug": "impressionist-paris",
  "run": "4f71ba79-fb31-ce19-59d1-069231c2ab6d",
- "round": "r7",
- "built": "2026-11-30T17:54:49+00:00",
+ "round": "loop0",
+ "built": "2026-12-03T05:45:29+00:00",
  "camera": {
   "position": [
    -0.0022,
@@ -23,13 +23,13 @@
   ],
   "fovYDeg": 36.382,
   "aspect": 1.2414,
-  "eyeHeightM": 16.812,
+  "eyeHeightM": 16.853,
   "walkRadiusM": 3.0
  },
  "sky": {
   "image": "sky.jpg",
   "yawDeg": -0.019692523002869246,
-  "driftDegS": -0.08,
+  "driftDegS": 0.08,
   "cone": {
    "image": "sky_cone.jpg",
    "rect": [
@@ -44,21 +44,23 @@
  "water": null,
  "waterCone": null,
  "models": {
-  "category_mesh_streetlight_0": "models/category_mesh_streetlight_0.glb",
-  "camera_urban_plain": "models/camera_urban_plain.glb",
-  "camera_urban_mansard": "models/camera_urban_mansard.glb",
-  "category_mesh_bus_0": "models/category_mesh_bus_0.glb",
-  "category_mesh_cart_0": "models/category_mesh_cart_0.glb",
-  "crop_delit_42": "models/crop_delit_42.glb",
+  "graph_card_carriage_distant_carriages_and_traffic": "models/graph_card_carriage_distant_carriages_and_traffic.glb",
+  "camera_urban_coping": "models/camera_urban_coping.glb",
   "structure_right_corner_haussmann_block": "models/structure_right_corner_haussmann_block.glb",
-  "crop_delit_36": "models/crop_delit_36.glb",
   "camera_urban_zinc": "models/camera_urban_zinc.glb",
+  "camera_urban_mansard": "models/camera_urban_mansard.glb",
+  "crop_delit_42": "models/crop_delit_42.glb",
+  "graph_card_building_right_row_of_buildings_receding": "models/graph_card_building_right_row_of_buildings_receding.glb",
+  "camera_urban_facade_0_5": "models/camera_urban_facade_0_5.glb",
   "camera_urban_shopfront_0": "models/camera_urban_shopfront_0.glb",
   "camera_urban_balcony_rail": "models/camera_urban_balcony_rail.glb",
-  "camera_urban_coping": "models/camera_urban_coping.glb",
-  "camera_urban_facade_0_5": "models/camera_urban_facade_0_5.glb",
-  "category_mesh_tree_0": "models/category_mesh_tree_0.glb",
-  "structure_left_haussmann_block": "models/structure_left_haussmann_block.glb"
+  "crop_delit_39": "models/crop_delit_39.glb",
+  "category_mesh_bus_0": "models/category_mesh_bus_0.glb",
+  "graph_card_building_left_row_of_haussmann_buildings_receding": "models/graph_card_building_left_row_of_haussmann_buildings_receding.glb",
+  "structure_left_haussmann_block": "models/structure_left_haussmann_block.glb",
+  "camera_urban_plain": "models/camera_urban_plain.glb",
+  "category_mesh_streetlight_0": "models/category_mesh_streetlight_0.glb",
+  "graph_card_carriage_carriage_center_street": "models/graph_card_carriage_carriage_center_street.glb"
  },
  "instances": "instances.json",
  "grass": null,
@@ -72,39 +74,37 @@
  "motion": {
   "wind": {
    "dir": [
-    0.981689,
-    -0.190489
+    -0.0,
+    1.0
    ],
-   "speedMs": 0.84,
-   "gustiness": 0.2
+   "speedMs": 2.36,
+   "gustiness": 0.4
   },
   "water": null,
-  "vegetation": {
-   "category_mesh_tree_0": {
-    "amplitudeRad": 0.02967,
-    "frequencyHz": 0.4,
-    "heightM": 24.64
-   }
-  }
+  "vegetation": {}
  },
  "light": {
   "sunDir": [
-   0.245065,
-   0.21526,
-   0.945307
+   -0.501645,
+   0.253979,
+   0.826951
   ],
   "sunColor": [
    1.0,
-   0.7725,
-   0.4549
+   0.8392,
+   0.6
   ],
-  "sunIntensity": 0.462,
+  "sunIntensity": 0.852,
   "ambient": [
-   1.04959,
-   1.07462,
-   1.11231
+   0.95039,
+   0.95221,
+   0.94371
   ],
   "exposure": 1.0
  },
- "bytes": 47643938
+ "bytes": 49748303,
+ "physics": {
+  "file": "physics.json",
+  "version": 1
+ }
 }
