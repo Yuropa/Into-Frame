@@ -52,7 +52,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "server"))
 PY = sys.executable
 MODEL = "claude-sonnet-5-5"
-EST_MIN = {"Graph Build": 34, "Inventory Review": 110}      # rebuild + export + both judges, measured
+EST_MIN = {"Graph Build": 34, "Structure Placeholders": 80, "Inventory Review": 110}      # rebuild + export + both judges, measured
 TMP_TAG = "looppre"
 ENV = dict(os.environ, HF_HUB_OFFLINE="1")
 CPU = dict(ENV, CUDA_VISIBLE_DEVICES="")
@@ -270,8 +270,12 @@ def main() -> int:
         tried_model = {k for h in history["iterations"] for k in h.get("to_model_keys", []) if h.get("stage") == "Inventory Review"}
         to_model = [m for m in to_model if m["key"] not in tried_model]
         stage = a.stage
+        # A stand-in the review wants as a real model (a row of buildings): the stage that
+        # built the stand-in builds the models, and Graph Build is downstream of it.
+        remodel = [x["key"] for x in new if x.get("kind") == "fix" and str((x.get("entry") or {}).get("issue")) == "needs_model"]
         if stage == "auto":
-            stage = "Inventory Review" if to_model else ("Graph Build" if new else None)
+            stage = "Inventory Review" if to_model else ("Structure Placeholders" if remodel else ("Graph Build" if new else None))
+        it["remodel"] = remodel
         it.update({"pending_new": [x["key"] for x in new], "to_model": to_model, "to_model_keys": [m["key"] for m in to_model]})
         if stage is None:
             say(f"[{slug}] nothing new is pending; stopping", log)

@@ -20,12 +20,16 @@ Pure numpy, no pipeline imports: the tests in tests/test_photo_invariants.py run
 from __future__ import annotations
 
 import math
+import re
 from typing import Optional, Sequence
 
 import numpy as np
 
 FROZEN_PREFIX = ("landmark_card", "graph_card_", "billboard", "image:", "terrain", "formation", "water_")
 FROZEN_EXACT = ("water", "sky", "skybox")
+# A member of a row of buildings (Structure Placeholders' rows: structure_<row>_<n>, a prism
+# carrying the photograph or the model that replaced it): moved alone it leaves the row.
+ROW_MEMBER = re.compile(r"^structure_.+_\d+$")
 FROZEN_WITHIN = ("backdrop", "far_field", "treeline", "skyline")
 IOU_MIN = 0.75        # a touched object's box in the photograph against the box it had
 IOU_GAIN = 0.05       # ... or it must match its own detection better by this much
@@ -43,7 +47,7 @@ def is_frozen(o: dict) -> bool:
         return True
     for k in ("mesh", "name"):
         v = str(o.get(k) or "").lower()
-        if v.startswith(FROZEN_PREFIX) or v in FROZEN_EXACT or any(m in v for m in FROZEN_WITHIN):
+        if v.startswith(FROZEN_PREFIX) or v in FROZEN_EXACT or any(m in v for m in FROZEN_WITHIN) or (k == "mesh" and ROW_MEMBER.match(v)):
             return True
     return False
 

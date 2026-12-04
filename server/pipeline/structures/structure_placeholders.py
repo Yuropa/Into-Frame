@@ -41,6 +41,7 @@ from pipeline.pipeline_stage import PipelineStage, PipelineStageConfiguration
 from pipeline.scene_generation.projection import height_map_y_at, mesh_y_at, terrain_local_xz
 from pipeline.scene_plan import ScenePlan
 from scene.mesh import Mesh
+from util.image_utils import Image
 from scene.object import Object3D, vec3
 
 MARKER = "structure_placeholders_complete"
@@ -83,6 +84,11 @@ class StructurePlaceholdersConfiguration(PipelineStageConfiguration):
         # sky goes on one arc in front of the far-field shell.
         rows: bool = True,
         row_depth_m: float = 0.0,          # 0: twice the house's width, between 8 and 22 m
+        # A row's houses as real 3D models (the object path's generator, shown each house cut
+        # out of the photograph) instead of prisms carrying the photograph: "requested" when
+        # the scene graph's review asked for it (needs_model on the row or a house of it, or a
+        # building over it listed with `model`), "always", or "never".
+        row_models: str = "requested",
         row_skyline: bool = True,
         row_skyline_far_clip_fraction: float = 0.7,
     ):
@@ -98,6 +104,7 @@ class StructurePlaceholdersConfiguration(PipelineStageConfiguration):
         self.project_photo_min_fraction = float(project_photo_min_fraction)
         self.rows = bool(rows)
         self.row_depth_m = float(row_depth_m)
+        self.row_models = str(row_models)
         self.row_skyline = bool(row_skyline)
         self.row_skyline_far_clip_fraction = float(row_skyline_far_clip_fraction)
 
@@ -401,6 +408,69 @@ class StructurePlaceholdersStage(PipelineStage):
             self.log_info(f"Rows: people not painted out of the photograph ({e})")
         return photo
 
+    def _house_masks(self, photo: PILImage.Image, houses: list) -> dict[int, np.ndarray]:
+        """Each boxed house cut out of the photograph (box-prompted SAM2), by house index.
+        A cut-out that fills next to none of its box is not the house and is left out."""
+        want = [(i, b) for i, (_c0, _c1, b) in enumerate(houses) if b is not None]
+        if not want:
+            return {}
+        W, H = photo.size
+        out: dict[int, np.ndarray] = {}
+        try:
+            from pipeline.segmentation.image_segmentation import ImageSeg
+            from util.device_utils import DeviceStrategy, preferred_device
+            px = [[int(b[0] * W), int(b[1] * H), max(1, int((b[2] - b[0]) * W)), max(1, int((b[3] - b[1]) * H))] for _i, b in want]
+            seg = ImageSeg(preferred_device(DeviceStrategy.MEMORY)[0])
+            try:
+                got = seg.segment_boxes(Image(photo.convert("RGB")), px, self.temp)
+            finally:
+                seg.close()
+            for (i, _b), bx, m in zip(want, px, got):
+                m = np.asarray(m, dtype=bool)
+                only = np.zeros((H, W), dtype=bool)
+                only[bx[1]:bx[1] + bx[3], bx[0]:bx[0] + bx[2]] = m[bx[1]:bx[1] + bx[3], bx[0]:bx[0] + bx[2]]
+                if only.sum() >= 0.25 * bx[2] * bx[3]:
+                    out[i] = only
+        except Exception as exc:  # noqa: BLE001
+            self.log_warning(f"Rows: houses not cut out ({type(exc).__name__}: {exc}); each is shown as its columns")
+        return out
+
+    def _row_model_request(self, context: PipelineContext, cfg, slug: str, read, W: int) -> tuple[str, list]:
+        """(why this row's houses are to be real 3D models, the review's box for each house);
+        ("", []) for prisms."""
+        why, boxes = self._row_model_request_why(context, cfg, slug, read, W)
+        return why, [q.get("photo_box") for q in boxes if isinstance(q, dict) and q.get("photo_box")]
+
+    def _row_model_request_why(self, context: PipelineContext, cfg, slug: str, read, W: int) -> tuple[str, list]:
+        mode = str(getattr(cfg, "row_models", "requested")).lower()
+        if mode == "never":
+            return "", []
+        run_dir = getattr(context, "loaded_from", None) or (self.output.parent if self.output is not None else None)
+        if run_dir is None:
+            return ("the stage is set to model every row" if mode == "always" else ""), []
+        try:
+            from pathlib import Path
+            from pipeline.scene_graph.graph_build import model_requests
+            reqs = model_requests(Path(run_dir))
+        except Exception as exc:  # noqa: BLE001
+            self.log_info(f"Rows: the scene graph's model requests were not read ({type(exc).__name__}: {exc})")
+            reqs = []
+        x0, x1 = float(read.cols.min()) / W, float(read.cols.max() + 1) / W
+        why, singles = "", []
+        for r in reqs:
+            node = r.get("node") or ""
+            if node in (f"landmark_{slug}", f"mass_{slug}") or node.startswith(f"asset_structure_{slug}") or _slug(r.get("name") or "") == slug:
+                return f"the scene graph's review asked for it on {node}: {str(r.get('detail') or '')[:100]}", list(r.get("parts") or [])
+            b = r.get("photo_box")
+            if b and r.get("class") in ("house", "building", "structure", "block", "facade"):
+                inside = max(0.0, min(float(b[2]), x1) - max(float(b[0]), x0)) / max(float(b[2]) - float(b[0]), 1e-6)
+                if inside > 0.6:
+                    why = why or f"the scene graph's review listed '{r.get('name')}' over it as a model"
+                    singles.append({"photo_box": b})
+        if not why and mode == "always":
+            why = "the stage is set to model every row"
+        return why, singles
+
     def _build_rows(self, context: PipelineContext, cfg, scene, plan, landmarks: list[dict], photo: PILImage.Image, cam,
                     yaw: float, camera_xz: tuple[float, float], far_clip: float, far_start: float, height_map, grid_m: float,
                     ground_y, records: list[dict]) -> set[str]:
@@ -464,25 +534,70 @@ class StructurePlaceholdersStage(PipelineStage):
         row_far = 0.0
         built = 0
         slug = _slug(name)
-        for i, (c0, c1) in enumerate(read.houses):
+        why_models, boxes = self._row_model_request(context, cfg, slug, read, W)
+        generator = None
+        houses = [(c0, c1, None) for c0, c1 in read.houses]
+        masks: dict[int, np.ndarray] = {}
+        if why_models:
+            if boxes:
+                houses = R.houses_from_boxes(read, boxes, W)
+                masks = self._house_masks(photo, houses)
+            self.log_info(f"Rows: '{name}': its houses are built as 3D models ({why_models}); {sum(1 for h in houses if h[2])} "
+                          f"of {len(houses)} boxed by the review, {len(masks)} cut out")
+            try:
+                from pipeline.model_generation.model_generation import ModelGenerator
+                from util.device_utils import DeviceStrategy, preferred_device
+                generator = ModelGenerator(preferred_device(DeviceStrategy.MEMORY)[0])
+            except Exception as exc:  # noqa: BLE001
+                self.log_warning(f"Rows: no model generator ({type(exc).__name__}: {exc}); prisms instead")
+        modelled = 0
+        for i, (c0, c1, box) in enumerate(houses):
             res = R.house_prism(photo, rcam, read, c0, c1, fast_ground, depth_m=(cfg.row_depth_m or None))
             if res is None:
                 continue
             tm, info = res
             key = f"structure_{slug}_{i + 1}"
+            model_note = ""
+            # Without the review's boxes the reader's own split stands, and it cuts through
+            # houses: only a house something saw whole is shown to the generator.
+            if generator is not None and (box is not None or not boxes):
+                try:
+                    crop = R.house_crop(photo, read, c0, c1, mask=masks.get(i))
+                    if crop is None:
+                        raise ValueError("no cut-out")
+                    tmp = self.temp / key
+                    tmp.mkdir(parents=True, exist_ok=True)
+                    if self.output is not None:
+                        crop.save(self.output / f"{key}_crop.png")
+                    gen = generator.meshify(Image(crop), tmp, seed=self.seed + i)
+                    toward = getattr(gen, "toward_camera", None)
+                    if toward is None or float(np.hypot(toward[0], toward[2])) < 0.2:
+                        raise ValueError("the generator gave no side that faced the camera")
+                    tm, fit = R.fit_model(gen.mesh, np.asarray(toward, dtype=float), info)
+                    info["depth_m"] = fit["model_depth_m"]
+                    model_note = (f"; a generated 3D model ({len(tm.faces)} triangles) scaled x{fit['scale']:.2f} to that height, drawn "
+                                  f"x{fit['taller']:.2f} taller and x{fit['narrower']:.2f} along the row: {fit['model_width_m']:.1f} m wide, "
+                                  f"{fit['model_depth_m']:.1f} m deep")
+                    modelled += 1
+                except Exception as exc:  # noqa: BLE001
+                    self.log_warning(f"Rows: house {i + 1} not modelled ({type(exc).__name__}: {exc}); its prism stands")
             context.add_mesh(key, Mesh(tm))
             obj = Object3D.mesh(key, 0.0, 0.0, 0.0)
             obj.name = f"{name}: house {i + 1}"
             obj.rotation = vec3(0.0, yaw, 0.0)
-            obj.unlit = True                      # it carries the photograph's own light
+            obj.unlit = not model_note            # a prism carries the photograph's own light; a model is lit by the scene
             scene.add_object(obj)
             built += 1
             row_far = max(row_far, info["distance_m"] + info["depth_m"])
             records.append({"name": obj.name, "category": "building", "status": "placed", "mesh": key, "row": name,
                             "bearing_deg": info["bearing_deg"], "distance_m": info["distance_m"], "height_m": info["height_m"],
                             "width_m": info["width_m"], "depth_m": info["depth_m"], "photo_box": info["photo_box"],
+                            "representation": "model" if model_note else "prism",
                             "note": f"house {i + 1} of the row: silhouette of columns {c0}-{c1} pushed back {info['depth_m']:.0f} m, "
-                                    f"{info['width_m']:.1f} m wide, {info['height_m']:.1f} m tall, base y {info['base_y']:.1f}"})
+                                    f"{info['width_m']:.1f} m wide, {info['height_m']:.1f} m tall, base y {info['base_y']:.1f}" + model_note})
+        if generator is not None:
+            generator.close()
+            self.log_info(f"Rows: '{name}': {modelled} of {built} house(s) are generated models")
         if not built:
             return done
         heights = [r["height_m"] for r in records if r.get("row") == name]
@@ -501,6 +616,7 @@ class StructurePlaceholdersStage(PipelineStage):
         ex = R._facade_point(rcam, read.line, np.array([float(read.cols.min()) + 0.5, float(read.cols.max()) + 0.5]))[0]
         x_lo, x_hi = float(min(ex)), float(max(ex))
         removed = []
+        moved: list[str] = []
         keep = []
         for obj in scene.objects:
             idx = obj.source_index
@@ -536,9 +652,27 @@ class StructurePlaceholdersStage(PipelineStage):
                 # Its box lies on the facade and does not reach below the row's foot: the
                 # facade already carries its pixels (a shrub against the wall), wherever the
                 # object path stood it.
+                if modelled and lz > 1.0:
+                    # The houses are models now and carry nobody's pixels but their own: the
+                    # hedge or the car in front of them stays, brought along its viewing ray
+                    # to just before the facade when the object path stood it behind.
+                    if lz > fz - 1.5:
+                        f = max(fz - 1.5, 1.0) / lz
+                        g0, g1 = ground_y(lx, lz), ground_y(lx * f, lz * f)
+                        th_ = math.radians(yaw)
+                        obj.position["x"] = camera_xz[0] + lx * f * math.cos(th_) + lz * f * math.sin(th_)
+                        obj.position["z"] = camera_xz[1] - lx * f * math.sin(th_) + lz * f * math.cos(th_)
+                        if g0 is not None and g1 is not None:
+                            obj.position["y"] = g1 + (obj.position["y"] - g0) * f
+                        obj.scale = vec3(obj.scale["x"] * f, obj.scale["y"] * f, obj.scale["z"] * f)
+                        moved.append(f"{cls} '{m.get('name') or obj.mesh}' ({lz:.0f} m -> {lz * f:.0f} m)")
+                    keep.append(obj)
+                    continue
                 removed.append(f"{cls} '{m.get('name') or obj.mesh}' (on the facade; placed {lz:.0f} m out, facade at {fz:.0f} m)")
             else:
                 keep.append(obj)
+        if moved:
+            self.log_info(f"Rows: {len(moved)} object(s) in front of the modelled houses brought before the facade: " + ", ".join(moved[:12]))
         if removed:
             scene.objects[:] = keep
             self.log_info(f"Rows: {len(removed)} placed object(s) the row and its skyline now carry were taken out: " + ", ".join(removed[:12]))

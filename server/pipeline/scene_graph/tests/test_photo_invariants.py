@@ -72,6 +72,9 @@ def test_photo_projected_objects_are_frozen():
     assert pi.is_frozen({"name": "skyline behind Painted Ladies row", "mesh": "structure_painted_ladies_row_skyline"})
     assert pi.is_frozen({"name": "Painted Ladies row: house 3", "mesh": "structure_painted_ladies_row_3", "unlit": True})
     assert not pi.is_frozen({"name": "bench", "mesh": "category_mesh_bench_0"})
+    # a house of a row that is a generated model (lit, not unlit) still belongs to its row
+    assert pi.is_frozen({"name": "Painted Ladies row: house 3", "mesh": "structure_painted_ladies_row_3"})
+    assert not pi.is_frozen({"name": "Pullman hotel block", "mesh": "structure_pullman_hotel_block"})
 
 
 if __name__ == "__main__":

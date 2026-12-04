@@ -85,7 +85,9 @@ MODEL_CLASS = {"carriage": "cart", "cab": "cart", "wagon": "cart", "coach": "car
                "stall": "kiosk", "booth": "kiosk", "van": "truck", "lorry": "truck", "bike": "bicycle"}
 MODEL_CLASSES = {"cart", "bus", "boat", "ship", "streetlight", "rock", "statue", "luggage", "kiosk", "truck", "car",
                  "bicycle", "motorcycle", "bench", "fountain", "animal", "bird", "dock", "sign", "table", "chair",
-                 "umbrella", "trash_bin", "fire_hydrant", "barrier"}
+                 "umbrella", "trash_bin", "fire_hydrant", "barrier", "building"}
+MODEL_CLASS.update({"house": "building", "cottage": "building", "hut": "building", "cabin": "building", "church": "building",
+                    "shed": "building", "barn": "building", "pavilion": "building", "rotunda": "building"})
 # Surfaces a review names, and the region type each one is.
 SURFACE_TYPE = {"trail": "TRAIL", "path": "TRAIL", "footpath": "TRAIL", "track": "TRAIL", "road": "ROAD", "street": "ROAD",
                 "water": "WATER", "river": "WATER", "stream": "WATER", "channel": "WATER", "pond": "WATER",
@@ -118,10 +120,11 @@ def model_candidate(entry: dict, landform_min_m: float = 10.0) -> tuple[Optional
         return None, "a surface"
     if cls in LANDFORM_CLASSES and float(entry.get("height_m") or 0.0) > landform_min_m:
         return None, "a landform"
-    if cls in BOX_CLASSES:
-        return None, "a building or wall: a card or a placeholder block, not one mesh"
     if int(entry.get("count") or 1) > 1:
         return None, "a group: not one mesh"
+    if cls in BOX_CLASSES and not entry.get("model"):
+        # One building the review asked for as a model goes on; the rest stay stand-ins.
+        return None, "a building or wall the review did not ask for as a model: a card or a placeholder block"
     if str(entry.get("rests_on") or "").startswith("unbuilt_"):
         return None, "it rests on something that is not built"
     box = entry.get("photo_box")
@@ -202,6 +205,26 @@ def _inside_structure(box, structure_boxes: list, share: float = 0.6) -> bool:
         iy = max(0.0, min(y1, uy1) - max(y0, uy0))
         covered = max(covered, ix * iy / area)
     return covered >= share
+
+
+def model_requests(run_dir: Optional[Path]) -> list[dict]:
+    """What the scene graph's review asked to have as a real 3D model in place of a stand-in:
+    `needs_model` on a built node ({"node", "name", ...}), and buildings it listed as
+    missing with `model` set ({"name", "photo_box", ...}). The stage that built the
+    stand-in reads this (Structure Placeholders for a row of buildings); single things go
+    to the object path through model_candidate."""
+    out = []
+    for it in merged_ledger(run_dir).get("items", []):
+        e = it.get("entry") if isinstance(it, dict) else None
+        if not isinstance(e, dict):
+            continue
+        if it.get("kind") == "fix" and str(e.get("issue")) == "needs_model":
+            out.append({"key": it.get("key"), "node": str(e.get("node") or ""), "name": str(e.get("name") or ""), "detail": e.get("detail"),
+                        "parts": e.get("parts") or []})
+        elif it.get("kind") == "build" and e.get("model") and e.get("photo_box"):
+            out.append({"key": it.get("key"), "node": str(e.get("node") or ""), "name": str(e.get("name") or ""),
+                        "class": _slug(e.get("class")), "photo_box": e.get("photo_box"), "detail": e.get("note")})
+    return out
 
 
 def load_json(path: Path) -> Optional[dict]:
@@ -718,6 +741,9 @@ class GraphBuildStage(PipelineStage):
                 continue
             if issue == "mistyped" and node_id.startswith("surface_"):
                 skipped.append({"key": it["key"], "why": "a region's type is set by the region map (upstream)"})
+                continue
+            if issue == "needs_model":
+                skipped.append({"key": it["key"], "why": "a real model is built where the stand-in was (Structure Placeholders for a row, the object path for one thing)"})
                 continue
             if issue not in ("wrong_size", "wrong_position"):
                 continue

@@ -38,7 +38,7 @@ from pipeline.scene_graph.graph import Node, SceneGraph
 ROOT = Path(__file__).resolve().parents[3]
 CACHE_DIR = ROOT / "cache" / "scene_graph_review"
 TODO_FILE = "scene_graph_todo.json"
-REVIEW_VERSION = 4
+REVIEW_VERSION = 5
 DEFAULT_MODEL = "anthropic:claude-sonnet-5-5"
 SOURCE = "agent review"
 INSTANCE_ROWS_MAX = 6000
@@ -48,7 +48,7 @@ AGENT_RELATIONS = ["rests_on", "floats_in", "rooted_in", "attached_to", "part_of
 MOVES = ["none", "wind_sway", "floats", "flows", "rigid", "walks", "rolls"]
 BODIES = ["static", "rooted", "floating", "dynamic", "kinematic"]
 NOT_OBJECTS = {"sky", "cloud", "clouds", "shadow", "shadows", "reflection", "reflections", "wave", "waves", "wake", "light", "haze", "fog"}
-ISSUES = ["wrong_size", "wrong_position", "mistyped", "spurious", "duplicate", "wrong_material"]
+ISSUES = ["wrong_size", "wrong_position", "mistyped", "spurious", "duplicate", "wrong_material", "needs_model"]
 
 SYSTEM = (
     "You review a scene graph built from one photograph (or painting). The graph will drive a physics engine: "
@@ -74,6 +74,12 @@ USER = (
     "2. corrections: nodes inside the picture's view that are wrong: a size or position that cannot be right for what the picture shows, a "
     "wrong type (water typed as a trail), a node for something that is not in the picture at all, a second node "
     "for the same thing, a wrong material. Up to 14. Give the node id exactly as listed.\n"
+    "A node listed with `built_as` is a stand-in: the picture's own pixels on a flat card or a plain block, right only "
+    "from where the picture was taken. When such a node is a subject of the picture that a viewer walking through the "
+    "scene would see from the side (a house in a row, a vehicle, a statue, a boat), give the issue `needs_model`: it "
+    "is then rebuilt as a real 3D model. For a row, name the row's node once, not each block, and give `parts`: one "
+    "tight box per building of the row, left to right, each round the whole of ONE building (roof to foot) and no "
+    "more. Not for distant background (a skyline, far hills), which a stand-in serves.\n"
     "3. relations: physical relations you can see between two things that the graph does not state (a boat moored "
     "to a quay, a carriage pulled by a horse, a person holding a pole, a vine growing along a wall, a thing resting "
     "on another). Up to 14. Use node ids as listed, or `new:<n>` for the n-th item of your missing list (from 0).")
@@ -88,10 +94,14 @@ SCHEMA = {"type": "object", "required": ["missing", "corrections", "relations"],
         "material": {"type": "string"},
         "moves": {"type": "string", "enum": MOVES}, "body": {"type": "string", "enum": BODIES},
         "salience": {"type": "string", "enum": ["hero", "major", "minor"]},
+        "model": {"type": "boolean", "description": "true when it must be a real 3D model, not a flat cut-out: a subject a viewer would walk round"},
         "note": {"type": "string"}}}},
     "corrections": {"type": "array", "items": {"type": "object", "required": ["node", "issue", "detail"], "properties": {
         "node": {"type": "string"}, "issue": {"type": "string", "enum": ISSUES}, "detail": {"type": "string"},
         "new_kind": {"type": "string"}, "duplicate_of": {"type": "string"},
+        "parts": {"type": "array", "description": "needs_model on a row: one box per building, left to right",
+                  "items": {"type": "object", "required": ["box"], "properties": {
+                      "name": {"type": "string"}, "box": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4}}}},
         "height_m": {"type": "number"}, "distance_m": {"type": "number"}, "material": {"type": "string"}}}},
     "relations": {"type": "array", "items": {"type": "object", "required": ["s", "p", "o"], "properties": {
         "s": {"type": "string"}, "p": {"type": "string", "enum": AGENT_RELATIONS}, "o": {"type": "string"},
@@ -356,6 +366,18 @@ LIST_KEEP = ("position", "distance_m", "height_m", "width_m", "size_m", "count",
              "status", "terrain_kind", "placed", "plan_species")
 
 
+def built_as(n) -> Optional[str]:
+    """What kind of stand-in a node's geometry is, or None for a real model or no geometry."""
+    key = str(n.get("physical_key") or n.name or "")
+    if key.startswith("graph_card_") or key.startswith("landmark_card") or key.startswith("photo_card"):
+        return "flat cut-out of the picture"
+    if key.startswith("structure_"):
+        return "the far picture on a curved wall" if key.endswith("_skyline") else "plain block carrying the picture"
+    if n.type == "Mass" and str(n.get("material") or "").endswith("(placeholder volume)"):
+        return "plain block"
+    return None
+
+
 def listing(g: SceneGraph) -> str:
     lines = ["Positions are metres, camera at the origin, +Z along the view, +X right, +Y up.", "NODES"]
     for n in g.nodes.values():
@@ -369,6 +391,8 @@ def listing(g: SceneGraph) -> str:
             kept[k] = _r(v, 1) if not isinstance(v, str) else v[:70]
             if isinstance(kept[k], list) and len(kept[k]) > 6:
                 kept[k] = kept[k][:6]
+        if built_as(n):
+            kept["built_as"] = built_as(n)
         lines.append(f"- {n.id} | {n.type} | {n.kind} | {str(n.name)[:60]}" + (f" | {json.dumps(kept, separators=(',', ':'))}" if kept else ""))
     lines.append("RELATIONS")
     for r in g.relations:
@@ -703,7 +727,7 @@ def apply_review(g: SceneGraph, review: dict, run: Any, detections: list[tuple[l
         todo_build.append({"node": nid, "name": name, "class": cls, "count": count, "photo_box": _r([x0, y0, x1, y1], 3),
                            "height_m": h, "width_m": w, "length_m": ln, "position": _r(pos, 2) if pos is not None else None,
                            "rests_on": support or m.get("rests_on"), "material": m.get("material"), "body": body, "moves": moves,
-                           "salience": m.get("salience"), "note": m.get("note")})
+                           "salience": m.get("salience"), "model": bool(m.get("model")), "note": m.get("note")})
         counts["unbuilt"] += 1
 
     for nid, ref, body in deferred:   # resting on another unbuilt thing
@@ -779,6 +803,21 @@ def apply_review(g: SceneGraph, review: dict, run: Any, detections: list[tuple[l
             g.nodes.pop(n.id, None)
             rec.update(before=f"{n.id} and {keep.id}", after=keep.id, applied=True)
             counts["merged"] += 1
+        elif issue == "needs_model":
+            # A stand-in (a card, a block carrying the photograph) for something the viewer
+            # walks round: whichever stage built the stand-in builds the model instead.
+            n.set("review.needs_model", detail, "agent-review", "", 0.6, SOURCE)
+            n.notes.append(f"[review] should be a real 3D model: {detail}")
+            rec.update(name=str(n.name), kind=str(n.kind), built_as=built_as(n))
+            parts = []
+            for q in c.get("parts") or []:
+                b = q.get("box") if isinstance(q, dict) else None
+                if b and len(b) == 4 and 0.0 <= float(b[0]) < float(b[2]) <= 1.0 and 0.0 <= float(b[1]) < float(b[3]) <= 1.0:
+                    parts.append({"name": str(q.get("name") or f"part {len(parts) + 1}")[:60], "photo_box": _r([float(v) for v in b], 3)})
+            if parts:
+                rec["parts"] = sorted(parts, key=lambda q: q["photo_box"][0])
+            todo_fix.append({**rec, "needs": "a real 3D model in place of the stand-in"})
+            counts["needs_model"] = counts.get("needs_model", 0) + 1
         else:  # wrong_size, wrong_position, wrong_material: recorded beside what was built
             sug = {k: c[k] for k in ("height_m", "distance_m", "material") if c.get(k) is not None}
             built = {k: n.get(k) for k in ("height_m", "mean_height_m", "size_m", "distance_m", "median_distance_m", "position", "material") if n.get(k) is not None}

@@ -493,9 +493,97 @@ def house_prism(photo: PILImage.Image, cam: Camera, read: RowRead, c0: int, c1: 
     tm = trimesh.Trimesh(V, F, visual=trimesh.visual.TextureVisuals(uv=T, material=material), process=False)
     cx, cz = float(np.mean(fx)), float(np.mean(fz))
     info = {"bearing_deg": float(np.degrees(np.arctan2(cx, cz))), "distance_m": float(math.hypot(cx, cz)), "height_m": height,
-            "width_m": width, "depth_m": back, "base_y": base,
+            "width_m": width, "depth_m": back, "base_y": base, "centre": [cx, cz], "along": [float(u[0]), float(u[2])],
             "photo_box": [c0 / W, float(np.min(top_r)) / H, c1 / W, float(np.max(foot_r)) / H]}
     return tm, info
+
+
+def houses_from_boxes(read: RowRead, boxes: list, W: int, min_px: int = 24) -> list[tuple[int, int, Optional[list]]]:
+    """The row's houses when something that can see (a review) has boxed each one:
+    (c0, c1, box) left to right, neighbours meeting halfway where their boxes overlap or
+    leave a gap narrower than `min_px`; a stretch of the row no box covers keeps the
+    reader's own split there, with no box."""
+    lo, hi = int(read.cols.min()), int(read.cols.max()) + 1
+    bs = sorted(([float(v) for v in b] for b in boxes if b and len(b) == 4), key=lambda b: b[0])
+    spans = [[int(np.clip(round(b[0] * W), lo, hi)), int(np.clip(round(b[2] * W), lo, hi)), b] for b in bs]
+    spans = [sp for sp in spans if sp[1] - sp[0] >= min_px]
+    for a, b in zip(spans, spans[1:]):
+        if b[0] - a[1] < min_px:
+            a[1] = b[0] = (a[1] + b[0]) // 2
+    out: list[tuple[int, int, Optional[list]]] = [(a, b, box) for a, b, box in spans if b - a >= min_px]
+    covered = np.zeros(hi, dtype=bool)
+    for a, b, _ in out:
+        covered[a:b] = True
+    for c0, c1 in read.houses:
+        free = np.flatnonzero(~covered[c0:c1])
+        if free.size >= max(min_px, 0.6 * (c1 - c0)):
+            out.append((c0 + int(free.min()), c0 + int(free.max()) + 1, None))
+    return sorted(out, key=lambda t: t[0])
+
+
+def house_crop(photo: PILImage.Image, read: RowRead, c0: int, c1: int, min_side: int = 768,
+               mask: Optional[np.ndarray] = None) -> Optional[PILImage.Image]:
+    """One house cut out of the photograph (RGBA), what a model generator is shown when
+    the house is to be a real 3D model: `mask` (the photograph's size) when a segmenter
+    cut the house out, else its columns from its roofline to its foot."""
+    W, H = photo.size
+    cols = np.arange(max(0, c0), min(W, c1))
+    cols = cols[read.top[cols] >= 0]
+    if cols.size < 8:
+        return None
+    if mask is not None and mask[:, c0:c1].sum() >= 64:
+        ys = np.flatnonzero(mask[:, c0:c1].any(axis=1))
+        y0, y1 = int(ys.min()), int(ys.max()) + 1
+        alpha = (mask[y0:y1, c0:c1] * 255).astype(np.uint8)
+    else:
+        y0, y1 = int(read.top[cols].min()), int(read.foot[cols].max()) + 1
+        if y1 - y0 < 8:
+            return None
+        alpha = np.zeros((y1 - y0, c1 - c0), dtype=np.uint8)
+        for c in cols:
+            alpha[int(read.top[c]) - y0:int(read.foot[c]) + 1 - y0, c - c0] = 255
+    rgba = np.dstack([np.asarray(photo.convert("RGB"))[y0:y1, c0:c1], alpha])
+    img = PILImage.fromarray(rgba, "RGBA")
+    f = min_side / float(max(img.size))
+    if f > 1.0:
+        img = img.resize((int(round(img.width * f)), int(round(img.height * f))), PILImage.LANCZOS)
+    return img
+
+
+def fit_model(tm: trimesh.Trimesh, toward: np.ndarray, info: dict, stretch: tuple[float, float] = (0.8, 1.25)) -> tuple[trimesh.Trimesh, dict]:
+    """A generated house stood where its prism would stand (the same frame: camera at the
+    origin, +Z along the view). Turned about the vertical so the side the generator saw
+    faces the camera, and scaled so its roof reaches the photograph's roofline (what
+    stands behind the row shows over a house that falls short of it). A house whose
+    ground floor a hedge hid comes out squat: its shape is drawn towards the prism's,
+    taller and narrower each within `stretch` (a model is not a rubber sheet), and what
+    width is left over overlaps its neighbours. Front on the facade line, foot on the base."""
+    V = np.asarray(tm.vertices, dtype=float).copy()
+    cx, cz = info["centre"]
+    u = np.array([info["along"][0], 0.0, info["along"][1]])
+    n = np.array([-u[2], 0.0, u[0]])
+    if n[0] * cx + n[2] * cz < 0:                       # away from the camera
+        n = -n
+    th = math.atan2(-cx, -cz) - math.atan2(float(toward[0]), float(toward[2]))
+    c, s_ = math.cos(th), math.sin(th)
+    V = np.stack([V[:, 0] * c + V[:, 2] * s_, V[:, 1], -V[:, 0] * s_ + V[:, 2] * c], axis=1)
+    along = V @ u
+    w, h = float(along.max() - along.min()), float(V[:, 1].max() - V[:, 1].min())
+    r = (float(info["height_m"]) / max(h, 1e-6)) / (float(info["width_m"]) / max(w, 1e-6))    # > 1: too squat
+    qv = float(np.clip(math.sqrt(r), *stretch))
+    qu = float(np.clip(1.0 / math.sqrt(r), *stretch))
+    k = float(info["height_m"]) / max(h * qv, 1e-6)
+    V *= k
+    V[:, 1] *= qv
+    V += ((qu - 1.0) * (V @ u))[:, None] * u[None, :]
+    along, out = V @ u, V @ n
+    centre = np.array([cx, 0.0, cz])
+    V += u * (float(centre @ u) - 0.5 * float(along.max() + along.min())) + n * (float(centre @ n) - float(out.min()))
+    V[:, 1] += float(info["base_y"]) - float(V[:, 1].min())
+    fitted = tm.copy()
+    fitted.vertices = V
+    return fitted, {"scale": k, "taller": qv, "narrower": qu, "model_width_m": float(along.max() - along.min()),
+                    "model_depth_m": float(out.max() - out.min()), "turn_deg": math.degrees(th)}
 
 
 def skyline_wall(photo: PILImage.Image, cam: Camera, read: RowRead, distance_m: float, n_u: int = 64, n_v: int = 10,
