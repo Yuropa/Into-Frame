@@ -369,6 +369,38 @@ class StructurePlaceholdersStage(PipelineStage):
 
 
     # ── rows ────────────────────────────────────────────────────────────────
+    def _photo_without_people(self, context: PipelineContext, photo: PILImage.Image) -> PILImage.Image:
+        """The photograph with its detected people painted out, for geometry that carries it.
+
+        People are erased from the scene, but a row's facade is the photograph projected,
+        and the two figures on San Francisco's steps stood on it. Each person box found in
+        the photograph itself (Object Labeling's photo_detections) is filled in from the
+        pixels around it."""
+        try:
+            import cv2
+            found = context.input_object("photo_detections") or []
+            W, H = photo.size
+            mask = np.zeros((H, W), dtype=np.uint8)
+            done = 0
+            for d in found:
+                box = d.get("photo_box") if isinstance(d, dict) else None
+                if not box or str(d.get("class") or "").lower() not in ("person", "people", "pedestrian", "man", "woman", "child"):
+                    continue
+                x, y, w, h = (float(v) for v in box)
+                if w * h > 0.02 * W * H:      # a figure that fills the frame is not a fill-in job
+                    continue
+                x0, y0 = max(0, int(x - 0.15 * w)), max(0, int(y - 0.15 * h))
+                x1, y1 = min(W, int(math.ceil(x + 1.15 * w))), min(H, int(math.ceil(y + 1.15 * h)))
+                mask[y0:y1, x0:x1] = 255
+                done += 1
+            if done:
+                rgb = cv2.inpaint(np.asarray(photo.convert("RGB")), mask, 5, cv2.INPAINT_TELEA)
+                self.log_info(f"Rows: {done} person box(es) in the photograph filled in before it is projected")
+                return PILImage.fromarray(rgb)
+        except Exception as e:  # the row is still worth building from the photograph as it is
+            self.log_info(f"Rows: people not painted out of the photograph ({e})")
+        return photo
+
     def _build_rows(self, context: PipelineContext, cfg, scene, plan, landmarks: list[dict], photo: PILImage.Image, cam,
                     yaw: float, camera_xz: tuple[float, float], far_clip: float, far_start: float, height_map, grid_m: float,
                     ground_y, records: list[dict]) -> set[str]:
@@ -602,7 +634,7 @@ class StructurePlaceholdersStage(PipelineStage):
         rows_done: set[str] = set()
         if cfg.rows and photo is not None:
             try:
-                rows_done = self._build_rows(context, cfg, scene, plan, landmarks, photo, cam, yaw, camera_xz, far_clip,
+                rows_done = self._build_rows(context, cfg, scene, plan, landmarks, self._photo_without_people(context, photo), cam, yaw, camera_xz, far_clip,
                                              far_start, height_map, grid_m, ground_y, records)
             except Exception as exc:  # noqa: BLE001
                 self.log_warning(f"Rows: not built ({type(exc).__name__}: {exc})")

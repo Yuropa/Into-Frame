@@ -236,6 +236,27 @@
         </div>
         <p class="scene__links"><a class="btn btn--primary" href="viewer/#impressionist-paris">Walk around Impressionist Paris</a></p>
       </article>
+
+      <article class="scene" aria-labelledby="scene-san-francisco">
+        <h3 id="scene-san-francisco">San Francisco<a class="headerlink" href="#scene-san-francisco" aria-label="Link to this scene">#</a></h3>
+        <p>A telephoto photograph of a row of houses with the city skyline behind, the first long-lens source. The row is built as ten houses in 3D that carry the photograph, with the skyline as a far backdrop. Still wrong: away from the photograph's view the surroundings are soft, the far trees are flat, and the houses' feet smear into the lawn.</p>
+        <div class="scene__media">
+          <figure class="compare" style="--pos: 50%">
+            <div class="compare__frame" style="aspect-ratio: 960 / 640">
+              <img src="media/san-francisco/render.jpg" width="960" height="640" alt="The rebuilt row of houses and skyline rendered from the photograph's viewpoint" loading="lazy" />
+              <img class="compare__top" src="media/san-francisco/photo.jpg" width="960" height="640" alt="The original photograph of a row of houses in front of the San Francisco skyline" loading="lazy" />
+              <span class="compare__tag compare__tag--l" aria-hidden="true">Original</span><span class="compare__tag compare__tag--r" aria-hidden="true">Rebuilt</span>
+            </div>
+            <input class="compare__range" type="range" min="0" max="100" value="50" aria-label="San Francisco: how much of the original to show" />
+            <figcaption>Original | rebuilt scene</figcaption>
+          </figure>
+          <figure>
+            <video class="clip" style="aspect-ratio: 960 / 640" src="media/san-francisco/anim.mp4" poster="media/san-francisco/render.jpg" width="960" height="640" muted loop playsinline controls preload="none" aria-label="Ten seconds of the San Francisco scene in motion"></video>
+            <figcaption>The scene's motion: grass and trees in the wind.</figcaption>
+          </figure>
+        </div>
+        <p class="scene__links"><a class="btn btn--primary" href="viewer/#san-francisco">Walk around San Francisco</a></p>
+      </article>
       </section>
 
       <section aria-labelledby="method">
@@ -375,7 +396,7 @@
         <a class="card" href="viewer/#shark-fin"><img src="images/viewer-shark-fin.jpg" width="1200" height="750" alt="" loading="lazy" /><div class="card__body"><p class="card__title">Shark Fin</p><p class="card__text">A sea stack at dusk · about 24 MB</p></div></a>
         <a class="card" href="viewer/#mount-rainier"><img src="images/viewer-mount-rainier.jpg" width="1200" height="750" alt="" loading="lazy" /><div class="card__body"><p class="card__title">Mount Rainier</p><p class="card__text">A wildflower meadow · about 27 MB</p></div></a>
       </div>
-      <p class="meta">The viewer needs WebGL; each scene downloads once. The three early builds (Iceland, Irises, Impressionist Paris) are in the viewer's scene list too, at about 45 MB each. The scenes are rebuilt from the pipeline's latest round; the bundle format is described in <a href="https://github.com/Yuropa/Into-Frame/blob/main/docs/viewer/FORMAT.md">FORMAT.md</a>.</p>
+      <p class="meta">The viewer needs WebGL; each scene downloads once. The four early builds (Iceland, Irises, Impressionist Paris, San Francisco) are in the viewer's scene list too, at about 45 MB each. The scenes are rebuilt from the pipeline's latest round; the bundle format is described in <a href="https://github.com/Yuropa/Into-Frame/blob/main/docs/viewer/FORMAT.md">FORMAT.md</a>.</p>
       </section>
 
       <section aria-labelledby="run">

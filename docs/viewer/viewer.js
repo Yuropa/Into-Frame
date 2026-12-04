@@ -5,7 +5,7 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { XRControllerModelFactory } from 'three/addons/webxr/XRControllerModelFactory.js';
 
-const SCENES = { 'paris': 'Paris', 'shark-fin': 'Shark Fin', 'mount-rainier': 'Mount Rainier', 'iceland': 'Iceland', 'irises': 'Irises', 'impressionist-paris': 'Impressionist Paris' };
+const SCENES = { 'paris': 'Paris', 'shark-fin': 'Shark Fin', 'mount-rainier': 'Mount Rainier', 'iceland': 'Iceland', 'irises': 'Irises', 'impressionist-paris': 'Impressionist Paris', 'san-francisco': 'San Francisco' };
 // The animated water's shader, shared with scripts/render-scene.py --animate.
 const WATER_GLSL = fetch(new URL('water.glsl', import.meta.url)).then((r) => (r.ok ? r.text() : null)).catch(() => null);
 // The scene's shade and air (lighting.glsl), shared with render-scene.py and Unity.

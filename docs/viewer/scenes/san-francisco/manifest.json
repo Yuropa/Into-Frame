@@ -1,0 +1,152 @@
+{
+ "format": 1,
+ "name": "San Francisco",
+ "slug": "san-francisco",
+ "run": "2810784b-94cd-2207-f59a-709d15b2285b",
+ "round": "r8",
+ "built": "2026-12-04T08:54:08+00:00",
+ "camera": {
+  "position": [
+   -0.1032,
+   -0.0154,
+   -0.0053
+  ],
+  "forward": [
+   0.000932,
+   8.1e-05,
+   1.0
+  ],
+  "up": [
+   1.6e-05,
+   1.0,
+   -8.1e-05
+  ],
+  "fovYDeg": 18.896,
+  "aspect": 1.5,
+  "eyeHeightM": 1.597,
+  "walkRadiusM": 3.0
+ },
+ "sky": {
+  "image": "sky.jpg",
+  "yawDeg": -0.053392099157121245,
+  "driftDegS": 0.08,
+  "cone": {
+   "image": "sky_cone.jpg",
+   "rect": [
+    0.452148,
+    0.430176,
+    0.547852,
+    0.569824
+   ]
+  }
+ },
+ "env": "env.glb",
+ "water": null,
+ "waterCone": null,
+ "models": {
+  "structure_painted_ladies_row_9": "models/structure_painted_ladies_row_9.glb",
+  "category_mesh_tree_4_v1": "models/category_mesh_tree_4_v1.glb",
+  "category_mesh_bush_0_card": "models/category_mesh_bush_0_card.glb",
+  "structure_painted_ladies_row_5": "models/structure_painted_ladies_row_5.glb",
+  "structure_painted_ladies_row_2": "models/structure_painted_ladies_row_2.glb",
+  "structure_painted_ladies_row_3": "models/structure_painted_ladies_row_3.glb",
+  "structure_painted_ladies_row_skyline": "models/structure_painted_ladies_row_skyline.glb",
+  "category_mesh_tree_0_v2": "models/category_mesh_tree_0_v2.glb",
+  "structure_painted_ladies_row_1": "models/structure_painted_ladies_row_1.glb",
+  "structure_painted_ladies_row_10": "models/structure_painted_ladies_row_10.glb",
+  "structure_painted_ladies_row_4": "models/structure_painted_ladies_row_4.glb",
+  "category_mesh_car_0": "models/category_mesh_car_0.glb",
+  "structure_painted_ladies_row_7": "models/structure_painted_ladies_row_7.glb",
+  "structure_painted_ladies_row_6": "models/structure_painted_ladies_row_6.glb",
+  "category_mesh_tree_1_v1": "models/category_mesh_tree_1_v1.glb",
+  "structure_painted_ladies_row_8": "models/structure_painted_ladies_row_8.glb",
+  "category_mesh_tree_2_v1": "models/category_mesh_tree_2_v1.glb",
+  "category_mesh_tree_0": "models/category_mesh_tree_0.glb",
+  "category_mesh_tree_1": "models/category_mesh_tree_1.glb",
+  "category_mesh_tree_1_v2": "models/category_mesh_tree_1_v2.glb"
+ },
+ "instances": "instances.json",
+ "grass": {
+  "file": "grass.bin",
+  "count": 25000,
+  "bladesNear": 14,
+  "bladesFar": 3,
+  "bladeWidthM": 0.007,
+  "segments": 4,
+  "sway": "grass_field"
+ },
+ "terrain": {
+  "detail": {
+   "image": "terrain_detail.jpg",
+   "periodM": 4.0,
+   "gain": 1.0
+  }
+ },
+ "motion": {
+  "wind": {
+   "dir": [
+    0.899835,
+    0.43623
+   ],
+   "speedMs": 1.54,
+   "gustiness": 0.2
+  },
+  "water": null,
+  "vegetation": {
+   "category_mesh_bush_0": {
+    "amplitudeRad": 0.04451,
+    "frequencyHz": 0.9,
+    "heightM": 2.57
+   },
+   "category_mesh_tree_1": {
+    "amplitudeRad": 0.037,
+    "frequencyHz": 0.5,
+    "heightM": 10.0
+   },
+   "category_mesh_tree_2": {
+    "amplitudeRad": 0.037,
+    "frequencyHz": 0.5,
+    "heightM": 10.0
+   },
+   "category_mesh_tree_4": {
+    "amplitudeRad": 0.02967,
+    "frequencyHz": 0.45,
+    "heightM": 10.0
+   },
+   "category_mesh_tree_0": {
+    "amplitudeRad": 0.037,
+    "frequencyHz": 0.5,
+    "heightM": 10.0
+   },
+   "grass_field": {
+    "amplitudeRad": 0.17802,
+    "frequencyHz": 1.4,
+    "heightM": 0.0
+   }
+  }
+ },
+ "light": {
+  "sunDir": [
+   -0.32191,
+   0.766044,
+   -0.556373
+  ],
+  "sunColor": [
+   1.0,
+   0.9882,
+   0.949
+  ],
+  "sunIntensity": 4.9,
+  "ambient": [
+   0.00093,
+   0.06959,
+   0.09643
+  ],
+  "exposure": 1.0
+ },
+ "bytes": 53557537,
+ "physics": {
+  "file": "physics.json",
+  "version": 1
+ }
+}
