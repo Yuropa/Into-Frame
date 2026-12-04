@@ -26,15 +26,20 @@ import numpy as np
 
 FROZEN_PREFIX = ("landmark_card", "graph_card_", "billboard", "image:", "terrain", "formation", "water_")
 FROZEN_EXACT = ("water", "sky", "skybox")
-FROZEN_WITHIN = ("backdrop", "far_field", "treeline")
+FROZEN_WITHIN = ("backdrop", "far_field", "treeline", "skyline")
 IOU_MIN = 0.75        # a touched object's box in the photograph against the box it had
 IOU_GAIN = 0.05       # ... or it must match its own detection better by this much
 FAR_SHARE = 0.95      # of the scene's far clip
 
 
 def is_frozen(o: dict) -> bool:
-    """A photo cut-out, a backdrop or an environment mesh: never moved, never scaled."""
-    if o.get("billboard") or o.get("isBillboard"):
+    """A photo cut-out, a backdrop or an environment mesh: never moved, never scaled.
+
+    So is anything drawn unlit: it carries the photograph by projection from the camera (a
+    row of houses, the skyline behind it), and a slide along its viewing ray keeps its
+    picture while changing what it stands in front of. San Francisco's skyline, scaled to
+    0.13 and drawn 58 m out, covered the houses it belongs behind (2026-12-04)."""
+    if o.get("billboard") or o.get("isBillboard") or o.get("unlit"):
         return True
     for k in ("mesh", "name"):
         v = str(o.get(k) or "").lower()

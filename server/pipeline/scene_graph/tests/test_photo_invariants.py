@@ -67,6 +67,13 @@ def test_outside_the_photograph_is_free_and_detection_gain_counts():
     assert not ok
 
 
+def test_photo_projected_objects_are_frozen():
+    # a skyline wall and a house of a row carry the photograph by projection: never moved
+    assert pi.is_frozen({"name": "skyline behind Painted Ladies row", "mesh": "structure_painted_ladies_row_skyline"})
+    assert pi.is_frozen({"name": "Painted Ladies row: house 3", "mesh": "structure_painted_ladies_row_3", "unlit": True})
+    assert not pi.is_frozen({"name": "bench", "mesh": "category_mesh_bench_0"})
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):
