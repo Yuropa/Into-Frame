@@ -19,10 +19,16 @@ One iteration:
   d. The run is rebuilt from that stage (scripts/hybrid-run.sh) under the GPU lock, with a
      memory watchdog. The state before is kept as a transient snapshot.
   e. The scene is exported to the site and judged by both judges (ring, coverage).
-  f. Kept when the ring score is not lower by more than --ring-drop (0.4, the spread of two
-     rebuilds) and coverage by more than --coverage-drop (0.5). Otherwise the snapshot and
-     the site bundle are put back and the iteration's actions are listed as rejected, so
-     the next iteration does not try them again.
+  f. Kept only on evidence of gain, never on the absence of loss: the ring score (the mean
+     of two judgments) rises by at least --ring-gain (0.2), or coverage rises by at least
+     --coverage-gain (0.5) with the ring score not lower. And always rejected when the
+     photograph's own view (the judge's 0 degree view) drops by more than --photo-drop
+     (0.25), or when the photo-fidelity check fails (scripts/photo-fidelity.py: the scene
+     drawn from the photograph's viewpoint against the photograph, before and after; a
+     hero object whose outline match collapses, or a frame that reads worse, is a
+     reject whatever the judges say -- that is the Eiffel Tower moved out of the picture).
+     Otherwise the snapshot and the site bundle are put back and the iteration's actions
+     are listed as rejected, so the next iteration does not try them again.
   g. scratch/loop/<slug>/history.json records it. The loop stops when nothing new is
      pending, the deadline leaves no room, or two iterations in a row were rejected.
 
@@ -158,8 +164,9 @@ def main() -> int:
     ap.add_argument("--site", type=Path, default=ROOT / "scratch" / "r6" / "final" / "site")
     ap.add_argument("--port", type=int, default=8870)
     ap.add_argument("--near-model-m", type=float, default=120.0)
-    ap.add_argument("--ring-drop", type=float, default=0.4)
-    ap.add_argument("--coverage-drop", type=float, default=0.5)
+    ap.add_argument("--ring-gain", type=float, default=0.2, help="accept when the ring score rises by at least this")
+    ap.add_argument("--coverage-gain", type=float, default=0.5, help="... or coverage by this, with the ring score not lower")
+    ap.add_argument("--photo-drop", type=float, default=0.25, help="always reject when the judge's photo view drops by more")
     ap.add_argument("--dry-run", action="store_true", help="stop after choosing the stage")
     a = ap.parse_args()
 
@@ -197,6 +204,20 @@ def main() -> int:
             sh([PY, "scripts/ring-judge.py", str(run), slug, str(d), "--port", str(a.port)] + q, CPU, work / f"ring_{i}.log")
         return load(d / "judge.json")
 
+    def fidelity(i: int, against: int = None):
+        """The scene from the photograph's viewpoint against the photograph (scripts/photo-fidelity.py)."""
+        d = work / f"fid_{i}"
+        if not (d / "fidelity.json").is_file():
+            cmd = [PY, "scripts/photo-fidelity.py", str(run), slug, str(d), "--port", str(a.port)]
+            if against is not None and (work / f"fid_{against}" / "fidelity.json").is_file():
+                cmd += ["--against", str(work / f"fid_{against}" / "fidelity.json")]
+            sh(cmd, CPU, work / f"fid_{i}.log")
+        return load(d / "fidelity.json")
+
+    def photo_view(r: dict):
+        v = (r or {}).get("per_view_lifelike") or {}
+        return v.get("0")
+
     def refresh_graph() -> int:
         return sh([PY, "scripts/replay-stage.py", str(run), "Scene Graph", "--out", str(run / "Scene Graph")], CPU, work / "graph.log")
 
@@ -223,6 +244,8 @@ def main() -> int:
         extra_path.write_text(json.dumps({"build": [], "fix": fixes}, indent=1))
         reject_path.write_text(json.dumps(rejected, indent=1))
         c0 = coverage(f"loop{i}pre")
+        f0 = fidelity(i)
+        it.update({"photo_view_before": photo_view(r0), "fidelity_before": f0})
         it.update({"ring_before": r0["overall"], "coverage_before": c0, "picture_fixes": fixes, "unactionable": unactionable,
                    "counts_before": counts_3d(a.site, slug)})
         say(f"[{slug}] standing: ring {r0['overall']:.2f}, coverage {c0}; picture review: {len(fixes)} fix(es), "
@@ -305,17 +328,40 @@ def main() -> int:
             new_cov = coverage(label)
             ok = new_ring is not None
         it.update({"ring_after": new_ring, "coverage_after": new_cov, "counts_after": counts_3d(a.site, slug)})
-        # f. keep or roll back
-        keep = bool(ok and new_ring >= r0["overall"] - a.ring_drop
-                    and (c0 is None or new_cov is None or new_cov >= c0 - a.coverage_drop))
+        # f. keep or roll back: gain is needed, and the photograph's own view is never traded away
+        why_not = []
+        gain = None
+        if ok:
+            f1 = fidelity(i + 1, against=i)
+            pv0, pv1 = photo_view(r0), photo_view(r1)
+            it.update({"photo_view_after": pv1, "fidelity_after": f1})
+            ring_gain = new_ring - r0["overall"]
+            cov_gain = (new_cov - c0) if (c0 is not None and new_cov is not None) else None
+            if ring_gain >= a.ring_gain:
+                gain = f"ring +{ring_gain:.2f}"
+            elif cov_gain is not None and cov_gain >= a.coverage_gain and ring_gain >= 0.0:
+                gain = f"coverage +{cov_gain:.2f} with ring {ring_gain:+.2f}"
+            else:
+                why_not.append(f"no gain: ring {ring_gain:+.2f} (needs +{a.ring_gain:g}), coverage "
+                               + (f"{cov_gain:+.2f}" if cov_gain is not None else "unknown") + f" (needs +{a.coverage_gain:g} with ring not lower)")
+            if pv0 is not None and pv1 is not None and pv1 < pv0 - a.photo_drop:
+                why_not.append(f"the photograph's own view fell {pv0:g} -> {pv1:g} on the judge")
+            cmp_ = (f1 or {}).get("against")
+            if f1 is None or (f0 is not None and cmp_ is None):
+                why_not.append("no photo-fidelity measurement of the new build")
+            elif cmp_ is not None and not cmp_.get("ok"):
+                why_not += list(cmp_.get("reasons") or ["photo fidelity fell"])
+        it.update({"gain": gain, "why_not": why_not})
+        keep = bool(ok and not why_not)
         if keep:
             rejects_in_a_row = 0
             it["decision"] = "accepted"
-            say(f"[{slug}] accepted: ring {r0['overall']:.2f} -> {new_ring:.2f}, coverage {c0} -> {new_cov}", log)
+            say(f"[{slug}] accepted ({gain}): ring {r0['overall']:.2f} -> {new_ring:.2f}, coverage {c0} -> {new_cov}", log)
         else:
             rejects_in_a_row += 1
             it["decision"] = "rejected" if ok else "failed"
-            say(f"[{slug}] {it['decision']}: ring {r0['overall']:.2f} -> {new_ring}, coverage {c0} -> {new_cov}; putting the state back", log)
+            say(f"[{slug}] {it['decision']}: ring {r0['overall']:.2f} -> {new_ring}, coverage {c0} -> {new_cov}; "
+                + ("; ".join(why_not) or "the rebuild or its judging failed") + "; putting the state back", log)
             # The snapshot tool refuses while any pipeline or render is alive: wait for it, up to ten minutes.
             for _ in range(60):
                 rc = sh(["bash", "-c", f"source ~/miniconda3/etc/profile.d/conda.sh; conda activate frame; python scripts/scene-snapshot.py restore '{scene}' --tag {TMP_TAG}"],
@@ -335,6 +381,11 @@ def main() -> int:
                 nxt.rename(work / f"ring_{i + 1}_rejected_{int(time.time())}")
             if (work / f"ring_{i}").is_dir():
                 shutil.copytree(work / f"ring_{i}", nxt)        # the standing build's judgment carries over
+            fn = work / f"fid_{i + 1}"
+            if fn.is_dir():
+                fn.rename(work / f"fid_{i + 1}_rejected_{int(time.time())}")
+            if (work / f"fid_{i}").is_dir():
+                shutil.copytree(work / f"fid_{i}", fn)
         if keep or it.get("restored"):
             if snap_dir.is_dir() and snap_dir.name == TMP_TAG and snap_dir.parent.parent == ROOT / "output" / "snapshots":
                 shutil.rmtree(snap_dir)

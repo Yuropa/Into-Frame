@@ -13,17 +13,24 @@ What it does, per kind of entry (nothing is keyed on a scene):
   build     the thing is cut out of the photograph inside its box (box-prompted SAM2;
             a building row or a wall takes its whole box) and stood as one upright card
             facing the camera where the ray through the box's foot meets the ground or
-            the water, at the height the box's top gives there, clamped to the
-            reviewer's size range. A card is a stand-in, not a model: the node says
+            the water, at the height the box's top gives there (the photograph's, not
+            the reviewer's). A card is a stand-in, not a model: the node says
             representation `card`. People are not built (the project erases people),
             ground-level things (a trail, paving) and things with no box foot are left
             for an upstream rebuild, and each skip records why.
-  size      an object whose built height is more than `size_factor` away from the
-            reviewer's is scaled to it. Something past `far_m` has no ground contact to
-            fix its distance, so it keeps the angular size the photograph gave it: its
-            distance grows with its height (held inside the far clip).
-  position  an object whose distance is more than `distance_factor` away from the
-            reviewer's moves along its own bearing to that distance.
+  size      an object in the photograph whose built height is more than `size_factor`
+  position  (or distance more than `distance_factor`) away from the reviewer's slides
+            along its own viewing ray, its scale changing in proportion, so its picture
+            from the photograph's viewpoint does not change; and only when the ground
+            is there to stand on at the new distance. Outside the photograph an object
+            is scaled or moved outright.
+
+The photograph is ground truth from its own viewpoint (photo_invariants.py): no action
+changes an in-view object's bearing, elevation or apparent size, nothing goes past the
+far limit every renderer draws, and the photograph's own pixels stood up in the scene
+(landmark and photo cards, billboards, backdrops, the far field) are never moved or
+scaled. Each action on a standing object is checked by projection afterwards and put
+back when it fails; the ledger's `skipped` then carries `rejected: true` and the numbers.
   spurious  a population the review marked as not in the picture is removed; a
             flagged treeline backdrop is removed.
   support   a placement the graph flagged as resting on nothing is set down on its
@@ -55,6 +62,7 @@ import numpy as np
 from pipeline.pipeline_context import ContextKey, PipelineContext
 from pipeline.pipeline_stage import PipelineStage, PipelineStageConfiguration
 from scene.scene import Scene
+from pipeline.scene_graph import photo_invariants as pinv
 
 MARKER = "graph_build_applied"
 LEDGER_FILE = "graph_build.json"
@@ -171,6 +179,29 @@ def _iou(a, b) -> float:
     inter = iw * ih
     union = (ax1 - ax0) * (ay1 - ay0) + (bx1 - bx0) * (by1 - by0) - inter
     return inter / union if union > 0 else 0.0
+
+
+def _inside_structure(box, structure_boxes: list, share: float = 0.6) -> bool:
+    """A to-do box (normalised x0, y0, x1, y1) that lies mostly inside the union of the
+    boxes Structure Placeholders built: a house in a built row, a tower on the built skyline."""
+    try:
+        x0, y0, x1, y1 = (float(v) for v in box)
+    except (TypeError, ValueError):
+        return False
+    area = max(1e-9, (x1 - x0) * (y1 - y0))
+    covered = 0.0
+    for b in structure_boxes:
+        ix = max(0.0, min(x1, b[2]) - max(x0, b[0]))
+        iy = max(0.0, min(y1, b[3]) - max(y0, b[1]))
+        covered = max(covered, ix * iy / area)
+    # a row and its skyline together: boxes that straddle the roofline
+    if len(structure_boxes) > 1:
+        ux0, uy0 = min(b[0] for b in structure_boxes), min(b[1] for b in structure_boxes)
+        ux1, uy1 = max(b[2] for b in structure_boxes), max(b[3] for b in structure_boxes)
+        ix = max(0.0, min(x1, ux1) - max(x0, ux0))
+        iy = max(0.0, min(y1, uy1) - max(y0, uy0))
+        covered = max(covered, ix * iy / area)
+    return covered >= share
 
 
 def load_json(path: Path) -> Optional[dict]:
@@ -390,14 +421,158 @@ class GraphBuildStage(PipelineStage):
         skipped: list[dict] = []
         far_clip = float(ed.scene.get("farClipPlane") or 0.0)
 
+        limit = pinv.far_limit(far_clip)
+        intr = context.input_intrinsics(ContextKey.INTRINSICS)
+        photo_img = context.input_image(ContextKey.INPUT)
+
+        def box_of(o: dict) -> Optional[list]:
+            """The object's box in the photograph, from its mesh bounds where it stands."""
+            b = ed.mesh_bounds(str(o.get("mesh") or ""))
+            if b is None or intr is None:
+                return None
+            pts = pinv.corners(b[0], b[1], _v(o.get("scale"), (1, 1, 1)), float(_v(o.get("rotation"))[1]), _v(o.get("position")))
+            return pinv.screen_box(ed.R, ed.t, intr.fx, intr.fy, intr.px, intr.py, intr.width, intr.height, pts)
+
+        def detection_box(o: dict) -> Optional[list]:
+            if photo_img is None or not isinstance(o.get("sourceIndex"), int):
+                return None
+            pb = (context.input_object(f"metadata_{o['sourceIndex']}") or {}).get("photo_box")
+            if not pb or len(pb) != 4:
+                return None
+            w, h = photo_img.image.size
+            return [pb[0] / w, pb[1] / h, (pb[0] + pb[2]) / w, (pb[1] + pb[3]) / h]
+
+        def distance_of(o: dict) -> float:
+            ext = ed.object_extent(o)
+            return ed.bearing_distance(ext[2] if ext is not None else _v(o.get("position")))[1]
+
+        def reject(key: str, why: str, nums: Optional[dict] = None) -> None:
+            skipped.append({"key": key, "why": why, "rejected": True, **({"numbers": nums} if nums else {})})
+
+        def untouchable(o: dict, key: str) -> bool:
+            if pinv.is_frozen(o):
+                reject(key, f"'{o.get('name') or o.get('mesh')}' is the photograph's own pixels stood in the scene (a card, a backdrop) "
+                            "or an environment mesh: never moved or scaled")
+                return True
+            if ed.mesh_bounds(str(o.get("mesh") or "")) is None:
+                reject(key, f"'{o.get('name') or o.get('mesh')}' has no bounds to check its picture by: not touched")
+                return True
+            return False
+
         def do(action: dict, key: str, why: str) -> Optional[dict]:
+            kind = str(action.get("action"))
+            o = None
+            if kind in ("move", "scale", "rotate") and action.get("target"):
+                try:
+                    o = ed.find(action["target"])
+                except EditError:
+                    o = None
+                if o is not None and untouchable(o, key):
+                    return None
+            state = (dict(o["position"]) if isinstance(o.get("position"), dict) else o.get("position"),
+                     dict(o["scale"]) if isinstance(o.get("scale"), dict) else o.get("scale")) if o is not None else None
+            before = box_of(o) if o is not None else None
+            n_applied = len(ed.applied)
             try:
                 rec = ed.apply({**action, "why": why}, who="graph_build")
-                applied.append({"key": key, "action": action.get("action"), "note": rec.get("note"), "why": why})
-                return rec
             except EditError as exc:
                 skipped.append({"key": key, "why": f"the editor refused: {exc}"})
                 return None
+            if kind == "place" and rec.get("position") is not None:
+                d_place = ed.bearing_distance(_v(rec["position"]))[1]
+                if d_place > limit + 1e-6:
+                    placed = next((x for x in ed.objects if x.get("id") == rec.get("id")), None)
+                    if placed is not None:
+                        ed.objects.remove(placed)
+                    del ed.applied[n_applied:]
+                    reject(key, f"it would stand {d_place:.0f} m away, past the {limit:.0f} m every renderer draws",
+                           {"distance_m": round(d_place, 1), "far_limit_m": round(limit, 1)})
+                    return None
+            if o is not None:
+                ok, reason, nums = pinv.verdict(before, box_of(o), detection_box(o), distance_of(o), limit)
+                if not ok:
+                    o["position"], o["scale"] = state
+                    del ed.applied[n_applied:]
+                    reject(key, f"put back: {reason} (wanted: {why})", nums)
+                    return None
+            applied.append({"key": key, "action": action.get("action"), "note": rec.get("note"), "why": why})
+            return rec
+
+        def slide(o: dict, k: float, key: str, why: str, on: Optional[str]) -> bool:
+            """The object k times as far along its viewing ray and k times as large (its
+            picture unchanged). With `on`, only when that surface is under its foot there."""
+            if untouchable(o, key):
+                return False
+            b = ed.mesh_bounds(str(o.get("mesh") or ""))
+            state = (o.get("position"), o.get("scale"))
+            before = box_of(o)
+            pos, sc = pinv.slide(ed.t, _v(o.get("position")), _v(o.get("scale"), (1, 1, 1)), k)
+            o["position"], o["scale"] = {"x": float(pos[0]), "y": float(pos[1]), "z": float(pos[2])}, {"x": float(sc[0]), "y": float(sc[1]), "z": float(sc[2])}
+            ext = ed.object_extent(o)
+            dist = distance_of(o)
+            nums = {"k": round(float(k), 4)}
+            ok, reason, vn = pinv.verdict(before, box_of(o), None, dist, limit)
+            nums.update(vn)
+            if ok and on is not None and ext is not None:
+                foot_y = float(pos[1]) + float(b[0][1]) * float(sc[1])
+                sy = ed.surface_y(np.array([ext[2][0], 0.0, ext[2][2]]), on)
+                tol = max(0.3, 0.1 * float(ext[1]))
+                nums.update({"foot_y": round(foot_y, 2), "surface_y": (round(float(sy), 2) if sy is not None else None), "tolerance_m": round(tol, 2)})
+                if sy is None:
+                    ok, reason = False, f"there is no {on} under it {dist:.0f} m out along its ray"
+                elif abs(foot_y - float(sy)) > tol:
+                    ok, reason = False, (f"{dist:.0f} m out along its ray its foot is {foot_y - float(sy):+.1f} m off the {on}: the photograph "
+                                         "stands it where it is, at the size it has")
+            if not ok:
+                o["position"], o["scale"] = state
+                reject(key, f"put back: {reason} (wanted: {why})", nums)
+                return False
+            note = (f"{o.get('name')} slid x{k:.3f} along its viewing ray to {dist:.1f} m"
+                    + (f", {ext[1]:.1f} m tall" if ext is not None else "") + "; its picture in the photograph is unchanged")
+            self.log_info(f"  slide: {note}")
+            applied.append({"key": key, "action": "slide", "note": note, "why": why, "numbers": nums})
+            return True
+
+        def override(o: dict, key: str, want_h: Optional[float], want_d: Optional[float], size_f: float, dist_f: float, what: str) -> None:
+            """A reviewer's height and/or distance for a standing object."""
+            if untouchable(o, key):
+                return
+            ext = ed.object_extent(o)
+            was = float(ext[1])
+            bearing, dist = ed.bearing_distance(ext[2])
+            ks = []
+            if want_h:
+                k = float(want_h) / max(was, 1e-6)
+                if max(k, 1.0 / k) >= size_f:
+                    ks.append((k, f"{what} {was:.1f} m tall against the reviewer's {float(want_h):g} m"))
+                else:
+                    skipped.append({"key": key, "why": f"{what} {was:.1f} m is within x{size_f:g} of the reviewer's {float(want_h):g} m"})
+            if want_d:
+                k = float(want_d) / max(dist, 1e-6)
+                if max(k, 1.0 / k) >= dist_f:
+                    ks.append((k, f"{what} {dist:.0f} m away against the reviewer's {float(want_d):g} m"))
+                else:
+                    skipped.append({"key": key + ":distance", "why": f"{what} {dist:.0f} m is within x{dist_f:g} of {float(want_d):g} m"})
+            if not ks:
+                return
+            if not pinv.in_frame(box_of(o)):
+                # Outside the photograph nothing fixes its picture: sized and moved outright.
+                if want_h and any("tall" in w for _, w in ks):
+                    do({"action": "scale", "target": o["id"], "height_m": float(want_h), "force": True}, key, ks[0][1] + " (outside the photograph)")
+                if want_d and any("away" in w for _, w in ks):
+                    do({"action": "move", "target": o["id"], "force": True, "at": {"bearing_deg": bearing, "distance_m": min(float(want_d), limit)}},
+                       key + ":distance", ks[-1][1] + " (outside the photograph)")
+                return
+            on = None if dist >= cfg.far_m else ("water" if str(o.get("mesh") or "").replace("category_mesh_", "").split("_")[0] in WATER_CLASSES else "ground")
+            for n_try, (k, w) in enumerate(ks):
+                if dist * k > limit:
+                    k = limit / dist
+                    w += f" (held inside the far limit, {limit:.0f} m)"
+                    if abs(k - 1.0) < 0.02:
+                        skipped.append({"key": key, "why": "already at the far limit: it cannot stand further off"})
+                        continue
+                if slide(o, k, key if n_try == 0 else key + ":alt", w, on):
+                    return
 
         def target_of(node_id: str) -> Optional[dict]:
             """The scene object a graph node stands for."""
@@ -428,6 +603,10 @@ class GraphBuildStage(PipelineStage):
                     if pb and len(pb) == 4:
                         placed_boxes.append([pb[0] / PW, pb[1] / PH, (pb[0] + pb[2]) / PW, (pb[1] + pb[3]) / PH])
                         placed_objs.append(o)
+        # What Structure Placeholders built from the photograph itself (rows of buildings, the
+        # skyline behind them): each record carries the part of the photograph it stands for.
+        structure_boxes = [r["photo_box"] for r in (context.input_object(ContextKey.STRUCTURE_PLACEHOLDERS) or [])
+                           if isinstance(r, dict) and r.get("status") == "placed" and r.get("photo_box")]
         builds = []
         modelled: list[tuple[dict, dict]] = []
         for it in led["items"]:
@@ -447,6 +626,8 @@ class GraphBuildStage(PipelineStage):
                 skipped.append({"key": it["key"], "why": "no box foot on a surface to stand it on"})
             elif str(e.get("rests_on") or "").startswith("unbuilt_"):
                 skipped.append({"key": it["key"], "why": f"it rests on {e.get('rests_on')}, which is not built"})
+            elif _inside_structure(e["photo_box"], structure_boxes):
+                skipped.append({"key": it["key"], "why": "Structure Placeholders built it as geometry (a row of buildings or the skyline behind it)"})
             elif any(_iou(e["photo_box"], b) > 0.5 for b in placed_boxes):
                 skipped.append({"key": it["key"], "why": "a placed detection now covers its box (built by the object path)"})
                 modelled.append((it, placed_objs[int(np.argmax([_iou(e["photo_box"], b) for b in placed_boxes]))]))
@@ -491,11 +672,9 @@ class GraphBuildStage(PipelineStage):
                 skipped.append({"key": it["key"], "why": "no height from the box or the reviewer"})
                 continue
             note = ""
-            if want is not None and measured is not None:
-                clamped = float(np.clip(measured, want / cfg.size_clamp, want * cfg.size_clamp))
-                if abs(clamped - measured) > 1e-6:
-                    note = f" (the box gives {measured:.1f} m there; held to {clamped:.1f} m by the reviewer's {want:g} m)"
-                height = clamped
+            if want is not None and measured is not None and max(measured / want, want / measured) > cfg.size_clamp:
+                # The box is what the photograph shows: its height there stands, the reviewer's is noted.
+                note = f" (the box gives {measured:.1f} m there against the reviewer's {want:g} m; the photograph's is kept)"
             d = np.asarray(p, dtype=float) - ed.t
             yaw = math.degrees(math.atan2(d[0], d[2]))
             do({"action": "place", "mesh": mesh, "class": cls, "name": str(e.get("name") or cls), "on": on,
@@ -507,23 +686,11 @@ class GraphBuildStage(PipelineStage):
         # what stands behind it; the review read the thing itself.
         for it, o in modelled:
             e = it["entry"]
-            ext = ed.object_extent(o)
-            if ext is None:
+            if ed.object_extent(o) is None:
                 continue
-            want = float(e["height_m"]) if e.get("height_m") else None
-            if want:
-                was = float(ext[1])
-                k = want / max(was, 1e-6)
-                if max(k, 1.0 / k) >= cfg.size_clamp:
-                    to = float(np.clip(was, want / cfg.size_clamp, want * cfg.size_clamp))
-                    do({"action": "scale", "target": o["id"], "height_m": round(to, 3), "force": True}, it["key"] + ":size",
-                       f"modelled {was:.1f} m tall against the reviewer's {want:g} m; held within x{cfg.size_clamp:g}")
-            if e.get("position") is not None:
-                b_now, d_now = ed.bearing_distance(ext[2])
-                d_rev = float(np.hypot(e["position"][0] - ed.t[0], e["position"][2] - ed.t[2]))
-                if d_rev > 0 and max(d_now / d_rev, d_rev / max(d_now, 1e-6)) > cfg.ray_factor:
-                    do({"action": "move", "target": o["id"], "force": True, "at": {"bearing_deg": b_now, "distance_m": d_rev}},
-                       it["key"] + ":distance", f"modelled {d_now:.0f} m away against the reviewer's {d_rev:.0f} m")
+            want_d = float(np.hypot(e["position"][0] - ed.t[0], e["position"][2] - ed.t[2])) if e.get("position") is not None else None
+            override(o, it["key"] + ":size", float(e["height_m"]) if e.get("height_m") else None, want_d or None,
+                     cfg.size_clamp, cfg.ray_factor, "modelled")
 
         # 2. sizes, positions, spurious things
         for it in led["items"]:
@@ -569,7 +736,11 @@ class GraphBuildStage(PipelineStage):
                     skipped.append({"key": it["key"], "why": f"built {float(was):.2f} m is within x{cfg.size_factor:g} of the reviewer's {float(want):g} m"})
                     continue
                 f = float(np.clip(f, 0.1, 10.0))
-                if ed.population(pop):
+                seen_n = sum(1 for x in ed.population(pop) if pinv.in_frame(box_of(x)))
+                if seen_n:
+                    reject(it["key"], f"{seen_n} of them stand in the photograph at the size it shows them: a mean height of "
+                                      f"{float(was):.2f} m against the reviewer's {float(want):g} m does not resize them")
+                elif ed.population(pop):
                     do({"action": "edit_population", "population": pop, "height_factor": round(f, 4), "width_factor": round(f, 4)},
                        it["key"], f"mean height {float(was):.2f} m against the reviewer's {float(want):g} m")
                 else:
@@ -579,55 +750,11 @@ class GraphBuildStage(PipelineStage):
             if o is None:
                 skipped.append({"key": it["key"], "why": "no placed object stands for this node"})
                 continue
-            ext = ed.object_extent(o)
-            if ext is None:
-                if not sug.get("distance_m"):
-                    skipped.append({"key": it["key"], "why": "the object has no bounds to size"})
-                    continue
-                ext = (0.0, 0.0, _v(o.get("position")))      # a billboard: its position is all a move needs
-                sug = {"distance_m": sug["distance_m"]}
-            _b, dist = ed.bearing_distance(ext[2])
-            bearing = _b
-            if sug.get("height_m"):
-                want, was = float(sug["height_m"]), float(ext[1])
-                k = want / max(was, 1e-6)
-                if max(k, 1.0 / k) >= cfg.size_factor:
-                    if dist >= cfg.far_m and k > 1.0:
-                        # No ground contact fixes a far thing's distance: it keeps the angle the
-                        # photograph gave it, so it stands further off as it stands taller.
-                        new_d = dist * k
-                        cap = far_clip * cfg.far_clip_share if far_clip > 0 else new_d
-                        if new_d > cap:
-                            k, new_d = cap / dist, cap
-                        if k > 1.02:
-                            do({"action": "scale", "target": o["id"], "factor": round(k, 4), "force": True}, it["key"],
-                               f"built {was:.0f} m tall against the reviewer's {want:g} m; past {cfg.far_m:g} m it keeps its angular size"
-                               + (f" (held inside the far clip: {was * k:.0f} m at {new_d:.0f} m)" if new_d >= cap - 1e-6 and far_clip > 0 else ""))
-                            base_y = float(_v(o.get("position"))[1])
-                            eye = float(ed.t[1])
-                            do({"action": "move", "target": o["id"], "force": True, "on": "none",
-                                "at": {"bearing_deg": bearing, "distance_m": new_d, "snap": False}}, it["key"] + ":distance",
-                               f"moved out with its height, from {dist:.0f} m")
-                            # the foot keeps its angle below (or above) the eye
-                            pos = _v(o.get("position"))
-                            o["position"] = {"x": float(pos[0]), "y": eye + (base_y - eye) * k, "z": float(pos[2])}
-                        else:
-                            skipped.append({"key": it["key"], "why": "already at the far clip: it cannot stand further off"})
-                    else:
-                        do({"action": "scale", "target": o["id"], "height_m": want, "force": True}, it["key"],
-                           f"built {was:.1f} m tall against the reviewer's {want:g} m (more than x{cfg.size_factor:g} apart)")
-                else:
-                    skipped.append({"key": it["key"], "why": f"built {was:.1f} m is within x{cfg.size_factor:g} of the reviewer's {want:g} m"})
-            if sug.get("distance_m"):
-                want = float(sug["distance_m"])
-                k = want / max(dist, 1e-6)
-                if max(k, 1.0 / k) >= cfg.distance_factor:
-                    do({"action": "move", "target": o["id"], "force": True, "at": {"bearing_deg": bearing, "distance_m": want}},
-                       it["key"] + ":distance", f"built {dist:.0f} m away against the reviewer's {want:g} m")
-                else:
-                    skipped.append({"key": it["key"] + ":distance", "why": f"built {dist:.0f} m is within x{cfg.distance_factor:g} of {want:g} m"})
             if not sug.get("height_m") and not sug.get("distance_m"):
                 skipped.append({"key": it["key"], "why": "the review gives no number to move or scale it to"})
+                continue
+            override(o, it["key"], float(sug["height_m"]) if sug.get("height_m") else None,
+                     float(sug["distance_m"]) if sug.get("distance_m") else None, cfg.size_factor, cfg.distance_factor, "built")
 
         # 3. supports the graph flagged
         for node_id, n in nodes.items():
@@ -643,6 +770,26 @@ class GraphBuildStage(PipelineStage):
             if ext is None:
                 continue
             c = ext[2]
+            on = "water" if cls in WATER_CLASSES else "ground"
+            if untouchable(o, key):
+                continue
+            if pinv.in_frame(box_of(o)) and intr is not None:
+                # In the photograph: its foot goes to where its own viewing ray meets the surface.
+                bb = ed.mesh_bounds(str(o.get("mesh") or ""))
+                foot = np.array([c[0], float(_v(o.get("position"))[1]) + float(bb[0][1]) * float(_v(o.get("scale"), (1, 1, 1))[1]), c[2]])
+                uv, z = pinv.project(ed.R, ed.t, intr.fx, intr.fy, intr.px, intr.py, intr.width, intr.height, foot[None, :])
+                hit = ed.ray_hit(float(uv[0, 0]), float(uv[0, 1]), on) if z[0] > 0.05 else None
+                if hit is None or (on == "water" and hit[1] != "water"):
+                    skipped.append({"key": key, "why": f"the ray through its foot meets no {on}: it stays where the photograph has it"})
+                    continue
+                k = float(np.linalg.norm(hit[0] - ed.t) / max(np.linalg.norm(foot - ed.t), 1e-6))
+                if abs(k - 1.0) < 0.01:
+                    continue
+                if not 0.2 <= k <= 5.0:
+                    reject(key, f"its foot's ray meets the {on} x{k:.1f} as far: not a support fix", {"k": round(k, 3)})
+                    continue
+                slide(o, k, key, f"the graph flags it as resting on nothing; slid along its viewing ray onto the {on}", None)
+                continue
             if cls in WATER_CLASSES:
                 half = 0.5 * ext[0]
 
