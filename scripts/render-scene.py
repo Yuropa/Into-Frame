@@ -2986,6 +2986,9 @@ def main() -> int:
                     help="debug: the near-ground plate at the material's own disc and colour (no hand-over, no harmonising)")
     ap.add_argument("--orbit", type=int, default=0, help="render N frames of a full turn about the capture camera and encode orbit.mp4")
     ap.add_argument("--fps", type=int, default=24, help="frame rate of orbit.mp4 / animate.mp4")
+    ap.add_argument("--walk-fov", type=float, default=45.0,
+                    help="--orbit: vertical field of view (degrees) for a turn about the camera when the photograph's own is "
+                         "under 30 (a telephoto photograph would turn as a telescope); 0 keeps the photograph's")
     ap.add_argument("--animate", type=float, default=0.0,
                     help="render this many seconds of the scene's motion (scene.json 'motion': plants in the wind, "
                          "boats on the water, the water's flow, the sky's drift) from the capture camera -> animate.mp4")
@@ -3075,6 +3078,13 @@ def main() -> int:
     height = int(round(width * aspect))
     cx, cy = width / 2.0, height / 2.0
     vfov = 2.0 * math.atan(height / (2.0 * fy))
+    if args.orbit and args.walk_fov > 0 and math.degrees(vfov) < 30.0:
+        # Looking round from where a long lens stood: the photograph's own field of view is a
+        # telescope. The turn is drawn at a walking field of view (the web viewer does the same).
+        k_fov = math.tan(vfov / 2.0) / math.tan(math.radians(args.walk_fov) / 2.0)
+        log(f"orbit: the photograph is {math.degrees(vfov):.1f} deg tall; the turn is drawn at {args.walk_fov:.0f} deg")
+        fx, fy = fx * k_fov, fy * k_fov
+        vfov = math.radians(args.walk_fov)
 
     R, t = camera_basis(scene)
     sky = context.input_panorama(scene.get("skybox") or "panorama_sky")

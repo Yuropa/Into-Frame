@@ -492,3 +492,40 @@ def plate_detail_from_tiles(material: SplatMaterial, plate: PIL.Image.Image, pla
         mix = sum(W[j][..., None] * pbrs[j] for j in range(len(tiled)))
         pbr = PIL.Image.fromarray((mix.clip(0, 1) * 255.0 + 0.5).astype(np.uint8), "RGBA")
     return new_plate, pbr
+
+
+def turf_plate(px: int, plate_m: float, rgb: tuple[float, float, float], seed: int = 0) -> PIL.Image.Image:
+    """A mown lawn seen from standing height, made rather than generated: a kept lawn has no
+    structure a diffusion model can add (asked for one from above it draws clover leaves a
+    foot across, or shrubs), only grain. Three bands of periodic noise (so the plate tiles
+    without a seam): the blades' grain at 2-6 cm, tufts at 0.25-0.7 m and patches of wear at
+    2-7 m, on the lawn's own colour `rgb` (0-255), drier and yellower where the patches run
+    light. `plate_m` is the plate's width in metres."""
+    rng = np.random.default_rng(seed)
+    fy = np.fft.fftfreq(px)[:, None]
+    fx = np.fft.fftfreq(px)[None, :]
+    f = np.hypot(fx, fy)                                  # cycles per texel
+    m_per_px = plate_m / px
+
+    def band(lo_m: float, hi_m: float) -> np.ndarray:
+        f_hi, f_lo = m_per_px / lo_m, m_per_px / hi_m     # wavelengths lo..hi metres
+        gain = np.exp(-0.5 * ((np.log(np.maximum(f, 1e-9)) - np.log(math_sqrt(f_lo * f_hi))) / max(0.35, 0.5 * np.log(f_hi / f_lo))) ** 2)
+        gain[0, 0] = 0.0
+        n = np.fft.ifft2(np.fft.fft2(rng.standard_normal((px, px))) * gain).real
+        return (n / max(float(n.std()), 1e-9)).astype(np.float32)
+
+    grain = band(max(2.0 * m_per_px, 0.02), max(5.0 * m_per_px, 0.06))
+    tufts = band(0.25, 0.7)
+    wear = band(2.0, min(7.0, plate_m / 2.5))
+    dry = band(1.5, min(5.0, plate_m / 3.0))
+    luma = 1.0 + 0.20 * grain + 0.06 * tufts + 0.07 * wear
+    base = np.asarray(rgb, dtype=np.float32)[None, None, :] / 255.0
+    y = float(base[0, 0] @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32))
+    straw = np.array([1.18, 1.04, 0.72], dtype=np.float32)[None, None, :] * y    # the same lightness, drier
+    k = (0.22 * np.clip(dry, 0.0, 2.0))[..., None]
+    out = (base * (1.0 - k) + straw * k) * luma[..., None]
+    return PIL.Image.fromarray((out.clip(0.0, 1.0) * 255.0 + 0.5).astype(np.uint8), "RGB")
+
+
+def math_sqrt(v: float) -> float:
+    return float(np.sqrt(v))

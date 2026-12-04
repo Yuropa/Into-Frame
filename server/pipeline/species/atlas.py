@@ -42,6 +42,8 @@ from logging import Logger
 from pathlib import Path
 from typing import Any, Optional
 
+import math
+
 import numpy as np
 from PIL import Image as PILImage
 from skimage import color as skcolor
@@ -221,7 +223,22 @@ def recolour(rgba: np.ndarray, target_rgb, strength: float = 0.85, lightness: fl
     tgt = skcolor.rgb2lab(np.asarray(target_rgb, dtype=np.float64).reshape(1, 1, 3) / 255.0).reshape(3)
     delta = tgt - mean
     delta[0] *= lightness
-    lab[alpha] += strength * delta
+    c_mean, c_tgt = float(np.hypot(mean[1], mean[2])), float(np.hypot(tgt[1], tgt[2]))
+    if c_tgt < c_mean and c_mean > 1e-3:
+        # The target is duller than the painting. Sliding every pixel by the same (a, b)
+        # carries the painting's own dull pixels past grey to the opposite hue: a spray's
+        # brown twig and the shade between its leaves came out purple under a grey-green
+        # target (San Francisco's street trees). Chroma is turned and scaled about grey
+        # instead, so the mean still lands on the target and grey stays grey.
+        turn = strength * (math.atan2(tgt[2], tgt[1]) - math.atan2(mean[2], mean[1])) if c_tgt > 1e-3 else 0.0
+        turn = (turn + math.pi) % (2.0 * math.pi) - math.pi
+        gain = 1.0 + strength * (c_tgt / c_mean - 1.0)
+        a, b = lab[alpha, 1].copy(), lab[alpha, 2].copy()
+        lab[alpha, 1] = gain * (a * math.cos(turn) - b * math.sin(turn))
+        lab[alpha, 2] = gain * (a * math.sin(turn) + b * math.cos(turn))
+        lab[alpha, 0] += strength * delta[0]
+    else:
+        lab[alpha] += strength * delta
     if chroma != 1.0:
         lab[alpha, 1:] *= chroma
     shifted = np.clip(skcolor.lab2rgb(lab.reshape(-1, 1, 3)).reshape(rgb.shape), 0.0, 1.0)
@@ -479,6 +496,14 @@ class SpeciesAtlas:
             "form": form, "prompts": prompts, "targets": targets, "px": self.image_px, "steps": self.steps,
             "guidance": self.guidance, "seed": self.seed, "v": 10,
         }
+        # A dull foliage target is recoloured about grey since recolour learnt not to carry
+        # dull pixels past it (purple twigs); such an atlas is painted again, the rest keep
+        # their cache.
+        fol = targets.get("foliage")
+        if fol is not None:
+            lab_f = skcolor.rgb2lab(np.asarray(fol, dtype=np.float64).reshape(1, 1, 3) / 255.0).reshape(3)
+            if float(np.hypot(lab_f[1], lab_f[2])) < 25.0:
+                recipe["recolour"] = 2
         if form == "weeping":
             recipe["strand"] = 2  # the bough is cut away from the strand
         if head_crop is not None:

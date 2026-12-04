@@ -51,9 +51,15 @@ ROOT = Path(__file__).resolve().parents[3]
 class UrbanRiverbankConfiguration(PipelineStageConfiguration):
     def __init__(self, name: str, device, torch_dtype: Any, log: Logger, keys=None, seed: int = 0,
                  generate_textures: bool = True, texture_steps: int = 28, texture_guidance: float = 3.5,
-                 lora_scale: float = 0.8, **geometry):
+                 lora_scale: float = 0.8, match_source_style: bool = True, repaint_textures: bool = True,
+                 repaint_max_px: int = 1536, **geometry):
         super().__init__(name, device, torch_dtype, log, keys, seed=seed)
         self.generate_textures = bool(generate_textures)
+        # The invented surfaces take their look from the picture (pipeline/urban/style.py):
+        # colour-matched to its built pixels, and repainted image-to-image from there.
+        self.match_source_style = bool(match_source_style)
+        self.repaint_textures = bool(repaint_textures)
+        self.repaint_max_px = int(repaint_max_px)
         self.texture_steps = int(texture_steps)
         self.texture_guidance = float(texture_guidance)
         self.lora_scale = float(lora_scale)
@@ -316,16 +322,17 @@ class UrbanRiverbankStage(PipelineStage):
             from pipeline.panorama.panorama_lora import PanoramaLoraType, lora_prompt_prefix, lora_prompt_suffix
             from pipeline.terrain.pattern_texture import make_tileable
             lora = PanoramaLoraType.FLUX_SEAMLESS_TEXTURE
-            full = f"{lora_prompt_prefix(lora)}{prompt}, seamless tileable texture, evenly lit, photorealistic{lora_prompt_suffix(lora)}"
+            # a painting's stone is asked for as paint (the source style, pipeline/urban/style.py)
+            look = ("painted in oils with loose visible brushstrokes, not a photograph" if getattr(self, "_painted", False)
+                    else "evenly lit, photorealistic")
+            if getattr(self, "_painted", False):
+                prompt = prompt.replace("photograph", "painting")
+            full = f"{lora_prompt_prefix(lora)}{prompt}, seamless tileable texture, {look}{lora_prompt_suffix(lora)}"
             h = hashlib.sha1(f"{full}|{size}|{seed}|{cfg.texture_steps}|{cfg.texture_guidance}|{cfg.lora_scale}".encode()).hexdigest()[:16]
             path = cache / f"{h}.png"
             if path.is_file():
                 return PILImage.open(path).convert("RGB")
-            if self._gen is None:
-                from pipeline.inpainting.inpainting import InPainting, InPaintingType
-                from util.device_utils import DeviceStrategy, preferred_device
-                device, dtype = preferred_device(DeviceStrategy.MEMORY)
-                self._gen = InPainting(device, dtype, InPaintingType.FLUX_DEV, lora_type=lora, lora_scale=cfg.lora_scale)
+            self._ensure_gen()
             base = PILImage.new("RGB", (size, size), (128, 128, 128))
             mask = PILImage.new("L", (size, size), 255)
             img = self._gen.inpaint(input_image=base, mask_image=mask, temp_path=self.temp, prompt=full,
@@ -335,6 +342,92 @@ class UrbanRiverbankStage(PipelineStage):
             img.save(path)
             return img
         return generate
+
+    def _ensure_gen(self):
+        cfg: UrbanRiverbankConfiguration = self.config
+        if self._gen is None:
+            from pipeline.inpainting.inpainting import InPainting, InPaintingType
+            from pipeline.panorama.panorama_lora import PanoramaLoraType
+            from util.device_utils import DeviceStrategy, preferred_device
+            device, dtype = preferred_device(DeviceStrategy.MEMORY)
+            self._gen = InPainting(device, dtype, InPaintingType.FLUX_DEV, lora_type=PanoramaLoraType.FLUX_SEAMLESS_TEXTURE,
+                                   lora_scale=cfg.lora_scale)
+        return self._gen
+
+    def _repainter(self):
+        """Image-to-image on FLUX.1-dev (the texture LoRA off): a composed, colour-matched texture
+        repainted in the picture's manner. Cached by the start image, prompt and strength."""
+        cfg: UrbanRiverbankConfiguration = self.config
+        cache = ROOT / "cache" / "urban-materials"
+        cache.mkdir(parents=True, exist_ok=True)
+
+        def repaint(image: PILImage.Image, prompt: str, strength: float, seed: int) -> Optional[PILImage.Image]:
+            src = image.convert("RGB")
+            h = hashlib.sha1(src.tobytes() + f"|{src.size}|{prompt}|{strength}|{seed}|{cfg.texture_steps}|{cfg.texture_guidance}"
+                             f"|{cfg.repaint_max_px}".encode()).hexdigest()[:16]
+            path = cache / f"repaint_{h}.png"
+            if path.is_file():
+                return PILImage.open(path).convert("RGB")
+            k = min(1.0, cfg.repaint_max_px / float(max(src.size)))
+            w, hgt = (max(256, int(round(src.width * k / 16)) * 16), max(256, int(round(src.height * k / 16)) * 16))
+            gen = self._ensure_gen()
+            gen.set_lora_enabled(False)
+            try:
+                img = gen.inpaint(input_image=src.resize((w, hgt), PILImage.LANCZOS), mask_image=PILImage.new("L", (w, hgt), 255),
+                                  temp_path=self.temp, prompt=prompt, num_inference_steps=cfg.texture_steps,
+                                  guidance_scale=cfg.texture_guidance, strength=float(strength), seed=seed)
+            finally:
+                gen.set_lora_enabled(True)
+            img = img.convert("RGB").resize(src.size, PILImage.LANCZOS)
+            img.save(path)
+            return img
+        return repaint
+
+    @staticmethod
+    def _place_words(context: PipelineContext) -> str:
+        """The Scene Plan's place, short, for the repaint prompts ("in <place>")."""
+        try:
+            plan_obj = context.input_object(ContextKey.SCENE_PLAN) or {}
+            plan = plan_obj.get("plan", plan_obj) if isinstance(plan_obj, dict) else {}
+            place = plan.get("place") if isinstance(plan.get("place"), dict) else {}
+            name = re.sub(r"\s*\(.*?\)", "", str(place.get("name") or "")).strip()
+            sun = plan.get("sun") if isinstance(plan.get("sun"), dict) else {}
+            sky, tod = str(sun.get("sky") or "").strip(), str(sun.get("time_of_day") or "").strip()
+            # the light the surfaces are painted in is the scene's: soft under cloud, shadowed under sun
+            light = (f"{sky} sky, {tod} light".strip(", ") if (sky or tod) else "")
+            if sky and any(w in sky.lower() for w in ("overcast", "cloud", "haz", "fog", "mist", "rain")):
+                light += ", soft shadowless light"
+            return ", ".join(x for x in ((f"in {name[:80]}" if name else ""), light) if x)
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _styled_textures(self, context: PipelineContext, record: dict) -> dict:
+        """The urban textures, in the source picture's look when match_source_style is on."""
+        cfg: UrbanRiverbankConfiguration = self.config
+        from pipeline.urban import style as sty
+        st = sty.measure(context, log=self.log_info) if cfg.match_source_style else None
+        self._painted = bool(st is not None and st.painted)
+        report: dict = {}
+        textures = mat.build_textures(self._generator() if cfg.generate_textures else None, seed=cfg.seed,
+                                      built_rgb=_built_colour(context), log=self.log_info, style=st,
+                                      repaint=self._repainter() if (st is not None and cfg.generate_textures and cfg.repaint_textures) else None,
+                                      report=report, where=self._place_words(context))
+        if st is not None:
+            de = [(v["before"] or {}).get("delta_e") for v in report.values() if v.get("before")]
+            da = [(v["after"] or {}).get("delta_e") for v in report.values() if v.get("after")]
+            if de and da:
+                self.log_info(f"Source style: {len(report)} urban textures moved to the picture's look; tone distance "
+                              f"(Lab) median {float(np.median(de)):.1f} -> {float(np.median(da)):.1f}"
+                              + (" (a painting: brushwork laid in)" if st.painted else ""))
+            record["style"] = {"source": st.summary(), "why": st.why, "textures": report}
+            try:   # debug sheet beside the stage's other output
+                st_dir = Path(self.output) / "style"
+                st_dir.mkdir(parents=True, exist_ok=True)
+                for k, im in textures.items():
+                    im.convert("RGB").resize((max(1, im.width // 2), max(1, im.height // 2))).save(st_dir / f"{k}.jpg", quality=85)
+            except Exception:  # noqa: BLE001
+                pass
+        return textures
 
     def clean_up(self):
         if self._gen is not None:
@@ -421,8 +514,7 @@ class UrbanRiverbankStage(PipelineStage):
         dressing.meshes["urban_lamp"] = rb.lamp_mesh()
         dressing.meshes["urban_bench"] = rb.bench_mesh()
         dressing.meshes["urban_bollard"] = rb.bollard_mesh()
-        textures = mat.build_textures(self._generator() if cfg.generate_textures else None, seed=cfg.seed,
-                                      built_rgb=_built_colour(context), log=self.log_info)
+        textures = self._styled_textures(context, record)
         rough = {"urban_asphalt": 0.95, "urban_road": 0.95, "urban_bridge_road": 0.95, "urban_zinc": 0.6, "urban_mansard": 0.6,
                  "urban_lamp": 0.5, "urban_bollard": 0.5}
         for key, tm in dressing.meshes.items():
@@ -467,8 +559,7 @@ class UrbanRiverbankStage(PipelineStage):
             self.log_info("  " + n)
         if not meshes:
             return False
-        textures = mat.build_textures(self._generator() if cfg.generate_textures else None, seed=cfg.seed,
-                                      built_rgb=_built_colour(context), log=self.log_info)
+        textures = self._styled_textures(context, record)
         rough = {"urban_zinc": 0.6, "urban_mansard": 0.6}
         terrain_obj = next((o for o in scene.objects if o.mesh == "terrain_mesh"), None)
         tmpl = terrain_obj if terrain_obj is not None else Object3D.mesh("terrain_mesh", 0.0, 0.0, 0.0)

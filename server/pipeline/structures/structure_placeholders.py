@@ -77,6 +77,14 @@ class StructurePlaceholdersConfiguration(PipelineStageConfiguration):
         # (_photo_block_mesh) when at least this much of its camera-facing surface is in frame.
         project_photo: bool = True,
         project_photo_min_fraction: float = 0.25,
+        # A plan landmark that names a row of buildings (pipeline/structures/rows.py) is read
+        # off the photograph's depth and built house by house, each one its silhouette
+        # pushed back and carrying the photograph; what stands behind the row and is not
+        # sky goes on one arc in front of the far-field shell.
+        rows: bool = True,
+        row_depth_m: float = 0.0,          # 0: twice the house's width, between 8 and 22 m
+        row_skyline: bool = True,
+        row_skyline_far_clip_fraction: float = 0.7,
     ):
         super().__init__(name, device, torch_dtype, log, keys, seed=seed)
         self.categories = [str(c).lower() for c in (categories or ["bridge", "building"])]
@@ -88,6 +96,10 @@ class StructurePlaceholdersConfiguration(PipelineStageConfiguration):
         self.pier_spacing_m = float(pier_spacing_m)
         self.project_photo = bool(project_photo)
         self.project_photo_min_fraction = float(project_photo_min_fraction)
+        self.rows = bool(rows)
+        self.row_depth_m = float(row_depth_m)
+        self.row_skyline = bool(row_skyline)
+        self.row_skyline_far_clip_fraction = float(row_skyline_far_clip_fraction)
 
 
 def _oriented_box(center: np.ndarray, u: np.ndarray, half_u: float, half_y: float, half_w: float) -> tuple[np.ndarray, np.ndarray]:
@@ -355,6 +367,173 @@ class StructurePlaceholdersStage(PipelineStage):
         med = np.median(keep, axis=0)
         return tuple(int(round(float(c))) for c in med), f"photograph under the skyline at column {cx} (rows {top}-{top + 40}, {keep.shape[0]} px)"
 
+
+    # ── rows ────────────────────────────────────────────────────────────────
+    def _build_rows(self, context: PipelineContext, cfg, scene, plan, landmarks: list[dict], photo: PILImage.Image, cam,
+                    yaw: float, camera_xz: tuple[float, float], far_clip: float, far_start: float, height_map, grid_m: float,
+                    ground_y, records: list[dict]) -> set[str]:
+        """Plan landmarks that name a row of buildings, built house by house from the
+        photograph's own depth (pipeline/structures/rows.py), and the skyline behind them.
+        Returns the names of the landmarks it built."""
+        from pipeline.structures import rows as R
+        from pipeline.panorama_depth.calibration import CAMERA_HEIGHT_KEY
+        from util.captured_cone import captured_cone_from_context
+        done: set[str] = set()
+        row_lms = [lm for lm in landmarks if ScenePlan.category_of(lm, "landmarks") == "building" and R.is_row(lm)]
+        if not row_lms:
+            return done
+        cone = captured_cone_from_context(context, 4096, 2048)
+        depth = context.input_depth(ContextKey.DEPTH)
+        if cone is None or depth is None or getattr(depth, "depth", None) is None:
+            self.log_info("Rows: no captured cone or no photograph depth; rows left to the block path")
+            return done
+        lm = min(row_lms, key=lambda l: abs(float(l["bearing_deg"])))
+        if abs(float(lm["bearing_deg"])) > float(cone.hfov_deg) / 2.0 + 3.0:
+            self.log_info(f"Rows: '{lm.get('name')}' is outside the photograph (bearing {float(lm['bearing_deg']):.0f}); left to the block path")
+            return done
+        name = str(lm.get("name") or "row")
+        W, H = photo.size
+        rcam = R.Camera(float(cone.hfov_deg), float(cone.vfov_deg), float(cone.pitch_deg), float(cam[1]), W, H)
+        raw = np.asarray(depth.depth, dtype=np.float32)
+        raw = raw.reshape(raw.shape[-2], raw.shape[-1])
+
+        def fast_ground(x: float, z: float) -> Optional[float]:
+            if height_map is not None and grid_m > 0 and max(abs(x), abs(z)) < grid_m / 2.0:
+                return height_map_y_at(x, z, height_map, grid_m)
+            return None
+
+        # Depth-map units -> scene metres. First choice: the factor that stands the row's
+        # foot on the scene's own ground (the scene is then consistent with itself: the lawn
+        # ends where the houses begin). Then the camera-height calibration's factor.
+        read_raw = R.read_row(photo, raw, rcam)
+        if read_raw is None:
+            self.log_info(f"Rows: no row found in the photograph's depth for '{name}'; left to the block path")
+            return done
+        scale, scale_note = None, ""
+        gs = R.ground_scale(read_raw, rcam, fast_ground, max_m=(grid_m / 2.0 if grid_m > 0 else 300.0))
+        if gs is not None:
+            scale, scale_note = gs[0], f"the row's foot meets the scene's ground in {gs[1]} column(s)"
+        else:
+            est = context.input_object(CAMERA_HEIGHT_KEY) or {}
+            if isinstance(est, dict) and float(est.get("scale") or 0.0) > 0.0:
+                scale, scale_note = float(est["scale"]), "the camera-height calibration"
+        if scale is None:
+            plan_d = float(lm.get("distance_m") or 0.0)
+            scale = plan_d / max(read_raw.line[1], 1e-6) if plan_d > 0 else 1.0
+            scale_note = "the plan's distance" if plan_d > 0 else "none (depth-map units taken as metres)"
+        read = R.read_row(photo, raw * scale, rcam)
+        if read is None:
+            return done
+        a, b = read.line
+        self.log_info(f"Rows: '{name}': facade line z = {a:+.2f} x + {b:.0f} m (depth x{scale:.2f} from {scale_note}; plan "
+                      f"{float(lm.get('distance_m') or 0):.0f} m), {len(read.houses)} house(s) across {read.cols.size} of {W} column(s)"
+                      + (f", far layer beyond {read.near_far_split:.0f} m" if read.near_far_split else "")
+                      + ("; " + "; ".join(read.notes) if read.notes else ""))
+        row_far = 0.0
+        built = 0
+        slug = _slug(name)
+        for i, (c0, c1) in enumerate(read.houses):
+            res = R.house_prism(photo, rcam, read, c0, c1, fast_ground, depth_m=(cfg.row_depth_m or None))
+            if res is None:
+                continue
+            tm, info = res
+            key = f"structure_{slug}_{i + 1}"
+            context.add_mesh(key, Mesh(tm))
+            obj = Object3D.mesh(key, 0.0, 0.0, 0.0)
+            obj.name = f"{name}: house {i + 1}"
+            obj.rotation = vec3(0.0, yaw, 0.0)
+            obj.unlit = True                      # it carries the photograph's own light
+            scene.add_object(obj)
+            built += 1
+            row_far = max(row_far, info["distance_m"] + info["depth_m"])
+            records.append({"name": obj.name, "category": "building", "status": "placed", "mesh": key, "row": name,
+                            "bearing_deg": info["bearing_deg"], "distance_m": info["distance_m"], "height_m": info["height_m"],
+                            "width_m": info["width_m"], "depth_m": info["depth_m"], "photo_box": info["photo_box"],
+                            "note": f"house {i + 1} of the row: silhouette of columns {c0}-{c1} pushed back {info['depth_m']:.0f} m, "
+                                    f"{info['width_m']:.1f} m wide, {info['height_m']:.1f} m tall, base y {info['base_y']:.1f}"})
+        if not built:
+            return done
+        heights = [r["height_m"] for r in records if r.get("row") == name]
+        self.log_info(f"Rows: '{name}': {built} house(s) built, {min(heights):.1f}-{max(heights):.1f} m tall "
+                      f"(plan {float(lm.get('height_m') or 0):.0f} m), back wall {row_far:.0f} m out")
+        plan.overrides.append({"field": f"structure: {name}", "plan": [float(lm["bearing_deg"]), float(lm["distance_m"]), float(lm.get("height_m") or 0)],
+                               "evidence": lm.get("evidence"), "because": lm.get("because", ""), "measured": [0.0, float(b), float(np.median(heights))],
+                               "measured_source": f"photograph depth x{scale:.2f} ({scale_note})", "used": [0.0, float(b), float(np.median(heights))],
+                               "source": "measured", "note": f"{built} house prism(s) carrying the photograph"})
+        done.add(name)
+        # What the row stands in for: placed detections of structures over the row or the
+        # far layer, and anything whose box sits on the facade and was placed behind it.
+        filled_top = np.where(read.top >= 0, read.top, -1)
+        row_recs = [r for r in records if r.get("row") == name and r.get("category") == "building"]
+        row_back = max(r["depth_m"] for r in row_recs)
+        ex = R._facade_point(rcam, read.line, np.array([float(read.cols.min()) + 0.5, float(read.cols.max()) + 0.5]))[0]
+        x_lo, x_hi = float(min(ex)), float(max(ex))
+        removed = []
+        keep = []
+        for obj in scene.objects:
+            idx = obj.source_index
+            m = (context.input_object(f"metadata_{idx}") or {}) if idx is not None else {}
+            pb = m.get("photo_box")
+            if obj.mesh and str(obj.mesh).startswith("structure_"):
+                keep.append(obj)
+                continue
+            if not pb or not m.get("in_captured_fov", True):
+                # No box in the photograph (a painted plant, a synthetic instance): it goes
+                # only when it stands inside the row's footprint or against its front.
+                lx, lz = terrain_local_xz(obj.position["x"], obj.position["z"], yaw, camera_x=camera_xz[0], camera_z=camera_xz[1])
+                fz0 = a * lx + b
+                if x_lo - 1.0 <= lx <= x_hi + 1.0 and fz0 - 3.0 <= lz <= fz0 + row_back + 1.0 and math.hypot(lx, lz) > 1.0 \
+                        and str(obj.mesh or "").startswith("category_mesh_"):
+                    removed.append(f"'{obj.mesh}' (standing in the row, {lz:.0f} m out)")
+                else:
+                    keep.append(obj)
+                continue
+            cx = int(np.clip(pb[0] + pb[2] / 2.0, 0, W - 1))
+            cy = pb[1] + pb[3] / 2.0
+            cls = str(m.get("class", "")).lower()
+            top_c, foot_c = int(filled_top[cx]), int(read.foot[cx])
+            if top_c < 0:
+                keep.append(obj)
+                continue
+            lx, lz = terrain_local_xz(obj.position["x"], obj.position["z"], yaw, camera_x=camera_xz[0], camera_z=camera_xz[1])
+            fz = b / max(1e-6, 1.0 - a * (lx / max(lz, 1e-6)))
+            on_facade = top_c <= cy <= foot_c
+            if cls in STRUCTURE_CLASSES and cy <= foot_c:
+                removed.append(f"{cls} '{m.get('name') or obj.mesh}'")
+            elif on_facade and (lz > fz - 1.0 or pb[1] + pb[3] <= foot_c + 0.02 * H):
+                # Its box lies on the facade and does not reach below the row's foot: the
+                # facade already carries its pixels (a shrub against the wall), wherever the
+                # object path stood it.
+                removed.append(f"{cls} '{m.get('name') or obj.mesh}' (on the facade; placed {lz:.0f} m out, facade at {fz:.0f} m)")
+            else:
+                keep.append(obj)
+        if removed:
+            scene.objects[:] = keep
+            self.log_info(f"Rows: {len(removed)} placed object(s) the row and its skyline now carry were taken out: " + ", ".join(removed[:12]))
+        if cfg.row_skyline:
+            caps = [v for v in (cfg.row_skyline_far_clip_fraction * far_clip if far_clip > 0 else 0.0,
+                                2.2 * far_start if far_start > 0 else 0.0) if v > 0]
+            d_sky = max(row_far + 40.0, min(caps) if caps else 3.0 * row_far)
+            sk = R.skyline_wall(photo, rcam, read, d_sky)
+            if sk is not None:
+                tm, info = sk
+                key = f"structure_{slug}_skyline"
+                context.add_mesh(key, Mesh(tm))
+                obj = Object3D.mesh(key, 0.0, 0.0, 0.0)
+                obj.name = f"skyline behind {name}"
+                obj.rotation = vec3(0.0, yaw, 0.0)
+                obj.unlit = True
+                scene.add_object(obj)
+                records.append({"name": obj.name, "category": "skyline", "status": "placed", "mesh": key, "row": name,
+                                "bearing_deg": 0.0, "distance_m": info["distance_m"], "height_m": info["height_m"],
+                                "photo_box": info["photo_box"],
+                                "note": f"everything not sky above the roofline ({info['share_of_photo']:.0%} of the photograph) on an arc "
+                                        f"{info['distance_m']:.0f} m out, the sky cut out"})
+                self.log_info(f"Rows: skyline behind '{name}': {info['share_of_photo']:.0%} of the photograph on an arc {d_sky:.0f} m out "
+                              f"(far clip {far_clip:.0f} m, far field from {far_start:.0f} m)")
+        context.add_scene(ContextKey.SCENE, scene)
+        return done
+
     # ── stage ───────────────────────────────────────────────────────────────
     def run(self, context: PipelineContext) -> PipelineContext:
         cfg: StructurePlaceholdersConfiguration = self.config
@@ -419,6 +598,15 @@ class StructurePlaceholdersStage(PipelineStage):
             lx, lz = terrain_local_xz(obj.position["x"], obj.position["z"], yaw, camera_x=camera_xz[0], camera_z=camera_xz[1])
             placed.append((str(m.get("class", "")).lower(), self._bearing_of_local(lx, lz), float(math.hypot(lx, lz)),
                            float(m.get("world_height") or 0.0), str(m.get("name") or m.get("phrase") or "").lower()))
+
+        rows_done: set[str] = set()
+        if cfg.rows and photo is not None:
+            try:
+                rows_done = self._build_rows(context, cfg, scene, plan, landmarks, photo, cam, yaw, camera_xz, far_clip,
+                                             far_start, height_map, grid_m, ground_y, records)
+            except Exception as exc:  # noqa: BLE001
+                self.log_warning(f"Rows: not built ({type(exc).__name__}: {exc})")
+        landmarks = [lm for lm in landmarks if str(lm.get("name") or "") not in rows_done]
 
         task = self.create_progress(len(landmarks), "Structure placeholders…")
         for lm in landmarks:
@@ -625,7 +813,7 @@ class StructurePlaceholdersStage(PipelineStage):
         self.finish_progress(task)
         placed_n = sum(1 for r in records if r["status"] == "placed")
         self.log_info(f"Structure placeholders: {placed_n} built, {len(records) - placed_n} skipped")
-        if placed_n:
+        if placed_n or rows_done:
             context.add_scene(ContextKey.SCENE, scene)
         plan.publish(context, "structures")
         context.add_object(ContextKey.STRUCTURE_PLACEHOLDERS, records)

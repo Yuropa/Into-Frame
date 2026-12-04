@@ -1004,7 +1004,15 @@ const DOWN = new THREE.Vector3(0, -1, 0);
 function setupCamera(c) {
   const aspect = window.innerWidth / window.innerHeight;
   if (camera) rig.remove(camera);
-  camera = new THREE.PerspectiveCamera(c.fovYDeg || 60, aspect, 0.05, c.far || 6000);
+  // A telephoto photograph (under 30 degrees tall) is a telescope to walk around in: the scene
+  // opens at a walking field of view instead. ?fov=photo keeps the photograph's own, ?fov=N
+  // sets one, and F switches between the two.
+  const photoFov = c.fovYDeg || 60;
+  const fovParam = params.get('fov');
+  const walkFov = fovParam === 'photo' ? photoFov : (Number(fovParam) || (photoFov < 30 ? 45 : photoFov));
+  camera = new THREE.PerspectiveCamera(walkFov, aspect, 0.05, c.far || 6000);
+  camera.userData.photoFov = photoFov;
+  camera.userData.walkFov = walkFov;
   rig.add(camera);
   const pos = new THREE.Vector3().fromArray(c.position || [0, 1.7, 0]);
   const fwd = new THREE.Vector3().fromArray(c.forward || [0, 0, 1]).normalize();
@@ -1132,6 +1140,10 @@ window.addEventListener('keydown', (e) => {
   else if (e.code === 'Space') { togglePlay(); e.preventDefault(); }
   else if (e.code === 'KeyM') toggleMotion();
   else if (e.code === 'KeyR') resetView();
+  else if (e.code === 'KeyF' && camera && camera.userData.photoFov !== camera.userData.walkFov) {
+    camera.fov = Math.abs(camera.fov - camera.userData.photoFov) < 0.01 ? camera.userData.walkFov : camera.userData.photoFov;
+    camera.updateProjectionMatrix();
+  }
   else if (e.code === 'KeyQ') cycleQuality();
   else if (e.code === 'KeyH') toggleHelp();
 });

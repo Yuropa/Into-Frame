@@ -137,6 +137,10 @@ class PanoramaDetailConfiguration(PipelineStageConfiguration):
         cone_feather_deg: float = 4.0,
         lowest_lat_deg: float = -20.0,
         prompt_suffix: str = "sharp, highly detailed photograph, natural light",
+        # > 0: detail only when the photograph is narrower than this (a telephoto frame is
+        # walked at a wider field of view than it was taken, so most of what the viewer sees
+        # is the generated surround at several times its own resolution); otherwise pass through.
+        only_below_hfov_deg: float = 0.0,
     ):
         super().__init__(name, device, torch_dtype, log, keys, seed=seed)
         self.enabled_detail = bool(enabled_detail)
@@ -160,6 +164,7 @@ class PanoramaDetailConfiguration(PipelineStageConfiguration):
         # viewer projects them at the size of boulders (Shark Fin, round 6).
         self.lowest_lat_deg = float(lowest_lat_deg)
         self.prompt_suffix = str(prompt_suffix)
+        self.only_below_hfov_deg = float(only_below_hfov_deg)
 
 
 class PanoramaDetailStage(PipelineStage):
@@ -194,6 +199,11 @@ class PanoramaDetailStage(PipelineStage):
             cone = captured_cone_from_context(context, src.width, src.height)
         except Exception as exc:
             self.log_warning(f"No captured cone ({type(exc).__name__}: {exc}); detailing the whole sphere")
+        if self.config.only_below_hfov_deg > 0.0 and (cone is None or float(cone.hfov_deg) >= self.config.only_below_hfov_deg):
+            self.log_info(f"Panorama Detail: the photograph is {float(cone.hfov_deg) if cone is not None else float('nan'):.0f} deg wide, "
+                          f"not under {self.config.only_below_hfov_deg:.0f}; passed through")
+            context.add_panorama(output_key, Panorama(src))
+            return context
         out = self.detail(np.asarray(src, np.float32) / 255.0, cone, prompt)
         result = PILImage.fromarray((np.clip(out, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8))
         if self.temp is not None:

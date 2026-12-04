@@ -28,6 +28,7 @@ from pipeline.terrain.terrain_generator import TerrainMeshGenerator
 from pipeline.terrain.near_ground import (
     bake_material_window, blend_crops, layout_difference, make_seamless, near_weight_map, plate_tile_factor, ring_score, seam_error,
     with_layer, wrap_padded,
+    turf_plate,
 )
 from scene.splat_material import SplatLayer, SplatMaterial
 from util.image_utils import Image, lab_color_transfer
@@ -1439,112 +1440,125 @@ class TerrainTextureGenerationStage(PipelineStage):
             f"({200.0 * plate_half / px:.1f} cm/texel); prompt \"{prompt}\""
         )
 
-        base = 1024
-        seed = cfg.seed + 101
-        work = init_img.resize((base, base), PIL.Image.LANCZOS)
-        if cfg.near_nadir_fill_m > 0.0:
-            arr = np.asarray(work, dtype=np.float32)
-            t = (np.arange(base) + 0.5) / base * 2.0 * plate_half - plate_half
-            r = np.hypot(*np.meshgrid(t, t))
-            r0 = cfg.near_nadir_fill_m
-            ring = (r > r0) & (r < 2.0 * r0)
-            fill = arr[ring].mean(axis=0) if ring.any() else arr.reshape(-1, 3).mean(axis=0)
-            k = ((r - 0.75 * r0) / (0.5 * r0)).clip(0.0, 1.0)
-            k = (k * k * (3.0 - 2.0 * k))[..., None]
-            work = PIL.Image.fromarray((arr * k + fill * (1.0 - k)).clip(0, 255).astype(np.uint8), "RGB")
-        sigma_px = cfg.near_init_blur_m / (2.0 * plate_half) * base if cfg.near_init_blur_m > 0.0 else 0.0
-        layout = work.filter(PIL.ImageFilter.GaussianBlur(radius=sigma_px)) if sigma_px > 0 else work
-        start = layout
-        if cfg.near_init_noise > 0.0:
-            rng = np.random.default_rng(seed)
-            arr = np.asarray(layout, dtype=np.float32) / 255.0
-            arr = arr + rng.normal(0.0, cfg.near_init_noise, arr.shape).astype(np.float32)
-            start = PIL.Image.fromarray((arr.clip(0, 1) * 255.0 + 0.5).astype(np.uint8), "RGB")
-        self._save_debug_step(cfg, "near", "01b_init_start", start)
-        full_mask = PIL.Image.new("L", (base, base), 255)
-        dev_device, dev_dtype = preferred_device(DeviceStrategy.MEMORY)
-        painter = InPainting(dev_device, dev_dtype, InPaintingType.FLUX_DEV)
-        try:
-            candidates = []
-            for k in range(cfg.near_candidates):
-                img = painter.inpaint(
-                    input_image=start, mask_image=full_mask, temp_path=self.temp, prompt=prompt,
-                    num_inference_steps=cfg.num_inference_steps, guidance_scale=cfg.near_guidance_scale,
-                    strength=cfg.near_strength, seed=seed + 1000 * k,
-                ).convert("RGB")
-                # Rings around the camera weigh most; straying from the layout a little.
-                score = ring_score(img)
-                strays = layout_difference(img, start)
-                candidates.append((3.0 * max(score, 0.0) + 0.02 * strays, k, img, score, strays))
-                self._save_debug_step(cfg, "near", f"02_repaint_candidate_{k}", img)
-            best_score, best_k, painted = min(candidates, key=lambda c: c[0])[:3]
-            self.log_info(
-                "Near-ground plate candidates, ring score (0 = nothing arranged around the camera) "
-                "/ layout difference: "
-                + ", ".join(f"{k}: {sc:.3f} / {st:.1f}" for _, k, _, sc, st in candidates) + f" -> kept {best_k}"
-            )
-            self._save_debug_step(cfg, "near", "02_repaint", painted)
-            if cfg.near_layout_strength > 0.0 and sigma_px > 0:
-                gen = np.asarray(painted, dtype=np.float32)
-                gen_lo = np.asarray(painted.filter(PIL.ImageFilter.GaussianBlur(radius=sigma_px)), dtype=np.float32)
-                init_lo = np.asarray(layout, dtype=np.float32)
-                mixed = gen + cfg.near_layout_strength * (init_lo - gen_lo)
-                painted = PIL.Image.fromarray(mixed.clip(0, 255).astype(np.uint8), "RGB")
-                self._save_debug_step(cfg, "near", "02b_layout", painted)
-
-            seamless = cfg.near_seam_band > 0.0
-            if seamless:
-                before = seam_error(painted)
-                painted = make_seamless(
-                    painted,
-                    lambda img, mask: painter.inpaint(
-                        input_image=img, mask_image=mask, temp_path=self.temp, prompt=prompt,
+        # A kept lawn (the Scene Plan says so) is made, not generated: see near_ground.turf_plate.
+        turf = None
+        if self._kept_lawn(context) and not getattr(self, "_painted", False):
+            lawn_rgb = getattr(self, "_lawn_rgb", None)
+            if lawn_rgb is None:
+                lawn_rgb = tuple(float(v) for v in np.median(np.asarray(init_img, dtype=np.float32).reshape(-1, 3), axis=0))
+            turf = turf_plate(px, 2.0 * plate_half, lawn_rgb, seed=cfg.seed + 101)
+            self._save_debug_step(cfg, "near", "02_turf", turf)
+            self.log_info(f"Near-ground plate: the ground is a kept lawn; a turf plate in the lawn's colour "
+                          f"({lawn_rgb[0]:.0f}, {lawn_rgb[1]:.0f}, {lawn_rgb[2]:.0f}) replaces the generated one")
+            plate = turf
+            seamless = True
+        if turf is None:
+            base = 1024
+            seed = cfg.seed + 101
+            work = init_img.resize((base, base), PIL.Image.LANCZOS)
+            if cfg.near_nadir_fill_m > 0.0:
+                arr = np.asarray(work, dtype=np.float32)
+                t = (np.arange(base) + 0.5) / base * 2.0 * plate_half - plate_half
+                r = np.hypot(*np.meshgrid(t, t))
+                r0 = cfg.near_nadir_fill_m
+                ring = (r > r0) & (r < 2.0 * r0)
+                fill = arr[ring].mean(axis=0) if ring.any() else arr.reshape(-1, 3).mean(axis=0)
+                k = ((r - 0.75 * r0) / (0.5 * r0)).clip(0.0, 1.0)
+                k = (k * k * (3.0 - 2.0 * k))[..., None]
+                work = PIL.Image.fromarray((arr * k + fill * (1.0 - k)).clip(0, 255).astype(np.uint8), "RGB")
+            sigma_px = cfg.near_init_blur_m / (2.0 * plate_half) * base if cfg.near_init_blur_m > 0.0 else 0.0
+            layout = work.filter(PIL.ImageFilter.GaussianBlur(radius=sigma_px)) if sigma_px > 0 else work
+            start = layout
+            if cfg.near_init_noise > 0.0:
+                rng = np.random.default_rng(seed)
+                arr = np.asarray(layout, dtype=np.float32) / 255.0
+                arr = arr + rng.normal(0.0, cfg.near_init_noise, arr.shape).astype(np.float32)
+                start = PIL.Image.fromarray((arr.clip(0, 1) * 255.0 + 0.5).astype(np.uint8), "RGB")
+            self._save_debug_step(cfg, "near", "01b_init_start", start)
+            full_mask = PIL.Image.new("L", (base, base), 255)
+            dev_device, dev_dtype = preferred_device(DeviceStrategy.MEMORY)
+            painter = InPainting(dev_device, dev_dtype, InPaintingType.FLUX_DEV)
+            try:
+                candidates = []
+                for k in range(cfg.near_candidates):
+                    img = painter.inpaint(
+                        input_image=start, mask_image=full_mask, temp_path=self.temp, prompt=prompt,
                         num_inference_steps=cfg.num_inference_steps, guidance_scale=cfg.near_guidance_scale,
-                        strength=cfg.near_seam_strength, seed=seed + 50,
-                    ),
-                    band_fraction=cfg.near_seam_band,
-                )
-                after = seam_error(painted)
+                        strength=cfg.near_strength, seed=seed + 1000 * k,
+                    ).convert("RGB")
+                    # Rings around the camera weigh most; straying from the layout a little.
+                    score = ring_score(img)
+                    strays = layout_difference(img, start)
+                    candidates.append((3.0 * max(score, 0.0) + 0.02 * strays, k, img, score, strays))
+                    self._save_debug_step(cfg, "near", f"02_repaint_candidate_{k}", img)
+                best_score, best_k, painted = min(candidates, key=lambda c: c[0])[:3]
                 self.log_info(
-                    f"Near-ground plate made seamless: wrap-edge difference {before[0]:.1f} -> {after[0]:.1f} "
-                    f"(interior neighbour difference {after[1]:.1f})"
+                    "Near-ground plate candidates, ring score (0 = nothing arranged around the camera) "
+                    "/ layout difference: "
+                    + ", ".join(f"{k}: {sc:.3f} / {st:.1f}" for _, k, _, sc, st in candidates) + f" -> kept {best_k}"
                 )
-                self._save_debug_step(cfg, "near", "02c_seamless", painted)
-            pad = base // 16
+                self._save_debug_step(cfg, "near", "02_repaint", painted)
+                if cfg.near_layout_strength > 0.0 and sigma_px > 0:
+                    gen = np.asarray(painted, dtype=np.float32)
+                    gen_lo = np.asarray(painted.filter(PIL.ImageFilter.GaussianBlur(radius=sigma_px)), dtype=np.float32)
+                    init_lo = np.asarray(layout, dtype=np.float32)
+                    mixed = gen + cfg.near_layout_strength * (init_lo - gen_lo)
+                    painted = PIL.Image.fromarray(mixed.clip(0, 255).astype(np.uint8), "RGB")
+                    self._save_debug_step(cfg, "near", "02b_layout", painted)
 
-            # Up to the plate's resolution: Swin2SR where the ratio is exactly 2x,
-            # LANCZOS otherwise.
-            if px == 2 * base and cfg.use_patch_supersampling:
-                self._init_supersampler()
-                try:
-                    def supersample(img: PIL.Image.Image) -> PIL.Image.Image:
-                        return self._samp.supersample(Image(img), self.temp).image.convert("RGB")
-                    plate = wrap_padded(painted, pad, supersample) if seamless else supersample(painted)
-                finally:
-                    self._close_supersampler()
-                plate = plate.resize((px, px), PIL.Image.LANCZOS)
-            else:
-                plate = painted.resize((px, px), PIL.Image.LANCZOS)
-
-            if cfg.near_detail_strength > 0.0 and px > base:
-                # Detail at the plate's own texel size, nothing new: asking for
-                # "every pebble" here scattered stones across the whole plate.
-                detail_prompt = prompt + ", crisp fine texture"
-
-                def regenerate(x0: int, y0: int, piece: PIL.Image.Image) -> PIL.Image.Image:
-                    return painter.inpaint(
-                        input_image=piece, mask_image=PIL.Image.new("L", piece.size, 255),
-                        temp_path=self.temp, prompt=detail_prompt,
-                        num_inference_steps=cfg.num_inference_steps, guidance_scale=cfg.near_guidance_scale,
-                        strength=cfg.near_detail_strength, seed=seed + 1 + (y0 * 7 + x0) // 64,
+                seamless = cfg.near_seam_band > 0.0
+                if seamless:
+                    before = seam_error(painted)
+                    painted = make_seamless(
+                        painted,
+                        lambda img, mask: painter.inpaint(
+                            input_image=img, mask_image=mask, temp_path=self.temp, prompt=prompt,
+                            num_inference_steps=cfg.num_inference_steps, guidance_scale=cfg.near_guidance_scale,
+                            strength=cfg.near_seam_strength, seed=seed + 50,
+                        ),
+                        band_fraction=cfg.near_seam_band,
                     )
+                    after = seam_error(painted)
+                    self.log_info(
+                        f"Near-ground plate made seamless: wrap-edge difference {before[0]:.1f} -> {after[0]:.1f} "
+                        f"(interior neighbour difference {after[1]:.1f})"
+                    )
+                    self._save_debug_step(cfg, "near", "02c_seamless", painted)
+                pad = base // 16
 
-                plate = blend_crops(px, base, base // 2, regenerate, plate, wrap=seamless)
-                self._save_debug_step(cfg, "near", "03_detail", plate)
-        finally:
-            painter.close()
+                # Up to the plate's resolution: Swin2SR where the ratio is exactly 2x,
+                # LANCZOS otherwise.
+                if px == 2 * base and cfg.use_patch_supersampling:
+                    self._init_supersampler()
+                    try:
+                        def supersample(img: PIL.Image.Image) -> PIL.Image.Image:
+                            return self._samp.supersample(Image(img), self.temp).image.convert("RGB")
+                        plate = wrap_padded(painted, pad, supersample) if seamless else supersample(painted)
+                    finally:
+                        self._close_supersampler()
+                    plate = plate.resize((px, px), PIL.Image.LANCZOS)
+                else:
+                    plate = painted.resize((px, px), PIL.Image.LANCZOS)
 
-        if cfg.near_delight and cfg.use_intrinsic_delighting:
+                if cfg.near_detail_strength > 0.0 and px > base:
+                    # Detail at the plate's own texel size, nothing new: asking for
+                    # "every pebble" here scattered stones across the whole plate.
+                    detail_prompt = prompt + ", crisp fine texture"
+
+                    def regenerate(x0: int, y0: int, piece: PIL.Image.Image) -> PIL.Image.Image:
+                        return painter.inpaint(
+                            input_image=piece, mask_image=PIL.Image.new("L", piece.size, 255),
+                            temp_path=self.temp, prompt=detail_prompt,
+                            num_inference_steps=cfg.num_inference_steps, guidance_scale=cfg.near_guidance_scale,
+                            strength=cfg.near_detail_strength, seed=seed + 1 + (y0 * 7 + x0) // 64,
+                        )
+
+                    plate = blend_crops(px, base, base // 2, regenerate, plate, wrap=seamless)
+                    self._save_debug_step(cfg, "near", "03_detail", plate)
+            finally:
+                painter.close()
+
+        if turf is None and cfg.near_delight and cfg.use_intrinsic_delighting:
             if seamless:
                 plate = wrap_padded(plate, px // 8, lambda img: self._delight_patch(img, cfg))
             else:
@@ -1769,8 +1783,30 @@ class TerrainTextureGenerationStage(PipelineStage):
                               f"({mirrored / max(len(yy), 1):.0%} mirrored, the rest from the nearest sound texel)")
         if self.temp is not None:
             PIL.Image.fromarray((valid * 255).astype(np.uint8)).save(self.temp / "macro_valid.png")
-        if region_map is not None and cfg.macro_vegetation_chroma < 1.0 and context is not None and self._kept_lawn(context):
-            self.log_info("Macro colour map: the ground is a kept lawn, its vegetation texels keep their green")
+        if region_map is not None and context is not None and self._kept_lawn(context):
+            # A kept lawn is one surface. Where the photograph did not show the ground the
+            # fill took a colour per region type, and the outpainted types drew the lawn as
+            # two-tone patches with hard edges (San Francisco). The land the photograph
+            # did not show takes the photographed lawn's own colour instead.
+            rm = np.asarray(PIL.Image.fromarray(np.rint(region_map).astype(np.uint8)).resize(
+                (canvas.shape[1], canvas.shape[0]), PIL.Image.NEAREST))
+            land = np.isin(rm, [int(RegionType.VEGETATION), int(RegionType.TERRAIN), int(RegionType.GROUND)])
+            sound = np.asarray(valid, dtype=bool) & (rm == int(RegionType.VEGETATION))
+            if sound.sum() < 16:
+                sound = np.asarray(valid, dtype=bool) & land
+            if sound.sum() >= 16:
+                lawn = np.median(canvas[sound].reshape(-1, 3), axis=0)
+                self._lawn_rgb = tuple(float(v) * 255.0 for v in lawn)
+                fill = land & ~np.asarray(valid, dtype=bool)
+                canvas = canvas.copy()
+                canvas[fill] = lawn
+                soft = np.stack([gaussian_filter(canvas[..., c], sigma=2.0) for c in range(3)], axis=-1)
+                edge = land & (gaussian_filter(fill.astype(np.float32), sigma=2.0) > 0.02)
+                canvas[edge] = soft[edge]
+                self.log_info(f"Macro colour map: the ground is a kept lawn; {fill.mean():.0%} of texels the photograph did not show "
+                              f"take the photographed lawn's colour ({self._lawn_rgb[0]:.0f}, {self._lawn_rgb[1]:.0f}, {self._lawn_rgb[2]:.0f})")
+            else:
+                self.log_info("Macro colour map: the ground is a kept lawn, its vegetation texels keep their green")
         elif region_map is not None and cfg.macro_vegetation_chroma < 1.0:
             rm = np.asarray(PIL.Image.fromarray(np.rint(region_map).astype(np.uint8)).resize(
                 (canvas.shape[1], canvas.shape[0]), PIL.Image.NEAREST))

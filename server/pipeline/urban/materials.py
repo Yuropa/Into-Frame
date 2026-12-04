@@ -440,10 +440,99 @@ def slabs(grain: Optional[Image.Image], size: int = 1024, seed: int = 0, tone=(1
     return _to_img(a).filter(ImageFilter.GaussianBlur(0.6))
 
 
+# what an image-to-image pass is told each composed texture shows (the manner comes from the source's style)
+REPAINT = {
+    "urban_facade": ("frontal view of the stone facade of a nineteenth-century city apartment building, rows of tall "
+                     "windows with shutters and wrought-iron balconies, weathered masonry, shadows under the balconies and cornices", "facade"),
+    "urban_shopfront": ("frontal view of ground-floor shopfronts of a nineteenth-century city street, painted timber "
+                        "shop windows under canvas awnings, weathered", "facade"),
+    "urban_mansard": ("frontal view of a mansard roof with dormer windows, weathered zinc and slate", "roof"),
+    "urban_flagstones": ("view from above of worn stone pavement slabs, stained and weathered, uneven joints", "paving"),
+    "urban_cobbles": ("view from above of worn granite setts, uneven, stained", "paving"),
+    "urban_ashlar": ("frontal view of a weathered ashlar stone retaining wall, grime streaks and stains", "quay"),
+    "urban_plain": ("frontal view of a weathered stone building wall", "wall"),
+    "urban_coping": ("frontal view of weathered dressed coping stones", "quay"),
+}
+# role of every texture key for the final colour match (prefix match)
+ROLE = (("urban_facade", "facade"), ("urban_shopfront", "facade"), ("urban_mansard", "roof"), ("urban_zinc", "roof"),
+        ("urban_flagstones", "paving"), ("urban_cobbles", "paving"), ("urban_bridge_walk", "paving"),
+        ("urban_asphalt", "road"), ("urban_road", "road"), ("urban_bridge_road", "road"), ("urban_bridge_deck", "road"),
+        ("urban_quaywall", "quay"), ("urban_ashlar", "quay"), ("urban_coping", "quay"), ("urban_bridge_stone", "quay"),
+        ("urban_plain", "wall"), ("urban_bridge_railing", "metal"), ("urban_balcony_rail", "metal"),
+        ("urban_lamp", "metal"), ("urban_bench", "metal"), ("urban_bollard", "metal"))
+# which way each composed texture repeats (u, v): a facade column repeats by bay only
+WRAPS = {"urban_facade": (True, False), "urban_shopfront": (True, False), "urban_mansard": (True, False)}
+
+
+# pixels per metre of the composed textures (their builders' px_per_m)
+PX_PER_M = {"urban_facade": 110.0, "urban_shopfront": 120.0, "urban_mansard": 120.0, "urban_bridge_railing": 160.0,
+            "urban_balcony_rail": 160.0}
+
+
+def _role(key: str) -> str:
+    return next((r for p, r in ROLE if key.startswith(p)), "wall")
+
+
+def apply_style(out: dict, style, repaint: Optional[Callable] = None, seed: int = 0,
+                log: Callable[[str], None] = print, where: str = "") -> dict:
+    """Every urban texture moved to the source picture's look (pipeline/urban/style.py):
+    colour-matched per role, and -- with `repaint(image, prompt, strength, seed)` -- repainted
+    image-to-image from that colour-matched start, so the drawn windows, awnings and slabs
+    come back weathered and lit (or brushed, for a painting) instead of drawn. Returns the
+    measured style distances {key: {"before": .., "after": ..}}."""
+    from pipeline.urban import style as sty
+    report = {}
+    if style is None:
+        return report
+    done: dict[int, Image.Image] = {}                 # shared images (bridge walk = flagstones) are styled once
+    # A composed texture's wall is the facade's stone, whatever share of it is glass or zinc.
+    fac = next((out[k] for k in sorted(out) if k.startswith("urban_facade")), None)
+    wall_body = np.median(sty.rgb_to_lab(np.asarray(fac.convert("RGB"), dtype=np.float32)).reshape(-1, 3), axis=0) if fac is not None else None
+    for key in sorted(out):
+        img = out[key]
+        if id(img) in done:
+            out[key] = done[id(img)]
+            continue
+        role = _role(key)
+        before = sty.distance(img, style, role)
+        ppm = PX_PER_M.get(next((p for p in PX_PER_M if key.startswith(p)), ""), None) or (
+            img.width / TILE_M[key][0] if key in TILE_M else img.width / 4.0)
+        kw = {"px_per_m": ppm, "body": wall_body if key.startswith(("urban_facade", "urban_shopfront")) else None}
+        # metal cut-outs and prop atlases keep their drawing; their tone moves a little
+        base = (sty.condition(img, style, role, seed, **kw) if img.mode != "RGBA"
+                else sty.restyle(img, style, role, seed, add_detail=False, brushwork=0.0, **kw))
+        new = base
+        spec = next((v for p, v in REPAINT.items() if key.startswith(p)), None)
+        if repaint is not None and spec is not None and img.mode != "RGBA":
+            try:
+                # how far the repaint may leave the composed layout: a roof's dormer came back in
+                # perspective at 0.62, so a roof gets less
+                # (at 0.46 a drawn facade stayed a drawing; at 0.62 it came back as masonry or paint)
+                # A photograph needs more: at 0.62 flat drawn glass and zinc stayed flat graphics.
+                strength = (0.62 if style.painted else 0.78) - (0.1 if role == "roof" else 0.0)
+                # `where`: the Scene Plan's place, so the period and the stone are the place's own
+                material = spec[0] + ", seen straight on, flat, no perspective, no lettering" + (f", {where}" if where else "")
+                got = repaint(base, sty.repaint_prompt(style, material), strength, seed + sum(map(ord, key)))
+                if got is not None:
+                    wu, wv = next((v for p, v in WRAPS.items() if key.startswith(p)), (True, True))
+                    got = sty.edge_keep(got, base, wu, wv)
+                    # the repaint drifts in colour: hold it to the source again, without adding noise
+                    new = sty.restyle(got, style, role, seed, add_detail=False, brushwork=0.35, strength=0.6, **kw)
+            except Exception as exc:     # noqa: BLE001 -- the colour-matched texture stands
+                log(f"urban texture {key}: repaint failed ({type(exc).__name__}: {exc}); colour-matched only")
+        done[id(img)] = new
+        out[key] = new
+        report[key] = {"role": role, "before": before, "after": sty.distance(new, style, role)}
+    return report
+
+
 def build_textures(generate: Optional[Callable[[str, int, int], Optional[Image.Image]]] = None,
-                   seed: int = 0, built_rgb: Optional[tuple] = None, log: Callable[[str], None] = print) -> dict:
+                   seed: int = 0, built_rgb: Optional[tuple] = None, log: Callable[[str], None] = print,
+                   style=None, repaint: Optional[Callable] = None, report: Optional[dict] = None, where: str = "") -> dict:
     """{mesh key: PIL image} for every urban mesh key. `generate(prompt, size, seed)` makes a
-    seamless material (None: procedural only)."""
+    seamless material (None: procedural only). With `style` (urban/style.py's measurement
+    of the source picture) every texture is then moved to the picture's look (apply_style);
+    `report` receives the style distances."""
     gen: dict[str, Optional[Image.Image]] = {}
     if generate is not None:
         # Asphalt and zinc stay drawn: FLUX gave rubber tiles and a corrugated roof with artefacts.
@@ -485,4 +574,8 @@ def build_textures(generate: Optional[Callable[[str, int, int], Optional[Image.I
     out["urban_mansard"] = mansard_bay(seed=seed, zinc=gen.get("urban_zinc"))
     for k in ("urban_lamp", "urban_bench", "urban_bollard"):
         out[k] = prop_atlas(k)
+    if style is not None:
+        rep = apply_style(out, style, repaint, seed, log, where=where)
+        if report is not None:
+            report.update(rep)
     return out
