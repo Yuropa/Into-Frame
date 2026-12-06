@@ -87,7 +87,12 @@ MODEL_CLASSES = {"cart", "bus", "boat", "ship", "streetlight", "rock", "statue",
                  "bicycle", "motorcycle", "bench", "fountain", "animal", "bird", "dock", "sign", "table", "chair",
                  "umbrella", "trash_bin", "fire_hydrant", "barrier", "building"}
 MODEL_CLASS.update({"house": "building", "cottage": "building", "hut": "building", "cabin": "building", "church": "building",
-                    "shed": "building", "barn": "building", "pavilion": "building", "rotunda": "building"})
+                    "shed": "building", "barn": "building", "pavilion": "building", "rotunda": "building",
+                    # a built landmark the review asks for as a model is modelled as a building
+                    "landmark": "building", "monument": "building", "colonnade": "building", "tower": "building",
+                    "temple": "building", "palace": "building", "cathedral": "building", "chapel": "building",
+                    "castle": "building", "mosque": "building", "arch": "building", "gate": "building",
+                    "lighthouse": "building", "windmill": "building", "gazebo": "building", "dome": "building"})
 # Surfaces a review names, and the region type each one is.
 SURFACE_TYPE = {"trail": "TRAIL", "path": "TRAIL", "footpath": "TRAIL", "track": "TRAIL", "road": "ROAD", "street": "ROAD",
                 "water": "WATER", "river": "WATER", "stream": "WATER", "channel": "WATER", "pond": "WATER",

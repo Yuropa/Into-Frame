@@ -826,6 +826,10 @@ stages:
     near_drop_floor_m: 0.5
     near_drop_slope: 0.05
     near_drop_radius_m: 45.0
+    # Beside low water inside that radius the floor is no higher than a bank rising
+    # from the waterline at this slope (the lawn goes down to its pond; it is not a
+    # wall over it). 0: the floor as it was.
+    near_drop_bank_slope: 0.2
                                  # cells required in a dense_mask/any_forward_mask cell's own
                                  # despike_window before it can be flagged at all — protects a
                                  # real, sparsely-surrounded sample (e.g. an isolated distant
@@ -2713,7 +2717,7 @@ stages:
   - name: Structure Placeholders
     stage: StructurePlaceholdersStage
     enabled: true
-    categories: [bridge, building, tree]   # a tree landmark (the lone fir) stands as a species mesh
+    categories: [bridge, building, landmark, monument, tree]   # a tree landmark (the lone fir) stands as a species mesh; a built landmark no detection stands for, as a block carrying its photograph
     min_evidence: visible
     far_clip_fraction: 0.95
     bearing_match_deg: 20.0      # an already placed mesh of the class this close on bearing means it exists

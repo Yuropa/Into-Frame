@@ -55,6 +55,9 @@ _GROUND_TYPES = (
     int(RegionType.FOREST), int(RegionType.SNOW), int(RegionType.ROAD), int(RegionType.TRAIL),
 )
 
+# Scene Plan water kinds that are a bounded body, not a course through the scene.
+_STILL_WATER = ("pond", "lake")
+
 
 @dataclass
 class TerrainPlan:
@@ -236,6 +239,37 @@ def _bank_profile(elevation, water, in_cone, water_y, cell_m, reach_m=15.0, min_
     return [(dk, float(h)) for (dk, _), h in zip(prof, hs)]
 
 
+def _near_shore_level(elevation, water, in_cone, R, AZ, cell_m, reach_m=2.5, min_bins=8):
+    """The height of the photographed land where it meets a still body of water on the
+    viewer's side: per degree of azimuth, the median height of the land within
+    `reach_m` short of the nearest water; the median of those. None without `min_bins`
+    degrees of such a shore. Where land and water meet they are at one height, and the
+    near shore is the best-measured part of the body: the middle of a pond reads
+    deeper and deeper with range (reflections, and a camera pitch nobody measured)."""
+    from scipy.ndimage import label as _label
+    lab, n = _label(water & in_cone)
+    if n == 0:
+        return None
+    body = lab == (int(np.argmax(np.bincount(lab.ravel())[1:])) + 1)
+    b = np.clip(np.floor(AZ).astype(np.int64) + 180, 0, 359)
+    r_near = np.full(360, np.inf)
+    np.minimum.at(r_near, b[body], R[body])
+    rn = r_near[b]
+    shore = in_cone & ~water & np.isfinite(elevation) & np.isfinite(rn) & (R > 3.0) & (R < rn) & (R >= rn - reach_m)
+    if not shore.any():
+        return None
+    levels = []
+    bs, es = b[shore], elevation[shore]
+    need = max(2, int(0.15 / (cell_m * cell_m)))        # 0.15 m2 of shore in the degree
+    for k in np.unique(bs):
+        v = es[bs == k]
+        if v.size >= need:
+            levels.append(float(np.median(v)))
+    if len(levels) < min_bins:
+        return None
+    return float(np.median(levels)), len(levels)
+
+
 def _fit_river(water, axis, half_deg, cell_m, grid_m):
     """The photographed river's channel: (x_left, x_right, slope, offset, width,
     spread, n_bands) or None when both banks are not in frame."""
@@ -358,7 +392,18 @@ def build_plan(
     if sea_col.sum() >= min_cols:
         plan.kind = "sea"
     elif photographed_water.any():
-        river = _fit_river(region_map == water_idx, axis, half_fov + 3.0, cell_m, grid_m)
+        # Still water is never a channel. The along-view fit only asks for two steady
+        # banks over a few range bands, and a pond seen from its bank has them: the
+        # Palace of Fine Arts lagoon (25 m of it photographed, 15-45 m out) fitted as
+        # a river 22 m wide, and the channel is drawn the whole length of the grid --
+        # through the lawn the viewer stands on and on behind them, 4 m under their
+        # feet, with the land either side held up at the "quay" height as its walls.
+        # When the Scene Plan reads the water as a pond or a lake, it is the
+        # photographed body and nothing more.
+        still = cfg.water_kind_hint in _STILL_WATER
+        river = None if still else _fit_river(region_map == water_idx, axis, half_fov + 3.0, cell_m, grid_m)
+        if still:
+            notes.append(f"the scene plan reads the water as a {cfg.water_kind_hint}: no channel fitted")
         if river is not None and river[4] >= 5.0 and river[5] <= 0.25 * river[4]:
             plan.kind = "river"
         else:
@@ -514,6 +559,17 @@ def build_plan(
         wv = elevation[photographed_water] if elevation is not None else np.zeros(0)
         wv = wv[np.isfinite(wv)]
         plan.water_y = float(np.median(wv)) if wv.size else None
+        if plan.water_y is not None and elevation is not None:
+            # A still body lies level with the foot of its near bank. The median of its
+            # own samples put the Palace of Fine Arts lagoon at -5.7 m with the lawn
+            # reaching it at -4.4 m: a 1.3 m drop at the waterline, and the near shore
+            # 4 degrees lower in the photograph's own view than it was photographed.
+            shore = _near_shore_level(elevation, photographed_water, in_cone, R, AZ, cell_m)
+            if shore is not None:
+                level = shore[0] - 0.1
+                notes.append(f"water level {level:+.2f} m from the near shore over {shore[1]} deg "
+                             f"(its own samples' median {plan.water_y:+.2f} m)")
+                plan.water_y = level
         course = None
         if cfg.river_course and cfg.water_kind_hint in ("river", "stream", "canal"):
             # The along-view fit reads a river whose banks run away from the camera;

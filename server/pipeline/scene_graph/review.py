@@ -38,7 +38,7 @@ from pipeline.scene_graph.graph import Node, SceneGraph
 ROOT = Path(__file__).resolve().parents[3]
 CACHE_DIR = ROOT / "cache" / "scene_graph_review"
 TODO_FILE = "scene_graph_todo.json"
-REVIEW_VERSION = 5
+REVIEW_VERSION = 6
 DEFAULT_MODEL = "anthropic:claude-sonnet-5-5"
 SOURCE = "agent review"
 INSTANCE_ROWS_MAX = 6000
@@ -80,6 +80,9 @@ USER = (
     "is then rebuilt as a real 3D model. For a row, name the row's node once, not each block, and give `parts`: one "
     "tight box per building of the row, left to right, each round the whole of ONE building (roof to foot) and no "
     "more. Not for distant background (a skyline, far hills), which a stand-in serves.\n"
+    "A node whose `built_as` says nothing was built is only a name: no geometry stands there. When you can see it in "
+    "the picture, give it `needs_model` with ONE box in `parts` round the whole of it (roof to foot, side to side); it "
+    "is then built as a 3D model from that part of the picture.\n"
     "3. relations: physical relations you can see between two things that the graph does not state (a boat moored "
     "to a quay, a carriage pulled by a horse, a person holding a pole, a vine growing along a wall, a thing resting "
     "on another). Up to 14. Use node ids as listed, or `new:<n>` for the n-th item of your missing list (from 0).")
@@ -375,7 +378,18 @@ def built_as(n) -> Optional[str]:
         return "the far picture on a curved wall" if key.endswith("_skyline") else "plain block carrying the picture"
     if n.type == "Mass" and str(n.get("material") or "").endswith("(placeholder volume)"):
         return "plain block"
+    if not_built(n):
+        return NOT_BUILT
     return None
+
+
+NOT_BUILT = "nothing: named from the picture, never built"
+
+
+def not_built(n) -> bool:
+    """A landmark the plan read from the picture that no geometry stands for."""
+    return (str(n.id).startswith("landmark_") and n.type == "Mass" and not (n.geometry or {}).get("mesh")
+            and not n.get("physical_key") and not n.get("placed"))
 
 
 def listing(g: SceneGraph) -> str:
@@ -816,7 +830,22 @@ def apply_review(g: SceneGraph, review: dict, run: Any, detections: list[tuple[l
                     parts.append({"name": str(q.get("name") or f"part {len(parts) + 1}")[:60], "photo_box": _r([float(v) for v in b], 3)})
             if parts:
                 rec["parts"] = sorted(parts, key=lambda q: q["photo_box"][0])
-            todo_fix.append({**rec, "needs": "a real 3D model in place of the stand-in"})
+            if not_built(n) and len(parts) == 1:
+                # Nothing stands there at all: it is a thing to build, as a model, from its box
+                # (the object path through graph_build.model_candidate), not a stand-in to replace.
+                bearing, dist, h = n.get("bearing_deg"), n.get("distance_m"), n.get("height_m")
+                pos = None
+                if isinstance(bearing, (int, float)) and isinstance(dist, (int, float)):
+                    pos = [float(dist) * math.sin(math.radians(float(bearing))), 0.0, float(dist) * math.cos(math.radians(float(bearing)))]
+                todo_build.append({"node": n.id, "name": str(n.name), "class": str(n.get("category") or n.kind or "building"), "count": 1,
+                                   "photo_box": parts[0]["photo_box"], "height_m": h if isinstance(h, (int, float)) else None,
+                                   "width_m": None, "length_m": None, "position": _r(pos, 2) if pos is not None else None,
+                                   "rests_on": None, "material": n.get("material"), "body": "static", "moves": "none",
+                                   "salience": "hero", "model": True, "note": detail})
+                rec["applied"] = True
+                rec["after"] = "listed to be built as a 3D model"
+            else:
+                todo_fix.append({**rec, "needs": "a real 3D model in place of the stand-in"})
             counts["needs_model"] = counts.get("needs_model", 0) + 1
         else:  # wrong_size, wrong_position, wrong_material: recorded beside what was built
             sug = {k: c[k] for k in ("height_m", "distance_m", "material") if c.get(k) is not None}

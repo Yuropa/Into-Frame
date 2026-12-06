@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -121,6 +122,7 @@ class InventoryReviewConfiguration(PipelineStageConfiguration):
                  key_user: str = "3dcodeverse", min_box_px: int = 10, max_boxes: int = 80, apply: bool = True,
                  required: bool = False, recover_missing: bool = True, recover_classes: list[str] | None = None,
                  recover_min_px: int = 12, photo_detect_sr_factor: float = 2.0, graph_todo: bool = True,
+                 recover_structure_classes: list[str] | None = None,
                  erase_classes: list[str] | None = None, grow_over_parts: bool = True, grow_reach: float = 0.5,
                  grow_max_area: float = 6.0, **kwargs):
         super().__init__(**kwargs)
@@ -142,6 +144,15 @@ class InventoryReviewConfiguration(PipelineStageConfiguration):
         self.recover_classes = frozenset(str(c).lower() for c in (recover_classes if recover_classes is not None else [
             "person", "animal", "bird", "boat", "ship", "rock", "car", "truck", "bus", "bicycle", "motorcycle",
             "bench", "statue", "dock"]))
+        # A built landmark the reviewer names as missing (one thing, with a box) is recovered
+        # too, so the detection path that stands the Eiffel Tower stands it: the Palace of
+        # Fine Arts rotunda, a third of its photograph, was boxed by the detector only as its
+        # arch opening, the reviewer dropped that as a part and listed the rotunda as missing,
+        # and nothing was ever built there. Not a landform the plan files as environment
+        # (the reviewer listed Mount Rainier itself as a missing "landmark").
+        self.recover_structure_classes = frozenset(str(c).lower() for c in (
+            recover_structure_classes if recover_structure_classes is not None
+            else ["landmark", "monument", "tower", "lighthouse", "gazebo"]))
         self.recover_min_px = int(recover_min_px)
         self.photo_detect_sr_factor = float(photo_detect_sr_factor)
         self.model = str(model)
@@ -537,6 +548,33 @@ class InventoryReviewStage(PipelineStage):
             added += 1
         return added
 
+    def _built_landmark(self, context: PipelineContext, m: dict, cls: str, W: int, H: int) -> str:
+        """"" when a missing item of a structure class is one built thing worth recovering
+        as a detection, else why not. The Scene Plan decides where it names the thing: a
+        landmark it files under a built category is built, one it files as environment
+        (a summit, a glacier, a cliff) is the terrain's. With no plan entry for it, a box
+        that spans the frame is scenery."""
+        if int(m.get("count") or 1) > 1:
+            return "a group, not one thing"
+        fx, fy, fw, fh = (float(v) for v in m["photo_box"])
+        built = {"building", "tower", "skyscraper", "monument", "landmark", "statue", "fountain", "gazebo", "lighthouse",
+                 "bridge", "dock", "wind_turbine"}
+        words = {w for w in re.findall(r"[a-z]+", str(m.get("name") or "").lower()) if len(w) > 3}
+        try:
+            from pipeline.scene_plan import ScenePlan
+            plan = ScenePlan.from_context(context)
+            lms = list(plan.items("landmarks", "inferred")) if plan is not None else []
+        except Exception:  # noqa: BLE001
+            lms = []
+        for lm in lms:
+            lm_words = {w for w in re.findall(r"[a-z]+", (str(lm.get("name") or "") + " " + str(lm.get("class") or "")).lower()) if len(w) > 3}
+            if words & lm_words:
+                cat = normalize_category(str(lm.get("category") or "").strip().lower())
+                return "" if cat in built else f"the plan files '{lm.get('name')}' as {cat or 'unknown'}, not a built thing"
+        if fw >= 0.7:
+            return "its box spans the frame and the plan names no built landmark for it"
+        return ""
+
     def _recover_missing(self, context: PipelineContext, record: dict, count: int, W: int, H: int) -> list[dict]:
         """Detections for what the reviewer saw and no box covered.
 
@@ -561,8 +599,14 @@ class InventoryReviewStage(PipelineStage):
             cls = normalize_category(str(m.get("category") or "").strip().lower())
             # The reviewer's own missing items keep the short class list; a to-do entry was
             # already matched to a builder (graph_build.model_candidate).
-            if cls not in OBJECT_CATEGORIES or (cls not in cfg.recover_classes and not m.get("graph_todo")):
+            if cls not in OBJECT_CATEGORIES:
                 continue
+            if cls not in cfg.recover_classes and not m.get("graph_todo"):
+                why_not = self._built_landmark(context, m, cls, W, H) if cls in cfg.recover_structure_classes else "not a class this review recovers"
+                if why_not:
+                    if cls in cfg.recover_structure_classes:
+                        self.log_info(f"  missing {m.get('name')!r} ({cls}): not recovered ({why_not})")
+                    continue
             fx, fy, fw, fh = (float(v) for v in m["photo_box"])
             x0, y0 = max(0.0, fx) * W, max(0.0, fy) * H
             x1, y1 = min(1.0, fx + fw) * W, min(1.0, fy + fh) * H

@@ -114,6 +114,7 @@ class HeightMapConfiguration(PipelineStageConfiguration):
         near_drop_floor_m: float = 0.5,
         near_drop_slope: float = 0.05,
         near_drop_radius_m: float = 45.0,
+        near_drop_bank_slope: float = 0.2,
         anchor_water_plane: bool = True,
         anchor_water_min_fraction: float = 0.02,
         anchor_water_keep_above_eye: bool = True,
@@ -326,6 +327,13 @@ class HeightMapConfiguration(PipelineStageConfiguration):
         self.near_drop_floor_m = float(near_drop_floor_m)
         self.near_drop_slope = float(near_drop_slope)
         self.near_drop_radius_m = float(near_drop_radius_m)
+        # Low water inside the radius stays where it lies, so the ground lifted beside it
+        # stood over it as a wall: a pond 22 m from the viewer at -5.8 m with its lawn bank
+        # held at -3.2 m, a 2.6 m step at the waterline all round (Palace of Fine Arts).
+        # The water is evidence that the ground does go down that far: within reach of it
+        # the floor is no higher than a bank rising from the waterline at this slope, and
+        # never lower than the measured ground. 0 keeps the floor as it was.
+        self.near_drop_bank_slope = float(near_drop_bank_slope)
         # Water scenes with a photo-measured camera height: the height was measured
         # to the water plane, so the water IS at -camera_height. The depth-derived
         # map put Paris's river at -8.1 m under a 12.1 m camera and its quays at
@@ -917,6 +925,26 @@ class HeightMapStage(PipelineStage):
                         keep[li[0][~is_water], li[1][~is_water]] = True
                         self.log_info(f"Near drop floor: {int(is_water.sum()):,} low cell(s) are water and stay low")
                         low = keep
+                        cell = grid_size / n
+                        if cfg.near_drop_bank_slope > 0.0 and float(is_water.sum()) * cell * cell >= 25.0:
+                            from scipy.ndimage import binary_opening, distance_transform_edt
+                            water_low = np.zeros_like(low)
+                            water_low[li[0][is_water], li[1][is_water]] = True
+                            # a body of it, not the odd water-typed pixel between two plants
+                            body = binary_opening(water_low[::4, ::4], iterations=max(1, int(round(1.0 / (4.0 * cell)))))
+                            if float(body.sum()) * 16.0 * cell * cell >= 25.0:
+                                body = np.repeat(np.repeat(body, 4, axis=0), 4, axis=1)[:n, :n] & water_low
+                                y_w = float(np.median(height_array[body]))
+                                d_w = distance_transform_edt(~body) * cell
+                                bank = (y_w + 0.3 + cfg.near_drop_bank_slope * d_w).astype(np.float32)
+                                capped = np.minimum(lifted_to, np.maximum(bank, np.where(finite, height_array, bank)))
+                                eased = low & (capped < lifted_to - 1e-3)
+                                lifted_to = capped
+                                low = low & (height_array < lifted_to)
+                                self.log_info(
+                                    f"Near drop floor: {float(body.sum()) * cell * cell:.0f} m2 of that water is a body at {y_w:+.2f} m; "
+                                    f"{int(eased.sum()):,} cell(s) of its bank follow a {cfg.near_drop_bank_slope:.0%} rise from the "
+                                    f"waterline (or the measured ground where that is higher), not the floor")
                 if low.any():
                     lift = (lifted_to - height_array)[low]
                     r_low = rr[low]

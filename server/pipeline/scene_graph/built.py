@@ -241,6 +241,15 @@ def _merge_landmarks(g: SceneGraph, bearing_tol_deg: float = 7.0) -> int:
             plan_d = lm.get("distance_m")
             if isinstance(plan_d, (int, float)) and 0 < plan_d < 1000 and not (plan_d / 4.0 <= math.hypot(p[0], p[2]) <= plan_d * 4.0):
                 continue      # a boulder at the viewer's feet is not the crag 120 m off
+            # ... nor is a thing a fraction of its size from the camera: the statue on the
+            # rotunda's frieze shared the word "rotunda", took the plan's rotunda for itself,
+            # and the graph then held the photograph's subject as built when nothing stood there.
+            plan_h, size = lm.get("height_m"), n.get("size_m")
+            built_d = math.hypot(p[0], p[2])
+            if (isinstance(plan_h, (int, float)) and plan_h > 0 and isinstance(plan_d, (int, float)) and plan_d > 0
+                    and isinstance(size, list) and len(size) == 3 and isinstance(size[1], (int, float)) and size[1] > 0 and built_d > 0
+                    and (size[1] / built_d) < 0.25 * (float(plan_h) / float(plan_d))):
+                continue
             d = abs((math.degrees(math.atan2(p[0], p[2])) - float(bearing) + 180.0) % 360.0 - 180.0)
             if d <= bearing_tol_deg and (best is None or d < best[0]):
                 best = (d, n, p)

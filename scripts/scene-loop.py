@@ -243,7 +243,11 @@ def main() -> int:
     lock = [] if a.no_lock else ["flock", "scratch/gpu.lock"]
     server = None
     if a.serve:
+        import atexit
+        import signal
         server, a.port = serve(a.site)
+        atexit.register(server.terminate)          # also when the loop is stopped from outside
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     log, hist_path = work / "loop.log", work / "history.json"
     extra_path, reject_path = work / "picture_todo.json", work / "rejected.json"
     history = load(hist_path, {"scene": scene, "run": run.name, "iterations": []})
@@ -347,7 +351,8 @@ def main() -> int:
             p = e.get("position") or [0, 0, 1e9]
             dist = float((p[0] ** 2 + p[2] ** 2) ** 0.5)
             moving = str(e.get("body")) in ("floating", "dynamic") or str(e.get("moves")) in ("floats", "rigid", "rolls")
-            if cat and (dist <= a.near_model_m or moving):
+            # ... or the review asked for it as a model outright (a building that is the picture's subject)
+            if cat and (dist <= a.near_model_m or moving or e.get("model")):
                 to_model.append({"key": x["key"], "category": cat, "distance_m": round(dist, 1), "moves": moving})
         tried_model = {k for h in history["iterations"] for k in h.get("to_model_keys", []) if h.get("stage") == "Inventory Review"}
         to_model = [m for m in to_model if m["key"] not in tried_model]

@@ -93,7 +93,10 @@ class StructurePlaceholdersConfiguration(PipelineStageConfiguration):
         row_skyline_far_clip_fraction: float = 0.7,
     ):
         super().__init__(name, device, torch_dtype, log, keys, seed=seed)
-        self.categories = [str(c).lower() for c in (categories or ["bridge", "building"])]
+        # landmark, monument: a built landmark no detection stands for gets a block carrying
+        # its photograph too (the Palace of Fine Arts rotunda and its colonnades were filed
+        # under these, and the stage built nothing).
+        self.categories = [str(c).lower() for c in (categories or ["bridge", "building", "landmark", "monument"])]
         self.min_evidence = str(min_evidence)
         self.far_clip_fraction = float(far_clip_fraction)
         self.bearing_match_deg = float(bearing_match_deg)
@@ -700,6 +703,21 @@ class StructurePlaceholdersStage(PipelineStage):
         context.add_scene(ContextKey.SCENE, scene)
         return done
 
+    @staticmethod
+    def _review_box(context: PipelineContext, name_words: set) -> Optional[list]:
+        """The box [x, y, w, h] (fractions of the photograph) Inventory Review gave the thing of
+        this name when it listed it as missing, or None."""
+        rec = context.input_object("inventory_review") or {}
+        best = None
+        for m in (rec.get("missing") or []) if isinstance(rec, dict) else []:
+            box = m.get("photo_box") if isinstance(m, dict) else None
+            if not (isinstance(box, list) and len(box) == 4) or int(m.get("count") or 1) > 1:
+                continue
+            n = len(name_words & _name_words(str(m.get("name") or "")))
+            if n and (best is None or n > best[0]):
+                best = (n, [float(v) for v in box])
+        return best[1] if best else None
+
     # ── stage ───────────────────────────────────────────────────────────────
     def run(self, context: PipelineContext) -> PipelineContext:
         cfg: StructurePlaceholdersConfiguration = self.config
@@ -756,14 +774,18 @@ class StructurePlaceholdersStage(PipelineStage):
             return None
 
         # What Scene Generation already placed as a mesh, by class, bearing and name.
-        placed: list[tuple[str, float, float, float, str]] = []
+        placed: list[tuple[str, float, float, float, str, float]] = []
+        pano = context.input_panorama(ContextKey.PANORAMA)
+        pano_h = float(pano.height) if pano is not None else 2048.0
         for obj in scene.objects:
             if obj.source_index is None or not obj.mesh:
                 continue
             m = context.input_object(f"metadata_{obj.source_index}") or {}
             lx, lz = terrain_local_xz(obj.position["x"], obj.position["z"], yaw, camera_x=camera_xz[0], camera_z=camera_xz[1])
             placed.append((str(m.get("class", "")).lower(), self._bearing_of_local(lx, lz), float(math.hypot(lx, lz)),
-                           float(m.get("world_height") or 0.0), str(m.get("name") or m.get("phrase") or "").lower()))
+                           float(m.get("world_height") or 0.0), str(m.get("name") or m.get("phrase") or "").lower(),
+                           # its height in the picture, degrees (the detection box on the 2:1 panorama)
+                           (float(m["box"][3]) * 180.0 / pano_h) if m.get("box") else 0.0))
 
         rows_done: set[str] = set()
         if cfg.rows and photo is not None:
@@ -802,9 +824,18 @@ class StructurePlaceholdersStage(PipelineStage):
                 if p[0] == category or bool(name_words & _name_words(p[4])):
                     return True
                 return category in GENERIC_STRUCTURE and p[0] in STRUCTURE_CLASSES
+            # ... and of something like its size from the camera: a 3 m statue on the
+            # rotunda's frieze, named "statue on rotunda frieze", is not the 49 m rotunda.
+            ang = math.degrees(math.atan2(height, distance))
+
+            def _its_size(p) -> bool:
+                # of its own class or name: a quarter of its height in the picture; any other
+                # structure standing in for it (a generic plan category): half
+                own = p[0] == category or bool(name_words & _name_words(p[4]))
+                return len(p) < 6 or p[5] <= 0.0 or p[5] >= (0.25 if own else 0.5) * ang
             near = [p for p in placed if _same_thing(p) and self._dbearing(p[1], bearing) <= tol
-                    and (category != "tree" or (abs(p[2] - distance) <= max(10.0, 0.5 * distance)
-                                                and p[3] >= 0.5 * height))]
+                    and (_its_size(p) if category != "tree" else (abs(p[2] - distance) <= max(10.0, 0.5 * distance)
+                                                                  and p[3] >= 0.5 * height))]
             if near:
                 self.log_info(f"  '{name}' ({category}, bearing {bearing:.0f}): a placed {near[0][0] or category} mesh"
                               + (f" '{near[0][4]}'" if near[0][4] else "") + f" already stands within {tol:.0f} deg"
@@ -941,6 +972,21 @@ class StructurePlaceholdersStage(PipelineStage):
                     self.advance_progress(task)
                     continue
                 w = max(h * 1.6, 18.0) * (1.0 if category == "building" else 1.0)
+                # Inventory Review boxed it in the photograph when it listed it as missing: the
+                # block is then as wide as the thing, not 1.6 times its height (a 78 m block for
+                # the 49 m rotunda carried the sky and the trees either side of it).
+                rbox = self._review_box(context, name_words)
+                if rbox is not None and hfov > 0.0:
+                    th = math.tan(math.radians(hfov) / 2.0)
+                    a0 = math.atan((2.0 * rbox[0] - 1.0) * th)
+                    a1 = math.atan((2.0 * (rbox[0] + rbox[2]) - 1.0) * th)
+                    if abs(math.degrees((a0 + a1) / 2.0) - bearing) <= max(6.0, math.degrees(a1 - a0) / 2.0):
+                        w = max(6.0, 1.05 * 2.0 * d * math.tan((a1 - a0) / 2.0))
+                        az = (a0 + a1) / 2.0
+                        bearing = math.degrees(az)
+                        lx, lz = d * math.sin(az), d * math.cos(az)
+                        gy2 = ground_y(lx, lz)
+                        gy = gy2 if gy2 is not None else gy
                 u = np.array([math.cos(az), 0.0, -math.sin(az)])  # facing the camera
                 centre = np.array([lx, gy + h / 2.0, lz])
                 parts.append(_oriented_box(centre, u, w / 2.0, h / 2.0, max(8.0, w * 0.4)))

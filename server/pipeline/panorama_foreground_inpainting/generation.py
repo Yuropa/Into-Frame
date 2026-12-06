@@ -278,6 +278,10 @@ class PanoramaForegroundInpaintingStage(PipelineStage):
             if kept:
                 self.log_info(f"Kept {len(kept)} occluder(s) at the depth model's far clamp, or small and far out, in the terrain plate "
                               f"(backdrop, not removed): {', '.join(sorted(set(self._kept_names)))}")
+            orphans = getattr(self, "_orphans", [])
+            if orphans:
+                self.log_info(f"Left {len(orphans)} fragment(s) in the terrain plate whose landmark is no longer in the inventory: "
+                              + ", ".join(f"{n} x{orphans.count(n)}" for n in sorted(set(orphans))))
             if extracted_mask is not None:
                 near_mask = near_mask | extracted_mask
 
@@ -425,9 +429,45 @@ class PanoramaForegroundInpaintingStage(PipelineStage):
                 far_depth = self.config.far_depth_fraction * float(finite.max())
                 if 0.0 < self.config.keep_small_fraction < self.config.far_depth_fraction:
                     small_depth = self.config.keep_small_fraction * float(finite.max())
+        # A fragment Object Labeling folded into a named landmark goes with that landmark --
+        # when the landmark is still in the inventory. The Palace of Fine Arts rotunda was
+        # labelled on its arch opening, sixteen fragments were folded into that, Inventory
+        # Review dropped the arch as a part of a rotunda no box covered, and the fragments
+        # were removed all the same: the photograph's subject painted out to sky with
+        # nothing standing in its place. A fragment whose landmark is gone stays in the plate.
+        carriers = []
+        for idx in range(object_count):
+            m = context.input_object(f"metadata_{idx}") or {}
+            # A structure still in the inventory: one of the landmark's name, or one whose
+            # box holds the fragment (a tree in front of the building does not carry it).
+            if m.get("part_of") or not m.get("box") or m.get("class") not in _FOREGROUND_STRUCTURE_CATEGORIES:
+                continue
+            carriers.append((str(m.get("name") or ""), [float(v) for v in m["box"]]))
+
+        def orphan(metadata: dict) -> bool:
+            part_of = metadata.get("part_of")
+            # Only the named-landmark fold (labeling: part_of is the landmark's own name);
+            # a person folded into the boat carrying them is removed with or without it.
+            if not isinstance(part_of, str) or part_of != metadata.get("name") or not metadata.get("box"):
+                return False
+            x, y, w, h = (float(v) for v in metadata["box"])
+            cx, cy = x + w / 2.0, y + h / 2.0
+            for name, (bx, by, bw, bh) in carriers:
+                # of its name and beside it (the same phrase may label something elsewhere
+                # in the panorama), or any structure whose box holds it
+                if name == part_of and bx - bw <= cx <= bx + 2.0 * bw and by - bh <= cy <= by + 2.0 * bh:
+                    return False
+                if bx <= cx <= bx + bw and by <= cy <= by + bh and bw * bh >= 2.0 * w * h:
+                    return False
+            return True
+
+        self._orphans = []
         for idx in range(object_count):
             metadata = context.input_object(f"metadata_{idx}") or {}
             object_class = metadata.get("class")
+            if metadata.get("part_of") and orphan(metadata):
+                self._orphans.append(str(metadata.get("part_of")))
+                continue
             landform_box = metadata.get("box") if object_class in _FOREGROUND_LANDFORM_CATEGORIES else None
             tall_landform = bool(
                 landform_box and self.config.landform_min_height_deg > 0
@@ -464,7 +504,9 @@ class PanoramaForegroundInpaintingStage(PipelineStage):
             # see util/instance_merge.py) still pastes into the right place.
             cols = (x + np.arange(cw)) % pano_w
             rows = np.arange(y0, y1)
-            if far_depth is not None and not erase:
+            # What the scene graph's to-do sent here to be built is built: left in the plate
+            # as backdrop it is skipped again by Scene Generation.
+            if far_depth is not None and not erase and not metadata.get("graph_todo"):
                 dh, dw = depth.shape
                 ry, rx = np.nonzero(crop_mask[y0 - y: y1 - y, :])
                 if ry.size:

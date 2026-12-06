@@ -896,6 +896,31 @@ class SceneGenerationStage(PipelineStage):
                                "used": dist, "source": "plan", "note": "pushed along its ray to the plan distance"})
         return dist
 
+    def _plan_container_distance(self, offset) -> Optional[float]:
+        """The plan distance of the built landmark whose outline (its plan height seen from
+        the camera, as a half-width either side of its bearing, 4 deg at least) holds this
+        direction; None when no visible landmark with a height does. _plan_landmark_distance
+        has loaded the plan."""
+        plan = getattr(self, "_plan", None)
+        if plan is None:
+            return None
+        bearing = float(np.degrees(np.arctan2(float(offset[0]), float(offset[2]))))
+        best = None
+        for lm in plan.items("landmarks", "visible"):
+            b, d, h = lm.get("bearing_deg"), lm.get("distance_m"), lm.get("height_m")
+            if not all(isinstance(v, (int, float)) for v in (b, d, h)) or d <= 0 or h <= 0:
+                continue
+            if str(lm.get("category") or "").lower() in ("environment", "rock", "tree", "forest", "water", "terrain"):
+                continue
+            half = max(4.0, float(np.degrees(np.arctan2(0.5 * float(h), float(d)))))
+            db = abs((float(b) - bearing + 180.0) % 360.0 - 180.0)
+            if db <= half and (best is None or db < best[0]):
+                best = (db, float(d), lm)
+        if best is None:
+            return None
+        self.log_info(f"Scene Plan: bearing {bearing:.0f} deg lies on '{best[2].get('name')}' ({best[1]:.0f} m): a part of it stands at its distance")
+        return best[1]
+
     def run(self, context: PipelineContext) -> PipelineContext:
         count_key, extrinsics_key, intrinsics_key, input_key, depth_key, panorama_key, output_key = self._resolved_keys()
 
@@ -1839,9 +1864,18 @@ class SceneGenerationStage(PipelineStage):
                 ):
                     offset = np.array(position, dtype=float) - camera_position
                     d_old = float(np.hypot(offset[0], offset[2]))
-                    target = self.config.landmark_distance_fraction * float(scene.far_clip_plane)
+                    # The blind push is for a thing the depth model could not range (kept in
+                    # the plate at its far clamp). One it did range and the plan does not name
+                    # stays where it was measured: a statue on the Palace of Fine Arts
+                    # rotunda's frieze, ranged at 130 m, went to 488 m and stood 21 m tall.
+                    target = (self.config.landmark_distance_fraction * float(scene.far_clip_plane)
+                              if idx in backdrop_kept else 0.0)
                     if self.config.plan_landmark_distance:
                         planned = self._plan_landmark_distance(context, metadata, cls, offset)
+                        if planned is None and idx in backdrop_kept:
+                            # Unranged, and inside the outline of a building the plan names:
+                            # a part of it, at the building's distance, not the far clip's.
+                            planned = self._plan_container_distance(offset)
                         if planned is not None:
                             target = min(planned, 0.95 * float(scene.far_clip_plane))
                     if d_old > 1e-3 and target > 1.2 * d_old:
