@@ -1,0 +1,14 @@
+{
+ "Paris": {
+  "ring": 4.25,
+  "photo_view": 6.25,
+  "frame": 0.514,
+  "frame_shape": 0.546,
+  "heroes": {
+   "eiffel tower": 0.8
+  },
+  "coverage": 6.0,
+  "recorded": "2026-12-04",
+  "note": "the standing build after its improvement rounds (ring judged 4 Dec; fidelity and coverage from the same build)"
+ }
+}
