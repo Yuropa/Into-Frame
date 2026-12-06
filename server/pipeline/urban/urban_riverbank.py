@@ -401,6 +401,18 @@ class UrbanRiverbankStage(PipelineStage):
         except Exception:  # noqa: BLE001
             return ""
 
+    @staticmethod
+    def _lamps_lit(context: PipelineContext) -> bool:
+        """Street lamps burn only when the Scene Plan's light is dusk or night."""
+        try:
+            plan_obj = context.input_object(ContextKey.SCENE_PLAN) or {}
+            plan = plan_obj.get("plan", plan_obj) if isinstance(plan_obj, dict) else {}
+            sun = plan.get("sun") if isinstance(plan.get("sun"), dict) else {}
+            words = f"{sun.get('time_of_day') or ''} {sun.get('sky') or ''}".lower()
+            return any(w in words for w in ("night", "dusk", "twilight", "blue hour", "after dark"))
+        except Exception:  # noqa: BLE001
+            return False
+
     def _styled_textures(self, context: PipelineContext, record: dict) -> dict:
         """The urban textures, in the source picture's look when match_source_style is on."""
         cfg: UrbanRiverbankConfiguration = self.config
@@ -411,7 +423,8 @@ class UrbanRiverbankStage(PipelineStage):
         textures = mat.build_textures(self._generator() if cfg.generate_textures else None, seed=cfg.seed,
                                       built_rgb=_built_colour(context), log=self.log_info, style=st,
                                       repaint=self._repainter() if (st is not None and cfg.generate_textures and cfg.repaint_textures) else None,
-                                      report=report, where=self._place_words(context))
+                                      report=report, where=self._place_words(context),
+                                      lamps_lit=self._lamps_lit(context))
         if st is not None:
             de = [(v["before"] or {}).get("delta_e") for v in report.values() if v.get("before")]
             da = [(v["after"] or {}).get("delta_e") for v in report.values() if v.get("after")]

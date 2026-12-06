@@ -32,18 +32,18 @@ TILE_M = {
 }
 
 PROMPTS = {
-    "urban_ashlar": "frontal photograph of a weathered pale limestone ashlar retaining wall of a Paris river quay, large "
-                    "rectangular cut stone blocks in regular courses with thin mortar joints, subtle grime streaks",
+    "urban_ashlar": "frontal photograph of a weathered ashlar stone retaining wall of a river quay, long rectangular cut "
+                    "stone blocks laid in staggered courses with thin mortar joints, grime streaks and water stains",
     "urban_coping": "frontal photograph of smooth dressed pale limestone blocks, long rectangular coping stones with fine "
                     "joints, slightly weathered",
-    "urban_cobbles": "photograph from above of a Paris riverside quay paved with many small square granite setts, rows of "
+    "urban_cobbles": "photograph from above of a riverside quay paved with many small square granite setts, rows of "
                      "ten centimetre grey and beige stones with tight sandy joints, worn flat by feet",
-    "urban_flagstones": "photograph from above of a Paris pavement, light grey asphalt sidewalk with a few square stone slabs, "
+    "urban_flagstones": "photograph from above of a city pavement, light grey asphalt sidewalk with a few square stone slabs, "
                         "worn and clean",
     "urban_asphalt": "photograph from above of dark grey city road asphalt, fine aggregate, faint patching, no markings",
     "urban_plain": "frontal photograph of a pale cream limestone building wall, smooth ashlar blocks with fine joints",
-    "urban_zinc": "photograph of a grey-blue zinc roof with standing seams, Paris rooftop, slightly weathered",
-    "urban_stone_face": "frontal photograph of a cream Haussmann limestone building facade surface, smooth ashlar with very "
+    "urban_zinc": "photograph of a grey-blue zinc roof with standing seams, city rooftop, slightly weathered",
+    "urban_stone_face": "frontal photograph of a cream limestone city building facade surface, smooth ashlar with very "
                         "fine horizontal joints, no windows",
 }
 
@@ -391,14 +391,16 @@ def railing(px_per_m: int = 160, panel_m: float = 1.2, height_m: float = 0.73) -
     return Image.fromarray(a, "RGBA")
 
 
-def prop_atlas(key: str) -> Image.Image:
+def prop_atlas(key: str, lit: bool = False) -> Image.Image:
     """Colour atlases the prop meshes' UVs point into."""
     S = 64
     a = np.zeros((S, S, 3), dtype=np.uint8)
     if key == "urban_lamp":
-        a[:, : S // 2] = (34, 44, 38)          # Paris lamp-post green-black
+        a[:, : S // 2] = (34, 44, 38)          # lamp-post green-black
         a[:, S // 2: 3 * S // 4] = (40, 40, 40)
-        a[:, 3 * S // 4:] = (236, 226, 196)    # lantern glass, lit pale
+        # Lantern glass: unlit by day, the frosted pane takes the sky's grey (lit pale cream it
+        # glowed white in a sunny scene); lit only when the scene is at dusk or night.
+        a[:, 3 * S // 4:] = (236, 226, 196) if lit else (150, 156, 158)
     elif key == "urban_bench":
         a[:, : S // 2] = (36, 40, 38)
         a[:, S // 2:] = (124, 88, 54)          # wood slats
@@ -488,7 +490,11 @@ def apply_style(out: dict, style, repaint: Optional[Callable] = None, seed: int 
     # A composed texture's wall is the facade's stone, whatever share of it is glass or zinc.
     fac = next((out[k] for k in sorted(out) if k.startswith("urban_facade")), None)
     wall_body = np.median(sty.rgb_to_lab(np.asarray(fac.convert("RGB"), dtype=np.float32)).reshape(-1, 3), axis=0) if fac is not None else None
-    for key in sorted(out):
+    # A shared image (the bridge's footway is the flagstones) is styled once, under the key that
+    # has a repaint: sorted alone, "urban_bridge_walk" came first, has none, and the slabs
+    # stayed a drawing.
+    has_spec = lambda k: any(k.startswith(p) for p in REPAINT)
+    for key in sorted(out, key=lambda k: (not has_spec(k), k)):
         img = out[key]
         if id(img) in done:
             out[key] = done[id(img)]
@@ -510,8 +516,17 @@ def apply_style(out: dict, style, repaint: Optional[Callable] = None, seed: int 
                 # (at 0.46 a drawn facade stayed a drawing; at 0.62 it came back as masonry or paint)
                 # A photograph needs more: at 0.62 flat drawn glass and zinc stayed flat graphics.
                 strength = (0.62 if style.painted else 0.78) - (0.1 if role == "roof" else 0.0)
+                if not style.painted and key.startswith(("urban_facade", "urban_shopfront", "urban_mansard")):
+                    # Drawn glass, awnings and a dormer are flat fills, and from a flat fill the
+                    # repaint at 0.78 gave the same fills back (vector shop windows, a cartoon
+                    # dormer); masonry, which starts with grain, came back photographed.
+                    strength = {"urban_facade": 0.86, "urban_shopfront": 0.84, "urban_mansard": 0.88}[
+                        next(p for p in ("urban_facade", "urban_shopfront", "urban_mansard") if key.startswith(p))]
                 # `where`: the Scene Plan's place, so the period and the stone are the place's own
-                material = spec[0] + ", seen straight on, flat, no perspective, no lettering" + (f", {where}" if where else "")
+                # "flat" in this prompt gave flat-design illustrations (vector shop windows, a
+                # cartoon dormer): the view is asked for as a camera's, square to the surface.
+                material = (spec[0] + ", photographed square-on with a long lens, no perspective distortion, no lettering"
+                            + (f", {where}" if where else ""))
                 got = repaint(base, sty.repaint_prompt(style, material), strength, seed + sum(map(ord, key)))
                 if got is not None:
                     wu, wv = next((v for p, v in WRAPS.items() if key.startswith(p)), (True, True))
@@ -528,7 +543,8 @@ def apply_style(out: dict, style, repaint: Optional[Callable] = None, seed: int 
 
 def build_textures(generate: Optional[Callable[[str, int, int], Optional[Image.Image]]] = None,
                    seed: int = 0, built_rgb: Optional[tuple] = None, log: Callable[[str], None] = print,
-                   style=None, repaint: Optional[Callable] = None, report: Optional[dict] = None, where: str = "") -> dict:
+                   style=None, repaint: Optional[Callable] = None, report: Optional[dict] = None, where: str = "",
+                   lamps_lit: bool = False) -> dict:
     """{mesh key: PIL image} for every urban mesh key. `generate(prompt, size, seed)` makes a
     seamless material (None: procedural only). With `style` (urban/style.py's measurement
     of the source picture) every texture is then moved to the picture's look (apply_style);
@@ -547,6 +563,11 @@ def build_textures(generate: Optional[Callable[[str, int, int], Optional[Image.I
     out = {}
     for key in ("urban_ashlar", "urban_coping", "urban_cobbles", "urban_flagstones", "urban_asphalt", "urban_plain", "urban_zinc"):
         img = gen.get(key) or procedural(key, seed)
+        if key == "urban_ashlar" and repaint is not None and style is not None:
+            # The generator lays ashlar as a grid of square tiles whatever it is asked; with a
+            # repaint to follow, the courses are drawn here (long blocks, staggered joints) and
+            # the repaint gives them a photographed surface.
+            img = procedural(key, seed)
         if key in ("urban_ashlar", "urban_coping", "urban_plain"):
             img = tint_match(img, built_rgb, 0.5)
         out[key] = img
@@ -573,7 +594,7 @@ def build_textures(generate: Optional[Callable[[str, int, int], Optional[Image.I
         out[f"urban_shopfront_{k}"] = shopfront_bay(stone=stone, seed=seed + 5 * k, awning=k)
     out["urban_mansard"] = mansard_bay(seed=seed, zinc=gen.get("urban_zinc"))
     for k in ("urban_lamp", "urban_bench", "urban_bollard"):
-        out[k] = prop_atlas(k)
+        out[k] = prop_atlas(k, lit=lamps_lit)
     if style is not None:
         rep = apply_style(out, style, repaint, seed, log, where=where)
         if report is not None:

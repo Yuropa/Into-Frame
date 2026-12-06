@@ -452,7 +452,8 @@ def manner(style: Optional[SourceStyle]) -> str:
     if style is not None and style.painted:
         return ("an oil painting with loose visible brushstrokes and thick broken dabs of paint, soft edges, "
                 "no photographic detail, no sharp lines")
-    return "a photograph, natural weathering, soft daylight, slightly worn, no computer graphics"
+    return ("a real photograph taken with a camera, photorealistic, real materials with depth, relief and small "
+            "shadows, natural weathering, dirt and stains, slightly worn, sharp detail")
 
 
 def condition(img: Image.Image, style: Optional[SourceStyle], role: str = "wall", seed: int = 0, **kw) -> Image.Image:
