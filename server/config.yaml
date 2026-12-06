@@ -10,6 +10,19 @@
 #   <rest>   – stage-specific parameters forwarded to the stage's Configuration class
 #
 # Stages run in the order listed here.
+#
+# `improve` is what follows a build (main.py run without --rerun): the improvement loop
+# (scripts/scene-loop.py). Each iteration reviews the scene graph against the photograph,
+# looks all round the built scene, rebuilds from the cheapest stage that covers the to-do,
+# judges the result and keeps it only on a gain (otherwise the build before is put back).
+# An iteration is a partial rebuild (20-110 min) and a few model calls. `--improve N` on
+# the command line overrides iterations; 0 turns the loop off. History and a report of the
+# defects no mechanism covers yet are written to output/improve/<scene>/.
+
+improve:
+  iterations: 3
+  max_minutes: 300       # no iteration starts that cannot finish within this long
+  gpu_lock: false        # true: each rebuild takes scratch/gpu.lock itself (the caller must then not hold it)
 
 stages:
   - name: Captioning

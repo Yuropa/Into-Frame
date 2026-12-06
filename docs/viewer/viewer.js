@@ -289,22 +289,24 @@ async function loadScene(slug) {
   const token = ++loadToken;
   $('error').hidden = true;
   $('info').textContent = '';
-  if (!SCENES[slug]) slug = 'paris';
+  // A scene outside the published list still loads by its folder name (a local build under test).
+  if (!slug || !/^[a-z0-9][a-z0-9-]*$/.test(slug)) slug = 'paris';
+  const sceneName = SCENES[slug] || slug.replace(/-/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
   $('scene-pick').value = slug;
-  document.title = `${SCENES[slug]} — Scene Viewer — Into Frame`;
+  document.title = `${sceneName} — Scene Viewer — Into Frame`;
   const base = `scenes/${slug}/`;
-  progress(`Loading ${SCENES[slug]}…`, 0.02);
+  progress(`Loading ${sceneName}…`, 0.02);
   let manifest;
   try {
     manifest = await fetchJSON(base + 'manifest.json');
   } catch (e) {
-    fail(`The ${SCENES[slug]} scene has not been published yet (${e.message}).`, e);
+    fail(`The ${sceneName} scene has not been published yet (${e.message}).`, e);
     return;
   }
   if (token !== loadToken) return;
   const total = Math.max(1, Number(manifest.bytes) || 1);
   const done = new Map();
-  const bump = (key) => (n) => { done.set(key, n); let s = 0; for (const v of done.values()) s += v; progress(`Loading ${manifest.name || SCENES[slug]}…`, 0.05 + 0.9 * s / total); };
+  const bump = (key) => (n) => { done.set(key, n); let s = 0; for (const v of done.values()) s += v; progress(`Loading ${manifest.name || sceneName}…`, 0.05 + 0.9 * s / total); };
 
   const s = new THREE.Scene();
   const st = { slug, manifest, base, sky: null, swayMaterials: [], movers: [], terrain: [], start: null, grass: null };
@@ -384,7 +386,7 @@ async function loadScene(slug) {
   simTime = 0;
   $('loading').hidden = true;
   const m = manifest;
-  $('info').textContent = [m.name || SCENES[slug], m.round ? `round ${m.round}` : null, m.built ? `built ${String(m.built).slice(0, 10)}` : null].filter(Boolean).join(' · ');
+  $('info').textContent = [m.name || sceneName, m.round ? `round ${m.round}` : null, m.built ? `built ${String(m.built).slice(0, 10)}` : null].filter(Boolean).join(' · ');
   renderOnce();
   if (SHOT) {
     // Headless screenshots do not always composite a WebGL canvas: show its pixels as an

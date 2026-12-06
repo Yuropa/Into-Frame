@@ -3,6 +3,12 @@
 
     scripts/scene-loop.py "Paris" [--iterations 2] [--deadline 07:15] [--from auto]
         [--site scratch/r6/final/site] [--port 8870] [--near-model-m 120] [--dry-run]
+    scripts/scene-loop.py path/to/photo.jpg --work output/improve/photo --serve [--config C] [--no-lock]
+
+The scene is a sample's name (server/samples/<name>.jpg) or the path of any photograph the
+pipeline has built. `main.py run` ends with this loop (config.yaml `improve`, or --improve N):
+it hands over the photograph's path with --serve, so the loop keeps its own copy of the web
+viewer under --work, serves it on a free port and exports the scene there first.
 
 One iteration:
   a. Scene Graph is replayed, so its review (pipeline/scene_graph/review.py) rewrites the
@@ -16,7 +22,7 @@ One iteration:
      stands nearer than --near-model-m or moves (a boat, a cart), so it becomes a 3D model
      and not a card. --from names a stage outright; a near thing that wants a model is then
      held back rather than stood up as a flat card beside the viewer.
-  d. The run is rebuilt from that stage (scripts/hybrid-run.sh) under the GPU lock, with a
+  d. The run is rebuilt from that stage (main.py run --rerun) under the GPU lock, with a
      memory watchdog. The state before is kept as a transient snapshot.
   e. The scene is exported to the site and judged by both judges (ring, coverage).
   f. Kept only on evidence of gain, never on the absence of loss: the ring score (the mean
@@ -32,6 +38,9 @@ One iteration:
   g. scratch/loop/<slug>/history.json records it. The loop stops when nothing new is
      pending, the deadline leaves no room, or two iterations in a row were rejected.
 
+  h. <work>/report.md says what each iteration did and lists the defects that no mechanism
+     covers yet: those need new code, and are not dropped silently.
+
 The loop changes nothing but the to-do: it is the scene graph that drives the build.
 """
 import argparse
@@ -40,7 +49,9 @@ import hashlib
 import importlib.util
 import json
 import os
+import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -65,9 +76,51 @@ def say(msg: str, log: Path) -> None:
         f.write(line + "\n")
 
 
-def run_dir(scene: str) -> Path:
-    photo = ROOT / "server" / "samples" / f"{scene}.jpg"
+def resolve(scene: str) -> tuple[str, Path]:
+    """A sample's name or a photograph's path -> (scene name, photograph)."""
+    p = Path(scene)
+    if p.is_file():
+        return p.stem, p.resolve()
+    return scene, ROOT / "server" / "samples" / f"{scene}.jpg"
+
+
+def run_dir(photo: Path) -> Path:
     return ROOT / "output" / str(uuid.UUID(bytes=hashlib.md5(photo.read_bytes()).digest()))
+
+
+def serve(site: Path) -> tuple[subprocess.Popen, int]:
+    """The web viewer (docs/viewer, without the published scenes) copied to `site` and served on a free port."""
+    viewer = site / "viewer"
+    (viewer / "scenes").mkdir(parents=True, exist_ok=True)
+    for f in (ROOT / "docs" / "viewer").iterdir():
+        if f.is_file():
+            shutil.copy2(f, viewer / f.name)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    # viewer-serve.py holds a headless screenshot until the scene has drawn
+    proc = subprocess.Popen([PY, str(ROOT / "scripts" / "viewer-serve.py"), str(site), str(port)],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(1.5)
+    return proc, port
+
+
+def write_report(work: Path, history: dict) -> None:
+    """What each iteration did, and the defects no mechanism covers (they need new code)."""
+    lines = [f"# Improvement loop: {history.get('scene')}", "", f"Run `{history.get('run')}`.", ""]
+    open_defects = []
+    for it in history.get("iterations", []):
+        what = it.get("decision") or ("stopped: " + str(it.get("stopped")) if it.get("stopped") else "dry run")
+        lines.append(f"- Iteration {it.get('iteration')}: {what}"
+                     + (f", rebuilt from {it['stage']}" if it.get("stage") else "")
+                     + (f"; ring {it.get('ring_before')} -> {it.get('ring_after')}, coverage {it.get('coverage_before')} -> {it.get('coverage_after')}"
+                        if it.get("ring_after") is not None else (f"; ring {it.get('ring_before')}" if it.get("ring_before") is not None else ""))
+                     + (f" ({it['gain']})" if it.get("gain") else "")
+                     + ("; " + "; ".join(it["why_not"]) if it.get("why_not") else ""))
+        if it.get("unactionable") is not None:
+            open_defects = it["unactionable"]
+    lines += ["", "## Defects with no mechanism yet (latest review)", ""] + ([f"- {d}" for d in open_defects] or ["- none listed"])
+    (work / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def sh(cmd, env=ENV, out: Path = None, timeout=None) -> int:
@@ -157,11 +210,16 @@ def picture_fixes(ring: dict, graph: dict, listing: str) -> tuple[list, list]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("scene")
+    ap.add_argument("scene", help="a sample's name, or the path of a photograph the pipeline has built")
     ap.add_argument("--iterations", type=int, default=2)
     ap.add_argument("--deadline", default=None, help="HH:MM today: no iteration starts that cannot finish by then")
+    ap.add_argument("--max-minutes", type=float, default=None, help="no iteration starts that cannot finish within this long from now")
+    ap.add_argument("--work", type=Path, default=None, help="where the loop keeps its history, judgments and report (default scratch/loop/<slug>)")
+    ap.add_argument("--serve", action="store_true", help="keep and serve the loop's own viewer site (under --work unless --site is given)")
+    ap.add_argument("--config", type=Path, default=None, help="pipeline configuration for the rebuilds (default server/config.yaml)")
+    ap.add_argument("--no-lock", action="store_true", help="the caller already holds the GPU: do not take scratch/gpu.lock")
     ap.add_argument("--from", dest="stage", default="auto", help="auto, or a stage name to rerun from")
-    ap.add_argument("--site", type=Path, default=ROOT / "scratch" / "r6" / "final" / "site")
+    ap.add_argument("--site", type=Path, default=None, help="a served viewer site (default scratch/r6/final/site on --port; <work>/site with --serve)")
     ap.add_argument("--port", type=int, default=8870)
     ap.add_argument("--near-model-m", type=float, default=120.0)
     ap.add_argument("--ring-gain", type=float, default=0.2, help="accept when the ring score rises by at least this")
@@ -170,10 +228,22 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true", help="stop after choosing the stage")
     a = ap.parse_args()
 
-    scene, slug = a.scene, a.scene.lower().replace(" ", "-")
-    run = run_dir(scene)
-    work = ROOT / "scratch" / "loop" / slug
+    scene, photo = resolve(a.scene)
+    if not photo.is_file():
+        sys.exit(f"no photograph at {photo}")
+    slug = scene.lower().replace(" ", "-")
+    run = run_dir(photo)
+    if not run.is_dir():
+        sys.exit(f"no run for {photo.name} at {run}: build it first (main.py run)")
+    work = (a.work or ROOT / "scratch" / "loop" / slug).resolve()
     work.mkdir(parents=True, exist_ok=True)
+    if a.site is None:
+        a.site = work / "site" if a.serve else ROOT / "scratch" / "r6" / "final" / "site"
+    a.site = a.site.resolve()
+    lock = [] if a.no_lock else ["flock", "scratch/gpu.lock"]
+    server = None
+    if a.serve:
+        server, a.port = serve(a.site)
     log, hist_path = work / "loop.log", work / "history.json"
     extra_path, reject_path = work / "picture_todo.json", work / "rejected.json"
     history = load(hist_path, {"scene": scene, "run": run.name, "iterations": []})
@@ -182,12 +252,24 @@ def main() -> int:
     if a.deadline:
         h, m = (int(x) for x in a.deadline.split(":"))
         deadline = dt.datetime.now().replace(hour=h, minute=m, second=0, microsecond=0)
+    if a.max_minutes is not None:
+        by = dt.datetime.now() + dt.timedelta(minutes=a.max_minutes)
+        deadline = min(deadline, by) if deadline else by
     spec = importlib.util.spec_from_file_location("sgj", ROOT / "scripts" / "scene-graph-judge.py")
     sgj = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(sgj)
     from pipeline.scene_graph.graph_build import merged_ledger, model_candidate
     site_scene = a.site / "viewer" / "scenes" / slug
     snap_dir = ROOT / "output" / "snapshots" / scene / TMP_TAG
+    snap_arg = shlex.quote(str(photo))
+    if not (site_scene / "manifest.json").is_file():
+        # a first build has not been exported to a viewer yet
+        if sh(lock + [PY, "scripts/export-web-scene.py", str(run), "--out", str(site_scene), "--slug", slug, "--name", scene,
+                      "--round", "build"], ENV, work / "export_first.log") != 0:
+            say(f"[{slug}] the scene could not be exported to the viewer (export_first.log); stopping", log)
+            if server:
+                server.terminate()
+            return 1
     env_build = dict(ENV, FRAME_GRAPH_TODO_EXTRA=str(extra_path), FRAME_GRAPH_REJECT=str(reject_path), RENDER_GRASS_MAX="60000")
     os.environ["FRAME_GRAPH_TODO_EXTRA"], os.environ["FRAME_GRAPH_REJECT"] = str(extra_path), str(reject_path)
 
@@ -303,7 +385,7 @@ def main() -> int:
             history["iterations"].append(it)
             break
         # d. keep the state, rebuild
-        if sh(["bash", "-c", f"source ~/miniconda3/etc/profile.d/conda.sh; conda activate frame; python scripts/scene-snapshot.py save '{scene}' --tag {TMP_TAG} --force --note 'scene-loop: state before iteration {i}'"],
+        if sh(["bash", "-c", f"source ~/miniconda3/etc/profile.d/conda.sh; conda activate frame; python scripts/scene-snapshot.py save {snap_arg} --tag {TMP_TAG} --force --note 'scene-loop: state before iteration {i}'"],
               CPU, work / "snapshot.log") != 0:
             say(f"[{slug}] could not keep the state before (snapshot.log); stopping", log)
             it["stopped"] = "snapshot failed"
@@ -315,16 +397,16 @@ def main() -> int:
         stop = threading.Event()
         threading.Thread(target=watchdog, args=(stop, log), daemon=True).start()
         label = f"loop{i}"
-        chain = ROOT / "scratch" / "hybrid" / label / "chain.log"
-        mark = chain.stat().st_size if chain.is_file() else 0
-        sh(["flock", "scratch/gpu.lock", "scripts/hybrid-run.sh", scene, "--from", stage, "--label", label, "--no-check"],
-           env_build, work / f"run_{i}.out")
+        # The rebuild is a plain pipeline run from that stage; --improve 0 so it does not start a loop of its own.
+        build = ("source ~/miniconda3/etc/profile.d/conda.sh; conda activate frame; cd server; exec python main.py --log-mode plain run "
+                 f"{shlex.quote(str(photo))} --output {shlex.quote(str(ROOT / 'output'))} --rerun {shlex.quote(stage)} --improve 0 --no-debug-archive"
+                 + (f" --config {shlex.quote(str(a.config.resolve()))}" if a.config else ""))
+        ok = sh(lock + ["bash", "-c", build], env_build, work / f"run_{i}.out") == 0
         stop.set()
-        ok = chain.is_file() and f"[{scene}] pipeline exit 0" in chain.read_text(errors="replace")[mark:]
         new_ring = new_cov = None
         if ok:
             # e. export and judge
-            ok = sh(["flock", "scratch/gpu.lock", PY, "scripts/export-web-scene.py", str(run), "--out", str(site_scene),
+            ok = sh(lock + [PY, "scripts/export-web-scene.py", str(run), "--out", str(site_scene),
                      "--slug", slug, "--name", scene, "--round", label], ENV, work / f"export_{i}.log") == 0
         if ok:
             r1 = ring(i + 1)
@@ -368,7 +450,7 @@ def main() -> int:
                 + ("; ".join(why_not) or "the rebuild or its judging failed") + "; putting the state back", log)
             # The snapshot tool refuses while any pipeline or render is alive: wait for it, up to ten minutes.
             for _ in range(60):
-                rc = sh(["bash", "-c", f"source ~/miniconda3/etc/profile.d/conda.sh; conda activate frame; python scripts/scene-snapshot.py restore '{scene}' --tag {TMP_TAG}"],
+                rc = sh(["bash", "-c", f"source ~/miniconda3/etc/profile.d/conda.sh; conda activate frame; python scripts/scene-snapshot.py restore {snap_arg} --tag {TMP_TAG}"],
                         CPU, work / "snapshot.log")
                 if rc == 0:
                     break
@@ -399,10 +481,14 @@ def main() -> int:
         it["finished"] = time.strftime("%Y-%m-%dT%H:%M:%S")
         history["iterations"].append(it)
         hist_path.write_text(json.dumps(history, indent=1))
+        write_report(work, history)
         if rejects_in_a_row >= 2:
             say(f"[{slug}] two iterations in a row rejected; stopping", log)
             break
     hist_path.write_text(json.dumps(history, indent=1))
+    write_report(work, history)
+    if server:
+        server.terminate()
     return 0
 
 

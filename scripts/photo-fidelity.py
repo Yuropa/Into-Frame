@@ -15,8 +15,10 @@ photograph is ground truth from its own viewpoint; no judge's opinion outranks i
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -63,7 +65,16 @@ def shoot(slug: str, png: Path, port: int) -> bool:
     env = dict(os.environ, __EGL_VENDOR_LIBRARY_FILENAMES="/usr/share/glvnd/egl_vendor.d/50_mesa.json",
                __GLX_VENDOR_LIBRARY_NAME="mesa", LIBGL_ALWAYS_SOFTWARE="1")
     for _ in range(3):
-        subprocess.run(["bash", str(ROOT / "scratch" / "r5" / "shot.sh"), slug, str(png.resolve()), "t=0&fov=photo", str(port)], env=env, cwd=ROOT)
+        prof = Path(tempfile.mkdtemp(prefix="prof.", dir=png.parent))
+        try:
+            subprocess.run(["firefox", "--headless", "--no-remote", "--profile", str(prof), "--window-size", "1200,700",
+                            "--screenshot", str(png.resolve()),
+                            f"http://127.0.0.1:{port}/viewer/index.html?shot=1&ui=0&t=0&fov=photo#{slug}"],
+                           env=env, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180, check=False)
+        except subprocess.TimeoutExpired:
+            pass
+        finally:
+            shutil.rmtree(prof, ignore_errors=True)
         if png.is_file() and png.stat().st_size > 100_000:
             return True
     return False

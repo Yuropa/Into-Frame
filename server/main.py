@@ -232,6 +232,18 @@ def create_parser():
             "value (or as '*' / 'all'), every stage re-runs from scratch."
         ),
     )
+    run_parser.add_argument(
+        "--improve",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "After the build, run up to N iterations of the improvement loop "
+            "(scripts/scene-loop.py: review, rebuild, judge, keep or roll back). "
+            "Default: config.yaml `improve.iterations` for a build without --rerun, "
+            "0 for a --rerun. 0 turns it off."
+        ),
+    )
 
     # local
     local_parser = subparsers.add_parser(
@@ -366,6 +378,54 @@ def handle_server(args):
     asyncio.run(server.run())
 
 
+def _improve_settings(args) -> dict:
+    """The improvement loop's settings: config.yaml `improve`, --improve N over its iterations.
+
+    A build that was asked to rerun stages is somebody steering by hand (or the loop's own
+    rebuild), so the loop follows only a plain build unless --improve says otherwise."""
+    import yaml
+    try:
+        with open(getattr(args, "config", DEFAULT_CONFIG_PATH)) as f:
+            settings = dict((yaml.safe_load(f) or {}).get("improve") or {})
+    except OSError:
+        settings = {}
+    if args.improve is not None:
+        settings["iterations"] = args.improve
+    elif getattr(args, "rerun", None):
+        settings["iterations"] = 0
+    return settings
+
+
+def _improve(args, photos: list) -> None:
+    """Hand the built scenes to the improvement loop. Replaces this process, so the loop's
+    rebuilds and snapshots do not find a pipeline run still alive."""
+    settings = _improve_settings(args)
+    n = int(settings.get("iterations") or 0)
+    if n <= 0 or not photos:
+        return
+    root = Path(__file__).resolve().parent.parent
+    if Path(args.output).resolve() != (root / "output").resolve():
+        print(f"Improvement loop skipped: it works on {root / 'output'}, not {Path(args.output).resolve()}", file=sys.stderr)
+        return
+    loop = root / "scripts" / "scene-loop.py"
+    cmds = []
+    for photo in photos:
+        slug = Path(photo).stem.lower().replace(" ", "-")
+        cmd = [sys.executable, str(loop), str(Path(photo).resolve()), "--iterations", str(n), "--serve",
+               "--work", str(root / "output" / "improve" / slug), "--config", str(Path(args.config).resolve())]
+        if settings.get("max_minutes"):
+            cmd += ["--max-minutes", str(settings["max_minutes"])]
+        if not settings.get("gpu_lock", False):
+            cmd.append("--no-lock")       # whoever started this run already decided the GPU is theirs
+        cmds.append(cmd)
+    print(f"Improvement loop: up to {n} iteration(s) per scene; history and report under {root / 'output' / 'improve'}")
+    sys.stdout.flush()
+    sys.stderr.flush()
+    import shlex
+    os.chdir(root)
+    os.execv("/bin/bash", ["bash", "-c", " ; ".join(shlex.join(c) for c in cmds)])
+
+
 def handle_run(args):
     from pipeline.pipeline import Pipeline
     from pipeline.pipeline_input import PipelineInput
@@ -409,6 +469,8 @@ def handle_run(args):
             print(f"Archive: {archive}")
             if config.debug_archive:
                 print(f"Debug archive: {debug_archive}")
+
+    _improve(args, [item.source_path for item, ctx in runner.processed if ctx and Path(ctx).exists()])
 
 
 def handle_local(args):

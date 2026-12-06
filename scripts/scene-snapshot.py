@@ -37,7 +37,8 @@ sys.path.insert(0, str(ROOT / "server"))
 
 
 def run_dir(scene: str) -> tuple[Path, Path]:
-    photo = ROOT / "server" / "samples" / f"{scene}.jpg"
+    """`scene` is a sample's name (server/samples/<name>.jpg) or the path of any photograph."""
+    photo = Path(scene).resolve() if Path(scene).is_file() else ROOT / "server" / "samples" / f"{scene}.jpg"
     if not photo.is_file():
         sys.exit(f"no photo at {photo}")
     digest = hashlib.md5(photo.read_bytes()).digest()  # PipelineInputItem._hash_image
@@ -74,6 +75,7 @@ def du(path: Path) -> float:
 
 def save(args) -> int:
     photo, run = run_dir(args.scene)
+    args.scene = photo.stem
     if not run.is_dir():
         sys.exit(f"no run for {args.scene} at {run}")
     dest = SNAPS / args.scene / args.tag
@@ -89,7 +91,7 @@ def save(args) -> int:
     shutil.copy2(ROOT / "server" / "config.yaml", dest / "config.yaml")
     plan = run / "Scene Plan" / "scene_plan.json"
     manifest = {
-        "scene": args.scene, "tag": args.tag, "run": run.name, "photo": str(photo.relative_to(ROOT)),
+        "scene": args.scene, "tag": args.tag, "run": run.name, "photo": str(photo.relative_to(ROOT)) if photo.is_relative_to(ROOT) else photo.name,
         "created": time.strftime("%Y-%m-%d %H:%M:%S"), "git": git_commit(), "config_sha": config_sha(),
         "stages": stages, "last_stage": stages[-1] if stages else None,
         "plan_model": json.load(open(plan)).get("model") if plan.is_file() else None,
@@ -110,6 +112,7 @@ def restore(args) -> int:
     if busy:
         sys.exit(f"a pipeline holds the run directories: {busy}")
     photo, run = run_dir(args.scene)
+    args.scene = photo.stem
     src = SNAPS / args.scene / args.tag
     if not (src / "run").is_dir():
         sys.exit(f"no snapshot at {src}")
