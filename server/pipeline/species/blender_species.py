@@ -204,25 +204,183 @@ class Builder:
         v0 = self.card_part(base, d, horiz, length, name, width=width)
         self.soft.update(range(v0, v0 + 4))
 
-    def head_part(self, base, up, length, name, planes=3, roll=0.0, min_aspect=0.5, aspect=None):
-        """A flower head as a fan of cards no narrower than min_aspect of its length;
-        `aspect` (the Species Director's measurement) sets the width outright. When the
-        atlas measured the painted head's outline (info["profile"]), a body of that
-        outline stands inside the fan."""
+    def head_part(self, base, up, length, name, planes=3, roll=0.0, min_aspect=0.5, aspect=None, style="bract"):
+        """A flower head as geometry, no narrower than min_aspect of its length; `aspect`
+        (the Species Director's measurement) sets the width outright. The painted head
+        is the head's colour and grain, not its shape: every bract, floret or hair is
+        its own small surface wearing a patch of the picture (head_patch).
+
+        The head used to be the whole picture on three crossed cards round a thin body.
+        From a standing camera that was a flower; from above it was a paper star with
+        the ground showing through its middle, and from any bearing between the cards
+        a picture seen at a slant (Rainier's meadow, looked down on from eye height at
+        2 m, is all heads seen from above). `style`: "bract" (a spike: bracts spiralled
+        up a solid body), "pea" (a raceme: keeled florets round the stem), "plume" (a
+        seed head: a body under drooping hairs)."""
         info = self.parts[name]
         width = length * (float(aspect) if aspect else max(float(info.get("aspect") or 0.5), min_aspect))
-        if info.get("profile"):
-            self.head_core(base, up, length, name, width, roll=roll)
-        self.crossed_part(base, up, length, name, width=width, planes=planes, roll=roll)
+        # The cards showed the picture at min_aspect or wider; a picture wider than it
+        # is tall (two heads painted side by side) is not a head twice as wide as long.
+        width = min(width, 0.9 * length) if not aspect else width
+        profile = [max(0.15, min(1.0, float(v))) for v in (info.get("profile") or [])]
+        if len(profile) < 3:
+            profile = [0.55, 0.85, 1.0, 0.95, 0.85, 0.7, 0.5, 0.3]
+        if style == "pea":
+            self.head_florets(base, up, length, name, width, profile, roll)
+        elif style == "plume":
+            self.head_core(base, up, length, name, width, roll=roll, segs=8, fill=0.38, profile=profile)
+            self.head_hairs(base, up, length, name, width, profile, roll, fill=0.38)
+        else:
+            self.head_core(base, up, length, name, width, roll=roll, segs=8, fill=0.62, profile=profile)
+            self.head_bracts(base, up, length, name, width, profile, roll)
 
-    def head_core(self, base, up, length, name, width, roll=0.0, segs=6, fill=0.66):
+    def head_patch(self, name, f, profile, size=0.07):
+        """A small rectangle of the head's picture near height fraction f, wholly inside
+        the painting's cutout: (u centre, v centre, half width, half height), pixel
+        rows top-down. A floret wearing it has the head's colour at that height and
+        the painting's grain, and nothing of its cutout edge. The cutout is read from
+        the atlas's alpha (a painted raceme has gaps between its flowers, and a head
+        painted twice side by side has one down its middle); a patch that cannot be
+        placed whole shrinks onto one opaque texel."""
+        u0, v0, u1, v1 = self.parts[name]["uv"]
+        alpha = ATLAS.get("alpha")
+        hu, hv = size * (u1 - u0), size * (v1 - v0)
+        n = len(profile)
+        p = profile[min(n - 1, max(0, int(f * n)))]
+        uc, du = 0.5 * (u0 + u1), 0.5 * (u1 - u0)
+        if alpha is None:
+            hu = min(hu, 0.3 * du * p)
+            pu = uc + self.rng.uniform(-1.0, 1.0) * max(0.0, du * p * 0.7 - hu)
+            return pu, min(v1 - hv * 1.5, max(v0 + hv * 1.5, v1 - f * (v1 - v0))), hu, hv
+        H, W = alpha.shape
+
+        def solid(pu, pv, ku, kv):
+            for du_, dv_ in ((0, 0), (-1, -1), (1, -1), (1, 1), (-1, 1), (0, -1), (0, 1), (-1, 0), (1, 0)):
+                x = min(W - 1, max(0, int((pu + du_ * ku) * W))); y = min(H - 1, max(0, int((pv + dv_ * kv) * H)))
+                if alpha[y, x] < 0.6:
+                    return False
+            return True
+
+        for attempt in range(24):
+            k = 0.5 if attempt >= 16 else 1.0                      # a smaller patch fits a narrower painting
+            spread = 0.08 + 0.04 * attempt                         # and may come from further up or down the head
+            pv = v1 - (f + self.rng.uniform(-spread, spread)) * (v1 - v0)
+            pv = min(v1 - hv * k, max(v0 + hv * k, pv))
+            pu = self.rng.uniform(u0 + hu * k, u1 - hu * k)
+            if solid(pu, pv, hu * k, hv * k):
+                return pu, pv, hu * k, hv * k
+        if "opaque_px" not in self.parts[name]:
+            r0, r1, c0, c1 = int(v0 * H), int(v1 * H), int(u0 * W), int(u1 * W)
+            ys, xs = np.nonzero(alpha[r0:r1, c0:c1] >= 0.9)
+            self.parts[name]["opaque_px"] = [(int(c0 + x), int(r0 + y)) for x, y in zip(xs[::37], ys[::37])]
+        px = self.parts[name]["opaque_px"]
+        if px:
+            x, y = self.rng.choice(px)
+            return (x + 0.5) / W, (y + 0.5) / H, 0.25 / W, 0.25 / H
+        return uc, 0.5 * (v0 + v1), 0.0, 0.0
+
+    def _head_radius(self, f, profile, width):
+        """Half the head's width at height fraction f (the painted outline, closed at the tip)."""
+        n = len(profile)
+        x = max(0.0, min(1.0, f)) * n - 0.5
+        i = int(math.floor(x))
+        a, c = profile[max(0, min(n - 1, i))], profile[max(0, min(n - 1, i + 1))]
+        p = a + (c - a) * (x - i)
+        return 0.5 * width * p * (1.0 - 0.6 * max(0.0, (f - 0.88) / 0.12))
+
+    def head_bracts(self, base, up, length, name, width, profile, roll, fill=0.62):
+        """Bracts spiralled up the head by the golden angle: each a pointed, bowed blade
+        rooted on the body, flared at the bottom of the head and nearly upright at its
+        tip, reaching the head's painted half-width. Seen from above they are a rosette
+        round the tip; from the side, the ragged outline of the head."""
+        u = v_norm(up)
+        s0, t0 = frame(u)
+        count = max(22, min(56, int(14 + 16 * length / max(width, 1e-6))))
+        for i in range(count):
+            f = 0.03 + 0.95 * (i + self.rng.uniform(0.0, 0.8)) / count
+            ang = roll + i * 2.39996 + self.rng.uniform(-0.25, 0.25)
+            o = v_add(v_mul(s0, math.cos(ang)), v_mul(t0, math.sin(ang)))
+            side = v_norm(v_cross(u, o))
+            reach = self._head_radius(f, profile, width)
+            rb = fill * reach * 0.85
+            root = v_add(v_add(base, v_mul(u, length * f)), v_mul(o, rb))
+            theta = math.radians(58.0 - 44.0 * f + self.rng.uniform(-8.0, 8.0))
+            d = v_add(v_mul(u, math.cos(theta)), v_mul(o, math.sin(theta)))
+            blade = max(0.16 * width, min(0.5 * width, (reach - rb) / max(math.sin(theta), 0.2))) * self.rng.uniform(0.85, 1.15)
+            hw = 0.11 * width * (1.0 - 0.45 * f) * self.rng.uniform(0.85, 1.15)
+            mid = v_add(v_add(root, v_mul(d, 0.5 * blade)), v_mul(o, 0.07 * blade))
+            tip = v_add(v_add(root, v_mul(d, blade)), v_mul(u, 0.12 * blade))
+            pu, pv, hu, hv = self.head_patch(name, f, profile)
+            b = self.add_verts([v_add(root, v_mul(side, -0.7 * hw)), v_add(root, v_mul(side, 0.7 * hw)),
+                                v_add(mid, v_mul(side, hw)), v_add(mid, v_mul(side, -hw)), tip])
+            self.add_face((b, b + 1, b + 2, b + 3), uv=[(pu - hu, pv + hv), (pu + hu, pv + hv), (pu + hu, pv), (pu - hu, pv)])
+            self.add_face((b + 3, b + 2, b + 4), uv=[(pu - hu, pv), (pu + hu, pv), (pu, pv - hv)])
+
+    def head_florets(self, base, up, length, name, width, profile, roll):
+        """Pea flowers round the stem: each a keel (two faces folded along a ridge that
+        points out and up) under a standing banner petal, large and open at the bottom
+        of the raceme, small buds at its tip."""
+        u = v_norm(up)
+        s0, t0 = frame(u)
+        count = max(26, min(54, int(14 + 16 * length / max(width, 1e-6))))
+        for i in range(count):
+            f = 0.02 + 0.96 * (i + self.rng.uniform(0.0, 0.6)) / count
+            ang = roll + i * 2.39996 + self.rng.uniform(-0.3, 0.3)
+            o = v_add(v_mul(s0, math.cos(ang)), v_mul(t0, math.sin(ang)))
+            side = v_norm(v_cross(u, o))
+            reach = self._head_radius(f, profile, width)
+            s = reach * 0.8 * self.rng.uniform(0.85, 1.15)
+            a = v_add(v_add(base, v_mul(u, length * f)), v_mul(o, reach * 0.22))
+            g = v_norm(v_add(v_mul(o, 0.85), v_mul(u, 0.5)))
+            tip = v_add(a, v_mul(g, s))
+            wing = lambda p, k, lift: v_add(v_add(p, v_mul(side, k * s)), v_mul(u, lift * s))
+            pu, pv, hu, hv = self.head_patch(name, f, profile)
+            q = [(pu - hu, pv + hv), (pu + hu, pv + hv), (pu + hu, pv - hv), (pu - hu, pv - hv)]
+            b = self.add_verts([a, tip, wing(tip, 0.3, 0.3), wing(a, 0.45, 0.25), wing(tip, -0.3, 0.3), wing(a, -0.45, 0.25)])
+            self.add_face((b, b + 1, b + 2, b + 3), uv=q)
+            self.add_face((b + 1, b, b + 5, b + 4), uv=q)
+            back = v_add(a, v_mul(g, -0.08 * s))
+            top = v_add(v_add(back, v_mul(u, 0.75 * s)), v_mul(o, -0.1 * s))
+            pu, pv, hu, hv = self.head_patch(name, f, profile)
+            q = [(pu - hu, pv + hv), (pu + hu, pv + hv), (pu + hu, pv - hv), (pu - hu, pv - hv)]
+            b = self.add_verts([v_add(back, v_mul(side, -0.42 * s)), v_add(back, v_mul(side, 0.42 * s)),
+                                v_add(top, v_mul(side, 0.36 * s)), v_add(top, v_mul(side, -0.36 * s))])
+            self.add_face((b, b + 1, b + 2, b + 3), uv=q)
+
+    def head_hairs(self, base, up, length, name, width, profile, roll, fill=0.5):
+        """A seed head's plumes: narrow blades leaving the body in every direction and
+        drooping, so the head is a shaggy mop from the side and from above."""
+        u = v_norm(up)
+        s0, t0 = frame(u)
+        count = 110
+        for i in range(count):
+            f = 0.08 + 0.9 * (i + self.rng.uniform(0.0, 0.9)) / count
+            ang = roll + i * 2.39996 + self.rng.uniform(-0.3, 0.3)
+            o = v_add(v_mul(s0, math.cos(ang)), v_mul(t0, math.sin(ang)))
+            reach = self._head_radius(f, profile, width)
+            rb = fill * reach * 0.8
+            root = v_add(v_add(base, v_mul(u, length * f)), v_mul(o, rb))
+            rise = -0.2 + 1.3 * f + self.rng.uniform(-0.2, 0.2)          # low hairs hang, the crown's stand
+            d = v_norm(v_add(o, v_mul(u, rise)))
+            side = v_norm(v_cross(d, v_add(u, v_mul(o, 0.3))))
+            blade = max(1.3 * (reach - rb), 0.4 * width) * self.rng.uniform(0.8, 1.25)
+            hw = 0.022 * width
+            mid = v_add(root, v_mul(d, 0.55 * blade))
+            tip = v_add(v_add(root, v_mul(d, blade)), v_mul(u, -0.3 * blade))
+            pu, pv, hu, hv = self.head_patch(name, f, profile, size=0.04)
+            b = self.add_verts([v_add(root, v_mul(side, -hw)), v_add(root, v_mul(side, hw)),
+                                v_add(mid, v_mul(side, 0.8 * hw)), v_add(mid, v_mul(side, -0.8 * hw)), tip])
+            self.add_face((b, b + 1, b + 2, b + 3), uv=[(pu - hu, pv + hv), (pu + hu, pv + hv), (pu + hu, pv), (pu - hu, pv)])
+            self.add_face((b + 3, b + 2, b + 4), uv=[(pu - hu, pv), (pu + hu, pv), (pu, pv - hv)])
+
+    def head_core(self, base, up, length, name, width, roll=0.0, segs=6, fill=0.66, profile=None):
         """The head's body: the painted outline turned about the stem at `fill` of its
         half-width, wearing the picture's middle wrapped round it (mirrored front to
         back, so it has no seam). Three crossed cards alone are paper from above and
         show the next plant through the gaps between them; with the body inside,
         the cards are the ragged tips of something solid."""
         info = self.parts[name]
-        profile = [max(0.0, min(1.0, float(v))) for v in info["profile"]]
+        profile = profile or [max(0.0, min(1.0, float(v))) for v in info["profile"]]
         u0, v0, u1, v1 = info["uv"]
         uc, du = 0.5 * (u0 + u1), 0.5 * (u1 - u0)
         u = v_norm(up)
@@ -252,7 +410,27 @@ class Builder:
             for j in range(segs):
                 jj = (j + 1) % segs
                 # The wave's far end closes on its start: the last quad runs to u(0).
-                self.add_face((a + j, a + jj, c + jj, c + j), uv=[uva[j], uva[jj], uvc[jj], uvc[j]], smooth=True)
+                if ATLAS.get("alpha") is not None:
+                    # Each face its own patch of the painting: wrapped round whole, the
+                    # picture's cutout (and any gap in it) was a hole in the body.
+                    pu, pv, hu, hv = self.head_patch(name, (i + 0.5) / n, profile, size=0.09)
+                    quv = [(pu - hu, pv + hv), (pu + hu, pv + hv), (pu + hu, pv - hv), (pu - hu, pv - hv)]
+                else:
+                    quv = [uva[j], uva[jj], uvc[jj], uvc[j]]
+                self.add_face((a + j, a + jj, c + jj, c + j), uv=quv, smooth=True)
+        # Closed at the tip and under the base: looked down on, the open tube was a
+        # dark hole in the middle of the flower.
+        for (ring, uvs), f, flip in ((rings[-1], 1.0, False), (rings[0], 0.0, True)):
+            apex = self.add_verts([v_add(base, v_mul(u, length * (f + (0.03 if f else -0.02))))])
+            auv = (uc, v1 - min(max(f, 0.06), 0.94) * (v1 - v0))
+            for j in range(segs):
+                jj = (j + 1) % segs
+                ja, jb = (uvs[j], uvs[jj])
+                if ATLAS.get("alpha") is not None:
+                    pu, pv, hu, hv = self.head_patch(name, min(max(f, 0.06), 0.94), profile, size=0.05)
+                    ja, jb, auv = (pu - hu, pv + hv), (pu + hu, pv + hv), (pu, pv - hv)
+                idx, fuv = ((ring + jj, ring + j, apex), [jb, ja, auv]) if flip else ((ring + j, ring + jj, apex), [ja, jb, auv])
+                self.add_face(idx, uv=fuv, smooth=True)
 
     def crossed_part(self, base, up, length, name, width=None, planes=2, roll=0.0):
         """`planes` cards of the part fanned about `up` (2: a cross)."""
@@ -388,8 +566,8 @@ def form_spike(b, spec, rng, h, w):
         else:
             b.leaf(base, d, rng.uniform(0.25, 0.4) * h, rng.uniform(0.03, 0.06) * w / 0.2, "foliage", droop=0.3)
     if b.has_part("head"):
-        # The photographed head as a fan of three cards on the top third of the
-        # stem, as wide as the head was painted and never a sliver.
+        # The photographed head as a body of bracts on the top third of the stem,
+        # as wide as the head was painted and never a sliver.
         base = _along(stem, 1.0 - float(spec.get("head_fraction") or 0.38))
         up = v_sub(stem[-1], base)
         b.head_part(base, up, v_len(up) * rng.uniform(1.05, 1.2), "head", roll=rng.uniform(0, math.pi), min_aspect=0.5,
@@ -444,7 +622,7 @@ def form_raceme(b, spec, rng, h, w):
         base = _along(stem, 1.0 - float(spec.get("head_fraction") or 0.52))
         up = v_sub(stem[-1], base)
         b.head_part(base, up, v_len(up) * rng.uniform(1.02, 1.1), "head", roll=rng.uniform(0, math.pi), min_aspect=0.4,
-                    aspect=spec.get("head_aspect"))
+                    aspect=spec.get("head_aspect"), style="pea")
         return
     # Pea flowers: a tapered spiral column on the top half.
     count = _density_count(spec, 70, 55, 40)
@@ -471,7 +649,7 @@ def form_seedhead(b, spec, rng, h, w):
     if b.has_part("head"):
         base = _along(stem, 0.78)
         up = v_sub(top, base)
-        b.head_part(base, up, v_len(up) + head_r * 2.2, "head", roll=rng.uniform(0, math.pi), min_aspect=0.6)
+        b.head_part(base, up, v_len(up) + head_r * 2.2, "head", roll=rng.uniform(0, math.pi), min_aspect=0.6, style="plume")
         for i in range(rng.randint(3, 6)):
             lb = _along(stem, rng.uniform(0.0, 0.35))
             a = rng.uniform(0, 2 * math.pi)
@@ -980,6 +1158,7 @@ def atlas_with_palette(atlas_path, pixels, sp, out_path, tint=None):
         ATLAS["px"] = int(sp.get("palette_px") or TEX)
         arr = np.empty(w * h * 4, dtype=np.float32)
         img.pixels.foreach_get(arr)
+        ATLAS["alpha"] = arr.reshape(h, w, 4)[::-1, :, 3].copy()     # top-down rows, for Builder.head_patch
         if tint is not None:
             px = arr.reshape(-1, 4)
             px[:, :3] = np.clip(px[:, :3] * np.asarray(tint, dtype=np.float32), 0.0, 1.0)
@@ -1038,6 +1217,7 @@ def main():
                 png_path = os.path.join(out_dir, f"{sp['id']}_v{k}_palette.png")
                 write_png(png_path, pixels, TEX)
                 ATLAS["active"] = False
+                ATLAS["alpha"] = None
                 atlas_path = sp.get("atlas")
                 if atlas_path and os.path.exists(atlas_path) and sp.get("parts"):
                     # Variant 0 is the painting as made; the others a touch lighter or

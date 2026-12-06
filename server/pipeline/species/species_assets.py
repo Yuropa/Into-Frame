@@ -730,6 +730,11 @@ class SpeciesAssetsStage(PipelineStage):
                             # sprays no shorter than a whorl and a half; 3: the floor on a
                             # spray's length tapers to the tip): not the cached mesh.
                             entry["build"] = 3
+                        if "head" in info["parts"]:
+                            # The builder's flower head changed (bracts, florets or plumes
+                            # of geometry wearing patches of the painting, where three
+                            # crossed cards carried it whole): not the cached mesh.
+                            entry["head_build"] = 2
                         self._apply_head_width(entry)
                         self.log_info(f"  {entry['id']}: atlas parts {', '.join(info['parts'])} "
                                       f"({Path(info['atlas']).parent.name})")
