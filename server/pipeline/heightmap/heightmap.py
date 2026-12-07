@@ -47,6 +47,29 @@ def frame_lower_edge(hfov_deg: float, vfov_deg: float, pitch_deg: float, step_de
 BUILDING_VANTAGE_WORDS = ("window", "balcony", "rooftop", "roof terrace", "roof ", "upper floor", "upper-floor",
                           "storey", "apartment", "hotel", "tower", "observation deck", "building")
 
+# Words that put the camera on something that spans or floats on water. The generator may
+# paint that deck under the viewer as bare ground; it is not the riverbed risen to eye height.
+SPAN_VANTAGE_WORDS = ("bridge", "footbridge", "viaduct", "pier", "jetty", "pontoon", "boat", "ship", "ferry",
+                      "barge", "dock", "wharf", "boardwalk", "causeway", "weir", "dam", "lock gate")
+
+
+def span_vantage(on_structure, water_kind, level_below_camera_m=None, min_drop_m: float = 3.0) -> str:
+    """The plan's camera.on_structure when it stands the camera on a span or a vessel over the
+    plan's water, else "". A bridge named on a dry plan, or water only a step below the
+    camera (a low bank called a "dock"), does not count."""
+    on = str(on_structure or "").lower()
+    if not on or not str(water_kind or "").strip() or str(water_kind).lower() in ("none", "no", "null"):
+        return ""
+    if not any(w in on for w in SPAN_VANTAGE_WORDS):
+        return ""
+    try:
+        if level_below_camera_m is not None and float(level_below_camera_m) < min_drop_m:
+            return ""
+    except (TypeError, ValueError):
+        pass
+    return on
+
+
 class HeightMapConfiguration(PipelineStageConfiguration):
     def __init__(
         self,
@@ -733,18 +756,31 @@ class HeightMapStage(PipelineStage):
             # camera building), not a 30 m hill of paving raised out of the square
             # (Pissarro's Avenue de l'Opera, painted from a hotel window 17 m up).
             on_building = ""
+            on_span = ""
             try:
                 from pipeline.scene_plan import ScenePlan as _SP
                 _sp = _SP.from_context(context)
                 _on = str((_sp.get("camera.on_structure") if _sp is not None else "") or "").lower()
                 if any(w in _on for w in BUILDING_VANTAGE_WORDS):
                     on_building = _on
+                on_span = span_vantage(_on, _sp.get("water.kind") if _sp is not None else None,
+                                       _sp.get("water.level_below_camera_m") if _sp is not None else None,
+                                       cfg.standing_min_drop_m)
             except Exception:
                 on_building = ""
+                on_span = ""
             if on_building and np.isfinite(ring_y) and drop >= cfg.standing_min_drop_m:
                 self.log_info(
                     f"Standing viewer: the ground {r0:.0f}-{r1:.0f} m out lies {drop:.1f} m below eye height and the plan "
                     f"puts the camera on a building ({on_building!r}) -- nothing raised, the ground stays the street below")
+            elif on_span and np.isfinite(ring_y) and drop >= cfg.standing_min_drop_m:
+                # A bridge deck painted under the viewer reads as ground (Paris from scratch:
+                # a stone causeway, 0% water in the ring). Raised as a pedestal it became a
+                # rocky bar across the river inside the photograph, and the exposure fit
+                # compared its rock with the photographed water.
+                self.log_info(
+                    f"Standing viewer: the ground {r0:.0f}-{r1:.0f} m out lies {drop:.1f} m below eye height and the plan "
+                    f"puts the camera on a span over water ({on_span!r}) -- nothing raised, the water runs under the viewer")
             elif water_frac is not None and water_frac >= 0.5:
                 self.log_info(
                     f"Standing viewer: the ground {r0:.0f}-{r1:.0f} m out is {water_frac:.0%} water "

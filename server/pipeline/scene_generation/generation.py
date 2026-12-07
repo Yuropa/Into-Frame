@@ -2409,6 +2409,21 @@ class SceneGenerationStage(PipelineStage):
                             # below than for a sibling detection: the box is this
                             # boat's own.
                             prior = kind_length_m[mesh_key]
+                            # As it stands, unfitted. A fit outside the kind's bounds is
+                            # still taken when it brings the boat nearer its kind's length
+                            # than leaving it does: the kind's length is a guess of the
+                            # real boat, the distance is the depth model's, and the box is
+                            # this boat's own (Paris from scratch: a tour boat directed as
+                            # 45 m fitted its box exactly at 17 m, was refused under the
+                            # 18 m bound and stayed a 12 m boat off its place).
+                            _b = category_mesh.mesh.bounds
+                            stood_m = float(max(scale_z * (_b[1][2] - _b[0][2]), scale_x * (_b[1][0] - _b[0][0])))
+
+                            def length_ok(length_m: float) -> bool:
+                                if 0.4 * prior <= length_m <= 1.4 * prior:
+                                    return True
+                                return length_m > 0 and stood_m > 0 and prior > 0 and \
+                                    abs(math.log(length_m / prior)) < abs(math.log(stood_m / prior))
 
                             def fitted_at(yaw_deg: float, max_error: float = 0.1):
                                 f = fit_to_box(
@@ -2418,7 +2433,7 @@ class SceneGenerationStage(PipelineStage):
                                 )
                                 f_y = ground_y_at(f.x, f.z, scene.skybox_rotation) if f is not None else None
                                 good = (
-                                    f is not None and f.error < max_error and 0.4 * prior <= f.length_m <= 1.4 * prior
+                                    f is not None and f.error < max_error and length_ok(f.length_m)
                                     and f_y is not None and last_hit["water"] and abs(f_y - terrain_y) < 0.05
                                 )
                                 return f, good

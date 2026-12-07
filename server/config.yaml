@@ -53,6 +53,13 @@ stages:
   - name: Panorama
     stage: PanoramaStage
     generator_type: WORLDGEN
+    # An agent looks at the generated sphere for what cannot be outside the photograph (a
+    # second copy of its landmark behind the viewer, the photograph hung as a picture) and
+    # those boxes are repainted by the fill model, then reviewed again
+    # (pipeline/panorama/surround_review.py; cached in cache/surround_review/).
+    surround_review: true
+    surround_review_model: anthropic:claude-sonnet-5-5
+    surround_review_rounds: 2
 
   - name: Panorama Supersampling
     stage: SupersamplingStage

@@ -45,6 +45,10 @@ class PanoramaConfiguration(PipelineStageConfiguration):
         surround_min_coherence: float = 0.35,
         surround_candidates: int = 3,
         pitch_from_plan: bool = False,
+        surround_review: bool = True,
+        surround_review_model: str = "anthropic:claude-sonnet-5-5",
+        surround_review_rounds: int = 2,
+        surround_review_max_usd: float = 0.5,
     ):
         super().__init__(name, device, torch_dtype, log, keys, seed=seed)
         # With an empty prompt WorldGen fills the unseen sphere with more of what the
@@ -65,6 +69,13 @@ class PanoramaConfiguration(PipelineStageConfiguration):
         # keystone's width out at 35 deg down (Irises). Until that mapping is a true
         # perspective one, a steep picture stays centred on the horizon.
         self.pitch_from_plan = bool(pitch_from_plan)
+        # An agent looks at the sphere for what cannot be there (a second copy of the
+        # photograph's landmark behind the viewer) and those boxes are repainted
+        # (pipeline.panorama.surround_review), up to surround_review_rounds times.
+        self.surround_review = bool(surround_review)
+        self.surround_review_model = str(surround_review_model)
+        self.surround_review_rounds = int(surround_review_rounds)
+        self.surround_review_max_usd = float(surround_review_max_usd)
         self.generator_type = PanoramaGeneratorType[generator_type]
         # Level the panorama to the photographed sea horizon (util.equirect_rotate):
         # the generator embeds the photo with its centre on the horizon row whatever
@@ -202,6 +213,9 @@ class PanoramaStage(PipelineStage):
             if generator_type == PanoramaGeneratorType.WORLDGEN and intrinsics is not None:
                 panorama, cubemap, pitch = self._continue_picture(
                     panorama, cubemap, pitch, input_image, fov, context, caption, pano_task)
+                if self.config.surround_review:
+                    panorama, cubemap = self._review_surround(
+                        panorama, cubemap, pitch, input_image, fov, context, caption, pano_task)
             context.add_object(PANORAMA_PITCH_KEY, pitch)
             context.add_panorama(output_key, panorama)
             context.add_cubemap(cubemap_key, cubemap)
@@ -260,6 +274,58 @@ class PanoramaStage(PipelineStage):
         self.log_info(f"Panorama surround refilled: coherence {before:.2f} -> {best[0]:.2f}"
                       + (f", picture centred {new_pitch:.0f} deg below the horizon" if turn else ""))
         return best[1].panorama, best[1].cubemap, new_pitch
+
+    def _review_surround(self, panorama, cubemap, pitch, input_image, fov, context, caption, pano_task):
+        """The panorama and its cubemap after the surround review: what the agent says cannot
+        be there (pipeline.panorama.surround_review) is repainted by the fill model, and the
+        result is reviewed again. The panorama with the fewest faults is kept."""
+        import math
+        import os
+        import numpy as np
+        from PIL import Image as PILImage
+        from pipeline.panorama.placement import placement_fov_deg
+        from pipeline.panorama.surround import photo_mask, plan_body, surround_prompt
+        from pipeline.panorama.surround_review import SurroundReviewer, fault_mask
+        cfg = self.config
+        rgb = input_image.rgb()
+        h_fov = placement_fov_deg(float(fov)) if fov else 60.0
+        v_fov = math.degrees(2.0 * math.atan(math.tan(math.radians(h_fov) / 2.0) * rgb.height / max(rgb.width, 1)))
+        plan = context.input_object(ContextKey.SCENE_PLAN)
+        body = plan_body(plan)
+        place = body.get("place") if isinstance(body.get("place"), dict) else {}
+        marks = [str(m.get("name")) for m in (body.get("landmarks") or []) if isinstance(m, dict) and m.get("name")]
+        words = "; ".join(v for v in (str(place.get("name") or place.get("kind") or ""),
+                                      ("landmarks in the photograph: " + ", ".join(marks)) if marks else "") if v)
+        reviewer = SurroundReviewer(model=cfg.surround_review_model, max_usd_per_run=cfg.surround_review_max_usd,
+                                    log=self.log_info, warn=self.log_warning)
+        best = None
+        current = (panorama, cubemap)
+        for round_ in range(max(1, cfg.surround_review_rounds) + 1):
+            base = current[0].rgb().convert("RGB")
+            keep = photo_mask(base.height, base.width, h_fov, v_fov, pitch, shrink_deg=0.5)
+            faults = reviewer.review(base, rgb, keep, words, out_dir=self.temp)
+            if faults is None:
+                return best[1] if best is not None else (panorama, cubemap)
+            for f in faults:
+                self.log_info(f"  surround fault ({f['kind']}): {f['what']} at {f['box']} -- {f['why']}")
+            if best is None or len(faults) < best[0]:
+                best = (len(faults), current)
+            if not faults or round_ >= cfg.surround_review_rounds:
+                break
+            m = fault_mask(faults, base.height, base.width, keep)
+            if not m.any():
+                self.log_warning("Surround review: the faults cover too much of the sphere to repaint; panorama left as it is")
+                break
+            mask = PILImage.fromarray(np.where(m, 255, 0).astype(np.uint8), mode="L")
+            prompt = surround_prompt(plan, caption or "")
+            self.log_info(f"Surround review: repainting {m.mean():.1%} of the sphere ({len(faults)} fault(s)), "
+                          f"round {round_ + 1}; prompt: {prompt or '(empty)'}")
+            out = self._pano.generator.fill(base, mask, self.temp, caption=prompt, seed=int(self.seed) + 11 + round_,
+                                            on_progress=self.make_progress_callback(pano_task))
+            current = (out.panorama, out.cubemap)
+        if best[0]:
+            self.log_warning(f"Surround review: {best[0]} fault(s) left after {cfg.surround_review_rounds} repaint(s)")
+        return best[1]
 
     _pitch_source = "sea horizon"
 
