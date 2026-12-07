@@ -729,7 +729,8 @@ class SpeciesAssetsStage(PipelineStage):
                             # The builder's conifer changed (branches off the whorl's plane,
                             # sprays no shorter than a whorl and a half; 3: the floor on a
                             # spray's length tapers to the tip): not the cached mesh.
-                            entry["build"] = 3
+                            # 4: a broadleaf crown of many unequal masses and smaller sprays.
+                            entry["build"] = 4
                         if "head" in info["parts"]:
                             # The builder's flower head changed (bracts, florets or plumes
                             # of geometry wearing patches of the painting, where three

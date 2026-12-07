@@ -227,7 +227,7 @@ exposure fit's per-model colour gain.
   "static": {
     "<key>": {"matrices": [[16 floats, column-major, GL frame], ...],
               "sway": "<kind key>" | null, "castShadow": true, "billboard": false,
-              "shade": 0.0, "hazed": true}      // the scene light (manifest light): small plants take the shade (1), the rest not   // billboard: a camera-facing quad (render-scene turns it to the capture camera; the matrices already face it)
+              "shade": 0.0, "hazed": true, "lightMapped": false}      // the scene light (manifest light): `shade` is how much of the shade the piece takes. `lightMapped` true (small plants): it reads the ground's baked light where it stands (`light.lightMap`); false with shade > 0 (large lit models: trees, decks, walls, lamps): it takes the viewer's sun shadow map alone, at its own height. Absent, lightMapped is shade > 0.   // billboard: a camera-facing quad (render-scene turns it to the capture camera; the matrices already face it)
   },
   "movers": [
     {"key": "<key>",

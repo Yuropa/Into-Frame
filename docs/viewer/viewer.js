@@ -691,7 +691,7 @@ function placeStatic(s, models, statics, st) {
     for (const { mesh, rel } of meshesOf(model)) {
       let material = Array.isArray(mesh.material) ? mesh.material.map(fixObjectMaterial) : fixObjectMaterial(mesh.material);
       if (sway) material = Array.isArray(material) ? material.map((m) => swayMaterial(m, sway)) : swayMaterial(material, sway);
-      material = lightAll(material, { shade: entry.shade ?? 0, hazed: entry.hazed ?? true, lightmap: (entry.shade ?? 0) > 0 });
+      material = lightAll(material, { shade: entry.shade ?? 0, hazed: entry.hazed ?? true, lightmap: entry.lightMapped ?? ((entry.shade ?? 0) > 0) });
       const im = new THREE.InstancedMesh(mesh.geometry, material, mats.length);
       im.castShadow = entry.castShadow !== false && !entry.billboard && !key.endsWith('_card');
       im.receiveShadow = (entry.shade ?? 0) > 0;

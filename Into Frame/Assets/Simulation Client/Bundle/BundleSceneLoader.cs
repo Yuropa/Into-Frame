@@ -725,7 +725,7 @@ public class BundleSceneLoader : MonoBehaviour
                 if (!m.IsKeywordEnabled("_IF_UNLIT"))
                 {
                     m.SetFloat("_IFShade", shade); m.SetFloat("_IFHazed", hazed ? 1f : 0f);
-                    if (shade > 0f) m.EnableKeyword("_IF_LIGHT_MAP");    // a small plant: the ground's light where it stands
+                    if (BundleJson.B(kv.Value, "lightMapped", shade > 0f)) m.EnableKeyword("_IF_LIGHT_MAP");    // a small plant: the ground's light where it stands (a large model takes the cast shade alone)
                 }
                 _owned.Add(p.mesh);
                 AddBatch(p.mesh, m, world, BundleJson.F(sway, "amplitudeRad", 0f) * Mathf.Max(BundleJson.F(sway, "heightM", 1f), 1f),

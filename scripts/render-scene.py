@@ -2457,7 +2457,13 @@ class SceneBuilder:
         the camera (SHADOW_FIT), and the terrain layers' baked sun and sky visibility (each
         receiving primitive's _light: sun_vis, sky_vis, photo; drawn from TEXCOORD_1), with every primitive's
         light mode (`_if`). Kept on self.light for the exporter."""
-        if os.environ.get("RENDER_SCENE_LIGHT", "0") != "1":
+        # RENDER_SCENE_LIGHT: 1 on, 0 off; unset, on where the scene has invented built surfaces
+        # (the urban dressing's decks, walls and facades): flat ambient on those reads as a game
+        # level beside the photograph, and they are what casts and takes a shadow.
+        want = os.environ.get("RENDER_SCENE_LIGHT", "auto")
+        if want == "auto":
+            want = "1" if any(str(v[1]).startswith("urban_") for v in self.key_nodes.values() if v) else "0"
+        if want != "1":
             self.light = None
             return
         from util import scene_light as SL
@@ -2468,6 +2474,7 @@ class SceneBuilder:
         sun_gl = ps.get_pose(sun_node)[:3, 2].astype(np.float64)
         cam_gl = np.array([-float(camera_pos[0]), float(camera_pos[1]), float(camera_pos[2])])
         tone = SL.shadow_tone(self.scene, self._ambient(), SL.plan_cloudiness(self.context))
+        tone = SL.lift_tone(tone, SL.photo_shade_ratio(self.context, log=self.log))
         if getattr(self, "_haze", None) is None:
             self._haze = SL.fit_haze(self.context, self.scene, log=self.log)
         LIGHT["tone"] = tuple(float(v) for v in tone)
@@ -2510,7 +2517,12 @@ class SceneBuilder:
                 if keyed is not None:
                     k, key = keyed
                     small = bool(getattr(node.mesh, "no_shadow", False))
-                    prim._if = (1.0, 1.0) if small else (0.0, 1.0)
+                    # A small plant takes the ground's baked light where it stands. A large lit
+                    # model (a tree, a deck, a wall, a lamp) takes the cast shade alone -- the
+                    # sun shadow map round the viewer -- at its own height: the ground under a
+                    # bridge deck is in the deck's shadow, the deck is not.
+                    cast_only = (not small) and k == "mesh" and not key.endswith("_card")
+                    prim._if = (1.0, 1.0) if (small or cast_only) else (0.0, 1.0)
                     prim._lm = small                           # the ground's baked light where it stands
                     if k in ("mesh", "mesh_unlit") and not key.endswith("_card"):
                         (sky_c if small else sun_c).append(caster(node, prim))
@@ -2748,7 +2760,14 @@ def casts_no_shadow(key: str) -> bool:
 
 # ── camera and sky ───────────────────────────────────────────────────────────────
 
+# The capture camera's pitch (degrees, positive looking down) of the scene last given to
+# camera_basis: the world is level, and the photograph's own view is pitched by this.
+_CAPTURE_PITCH_DEG = 0.0
+
+
 def camera_basis(scene: dict) -> tuple[np.ndarray, np.ndarray]:
+    global _CAPTURE_PITCH_DEG
+    _CAPTURE_PITCH_DEG = float(scene.get("capturePitchDeg") or 0.0)
     ext = scene.get("extrinsics") or {}
     R = np.array(ext.get("rotation") or np.eye(3).ravel(), dtype=np.float64).reshape(3, 3)
     t = np.array(ext.get("translation") or [0, 0, 0], dtype=np.float64)
@@ -2759,6 +2778,10 @@ def view_pose(R: np.ndarray, t: np.ndarray, view: str) -> tuple[np.ndarray, np.n
     """Camera rotation (columns right, up, forward) and position in the server frame."""
     yaw = {"photo": 0.0, "left": 45.0, "right": -45.0, "back": 180.0, "step": 0.0, "high": 0.0, "down": 0.0}.get(view, 0.0)
     pitch = {"high": -20.0, "down": 40.0}.get(view, 0.0)
+    if view in ("photo", "step"):
+        # the photograph's own view: a camera tilted up to take in a building, drawn level,
+        # showed the building a seventh of the frame too high against its photograph
+        pitch = _CAPTURE_PITCH_DEG
     if view.startswith("orbit:"):
         # A frame of the slow pan: "orbit:<yaw degrees>", the capture camera turned
         # about its own up axis.

@@ -79,6 +79,54 @@ def shadow_tone(scene: dict, ambient_rgb=None, cloudiness: float = 0.0) -> np.nd
     return (tone * (1.0 - c) + c).astype(np.float64)
 
 
+def photo_shade_ratio(context, log=print):
+    """How dark the photograph's own shade is beside its sunlit surfaces: the ratio (linear
+    luminance) of the shaded to the lit level of the photographed land, or None.
+
+    Per region class of the photograph's land (so a dark tree is not read as a pale wall's
+    shadow), the 12th over the 85th percentile of linear luminance; the median over classes
+    with enough pixels, weighted by size. Crude -- albedo varies inside a class -- so it is
+    only used as a floor on the modelled tone (lift_tone), held to 0.25..0.6."""
+    try:
+        img = context.input_image("input")
+        a = np.asarray(img.image.convert("RGB"), dtype=np.float64) / 255.0
+    except Exception:  # noqa: BLE001
+        return None
+    lum = _srgb_to_linear(a) @ LUM
+    h = lum.shape[0]
+    hsv_max, hsv_min = a.max(axis=2), a.min(axis=2)
+    sat = (hsv_max - hsv_min) / np.maximum(hsv_max, 1e-6)
+    blue = (a[..., 2] > a[..., 0] * 1.08) & (a[..., 2] >= a[..., 1])
+    green = (a[..., 1] > a[..., 0] * 1.04) & (a[..., 1] > a[..., 2] * 1.04)
+    land = np.ones_like(blue)
+    land[: h // 3] &= ~blue[: h // 3]                       # the sky
+    classes = {"green": land & green, "blue": land & blue & (np.arange(h)[:, None] > h // 3), "neutral": land & ~green & ~blue & (sat < 0.35)}
+    vals, wts = [], []
+    for name, m in classes.items():
+        if name == "blue" or int(m.sum()) < 0.03 * lum.size:   # water mirrors the sky: not a shade measure
+            continue
+        lo, hi = np.percentile(lum[m], [12, 85])
+        if hi > 1e-3:
+            vals.append(lo / hi); wts.append(float(m.sum()))
+    if not vals:
+        return None
+    r = float(np.average(vals, weights=wts))
+    log(f"  light: the photograph's shade is {r:.2f} of its lit level ({len(vals)} class(es))")
+    return r
+
+
+def lift_tone(tone, photo_ratio, lo: float = 0.25, hi: float = 0.6) -> np.ndarray:
+    """The modelled shade tone, never darker than the photograph's own shade (held to lo..hi;
+    lo without a measurement): a clear-sky model alone leaves shade near black on screen, and
+    built places are full of light bounced off pale stone."""
+    tone = np.asarray(tone, dtype=np.float64)
+    floor = float(np.clip(photo_ratio if photo_ratio is not None else lo, lo, hi))
+    lum = float(tone @ LUM)
+    if lum >= floor:
+        return tone
+    return np.minimum(tone * (floor / max(lum, 1e-4)), 0.92)
+
+
 def plan_cloudiness(context) -> float:
     """The scene plan's sky as a cloud cover 0..1 (clear 0, overcast 1)."""
     try:

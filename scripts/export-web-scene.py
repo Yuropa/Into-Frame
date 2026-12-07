@@ -497,7 +497,8 @@ def main() -> int:
             sw = rs.kind_key(key) if getattr(prim, "_sway", None) is not None and rs.kind_key(key) in vegetation else None
             entry = static.setdefault(key, {"matrices": [], "sway": sw,
                                             "castShadow": ktype != "billboard" and not bool(getattr(node.mesh, "no_shadow", False)),
-                                            **({"shade": round(float(prim._if[0]), 3), "hazed": bool(prim._if[1] > 0.5)}
+                                            **({"shade": round(float(prim._if[0]), 3), "hazed": bool(prim._if[1] > 0.5),
+                                                "lightMapped": bool(getattr(prim, "_lm", False))}
                                                if getattr(prim, "_if", None) is not None else {}),
                                             "billboard": ktype == "billboard"})
             entry["matrices"] += [[round(float(v), 5) for v in m.T.ravel()] for m in mats]

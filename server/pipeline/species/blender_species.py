@@ -878,18 +878,23 @@ def form_broadleaf(b, spec, rng, h, w):
         return
     # The leaf masses: one leads the top, the rest round the crown, more of them high
     # and outside than low and in; each reaches the crown's outline.
-    k = rng.randint(7, 10)
+    # Many masses of unequal reach: a street tree's crown is a broad, lumpy canopy with
+    # bays of sky in it, not a ball (seven to ten equal masses on the ellipsoid drew one
+    # round cauliflower on a stick: "lollipop trees", again).
+    k = rng.randint(12, 16)
     lobes = []
-    top_r = RX * rng.uniform(0.48, 0.58)
+    top_r = RX * rng.uniform(0.36, 0.46)
     lobes.append(((rng.uniform(-0.12, 0.12) * RX, rng.uniform(-0.12, 0.12) * RX, cz + RZ - top_r * 0.8), top_r))
     a0 = rng.uniform(0, 2 * math.pi)
     for i in range(k - 1):
         a = a0 + 2 * math.pi * i / (k - 1) + rng.uniform(-0.35, 0.35)
-        cv = rng.uniform(-0.6, 0.7)
-        rl = RX * rng.uniform(0.42, 0.58)
+        # Low masses reach out (the canopy is widest low), few hang under it.
+        cv = rng.uniform(-0.35, 0.8)
+        rl = RX * rng.uniform(0.3, 0.46)
         sv = math.sqrt(max(0.0, 1.0 - cv * cv))
-        # The mass's outer edge on the crown's outline, give or take a little.
-        reach = rng.uniform(0.92, 1.08)
+        # The mass's outer edge near the crown's outline: some stop well short of it,
+        # some pass it, so the outline is lumpy.
+        reach = rng.uniform(0.74, 1.16)
         c = ((RX * reach - rl * 0.8) * sv * math.cos(a), (RX * reach - rl * 0.8) * sv * math.sin(a),
              cz + (RZ * reach - rl * 0.8) * cv)
         lobes.append((c, rl))
@@ -916,9 +921,10 @@ def form_broadleaf(b, spec, rng, h, w):
             b.tube(sp, v_add(sp, v_mul(d, rl * rng.uniform(0.5, 0.9))), r0 * 0.35, r0 * 0.08, "stem", segs=4)
     # The leaves: sprays on each mass's shell facing out of it, as many as its share of
     # the crown's surface; a spray buried inside a neighbouring mass is never seen.
-    total = _density_count(spec, 460, 380, 280)
+    # Small sprays, many: at 0.18 h a spray was a three-metre cabbage head.
+    total = _density_count(spec, 1000, 820, 600)
     area = sum(rl * rl for _, rl in lobes)
-    spray_len = 0.18 * h
+    spray_len = 0.115 * h
     crown_c = (0.0, 0.0, cz)
     for c, rl in lobes:
         n_l = max(12, int(round(total * rl * rl / area)))
