@@ -472,6 +472,16 @@ def build_view(run_dir: Path, config_path: Path = DEFAULT_CONFIG, title: Optiona
     fov = camera.attrs["fov_deg"].value if camera is not None and "fov_deg" in camera.attrs else None
     tp = run.obj("terrain_plan", warn=False) or {}
     name = title or _scene_name(run_dir) or run_dir.name[:8]
+    # What the invented surfaces are made of (the Material Director's decisions, as its stage left them).
+    try:
+        md = Path(run_dir) / "Material Director" / "decisions.json"
+        if md.is_file():
+            mats = json.loads(md.read_text())
+            g.meta["materials"] = {"summary": mats.get("summary"), "surfaces": {
+                sid: {k: e.get(k) for k in ("decision", "how", "source", "source_name", "patch_box", "reference_box", "material", "why", "note")}
+                for sid, e in (mats.get("surfaces") or {}).items()}}
+    except Exception:  # noqa: BLE001
+        pass
     g.meta["warnings"] = list(run.warnings)
     globals_ = _trim({k: v for k, v in scene.items() if k != "objects"})
     return _relative({"view_version": VIEW_VERSION, "title": name, "run_id": run_dir.name,

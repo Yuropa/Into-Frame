@@ -52,7 +52,7 @@ class UrbanRiverbankConfiguration(PipelineStageConfiguration):
     def __init__(self, name: str, device, torch_dtype: Any, log: Logger, keys=None, seed: int = 0,
                  generate_textures: bool = True, texture_steps: int = 28, texture_guidance: float = 3.5,
                  lora_scale: float = 0.8, match_source_style: bool = True, repaint_textures: bool = True,
-                 repaint_max_px: int = 1536, **geometry):
+                 repaint_max_px: int = 1536, reference_scale: float = 0.0, **geometry):
         super().__init__(name, device, torch_dtype, log, keys, seed=seed)
         self.generate_textures = bool(generate_textures)
         # The invented surfaces take their look from the picture (pipeline/urban/style.py):
@@ -60,6 +60,11 @@ class UrbanRiverbankConfiguration(PipelineStageConfiguration):
         self.match_source_style = bool(match_source_style)
         self.repaint_textures = bool(repaint_textures)
         self.repaint_max_px = int(repaint_max_px)
+        # How strongly the Material Director's reference crop steers a repaint as an image (its
+        # Redux tokens' scale beside the text's). 0, the default: not shown -- the tokens carry the
+        # reference's contents into the texture (material_director/transfer.py); the reference then
+        # gives the repaint its material words and its colour only.
+        self.reference_scale = float(reference_scale)
         self.texture_steps = int(texture_steps)
         self.texture_guidance = float(texture_guidance)
         self.lora_scale = float(lora_scale)
@@ -311,6 +316,7 @@ class UrbanRiverbankStage(PipelineStage):
     def __init__(self, config):
         super().__init__(config)
         self._gen = None
+        self._redux = None
 
     def _generator(self):
         """FLUX.1-dev with the seamless-texture LoRA (the near plate's model), cached by prompt."""
@@ -361,10 +367,18 @@ class UrbanRiverbankStage(PipelineStage):
         cache = ROOT / "cache" / "urban-materials"
         cache.mkdir(parents=True, exist_ok=True)
 
-        def repaint(image: PILImage.Image, prompt: str, strength: float, seed: int) -> Optional[PILImage.Image]:
+        def repaint(image: PILImage.Image, prompt: str, strength: float, seed: int,
+                    reference: Optional[PILImage.Image] = None, reference_scale: Optional[float] = None) -> Optional[PILImage.Image]:
+            """`reference`: a crop of the photograph the result must look like (the Material
+            Director's): its FLUX.1-Redux image tokens ride beside the prompt."""
             src = image.convert("RGB")
+            scale = float(cfg.reference_scale if reference_scale is None else reference_scale)
+            ref_tag = ""
+            if reference is not None and scale > 0.0:
+                reference = reference.convert("RGB")
+                ref_tag = f"|ref:{hashlib.sha1(reference.tobytes()).hexdigest()[:12]}:{reference.size}:{scale:g}"
             h = hashlib.sha1(src.tobytes() + f"|{src.size}|{prompt}|{strength}|{seed}|{cfg.texture_steps}|{cfg.texture_guidance}"
-                             f"|{cfg.repaint_max_px}".encode()).hexdigest()[:16]
+                             f"|{cfg.repaint_max_px}{ref_tag}".encode()).hexdigest()[:16]
             path = cache / f"repaint_{h}.png"
             if path.is_file():
                 return PILImage.open(path).convert("RGB")
@@ -373,9 +387,17 @@ class UrbanRiverbankStage(PipelineStage):
             gen = self._ensure_gen()
             gen.set_lora_enabled(False)
             try:
-                img = gen.inpaint(input_image=src.resize((w, hgt), PILImage.LANCZOS), mask_image=PILImage.new("L", (w, hgt), 255),
-                                  temp_path=self.temp, prompt=prompt, num_inference_steps=cfg.texture_steps,
-                                  guidance_scale=cfg.texture_guidance, strength=float(strength), seed=seed)
+                embeds = {}
+                if ref_tag:
+                    from pipeline.material_director.transfer import ReduxReference
+                    if self._redux is None:
+                        from util.device_utils import DeviceStrategy, preferred_device
+                        self._redux = ReduxReference(*preferred_device(DeviceStrategy.MEMORY))
+                    pe, pooled = self._redux.embeds(gen.generator.pipeline, prompt, reference, scale)
+                    embeds = {"prompt_embeds": pe, "pooled_prompt_embeds": pooled}
+                img = gen.generator.inpaint(input_image=src.resize((w, hgt), PILImage.LANCZOS), mask_image=PILImage.new("L", (w, hgt), 255),
+                                            temp_path=self.temp, prompt=prompt, num_inference_steps=cfg.texture_steps,
+                                            guidance_scale=cfg.texture_guidance, strength=float(strength), seed=seed, **embeds)
             finally:
                 gen.set_lora_enabled(True)
             img = img.convert("RGB").resize(src.size, PILImage.LANCZOS)
@@ -420,7 +442,20 @@ class UrbanRiverbankStage(PipelineStage):
         st = sty.measure(context, log=self.log_info) if cfg.match_source_style else None
         self._painted = bool(st is not None and st.painted)
         report: dict = {}
-        textures = mat.build_textures(self._generator() if cfg.generate_textures else None, seed=cfg.seed,
+        # What each invented surface is made of (the Material Director's plan; None: no plan).
+        from pipeline.material_director.material_director import plan_for
+        mplan = plan_for(context)
+        photo = None
+        if mplan is not None:
+            try:
+                ph = context.input_image(ContextKey.INPUT)
+                photo = (ph.image if hasattr(ph, "image") else ph).convert("RGB")
+            except Exception:  # noqa: BLE001
+                photo = None
+            record["materials"] = {sid: {k: e.get(k) for k in ("decision", "how", "source_name", "note")}
+                                   for sid, e in mplan["surfaces"].items()}
+        textures = mat.build_textures(materials=(mplan or {}).get("surfaces") if photo is not None else None, photo=photo,
+                                      generate=self._generator() if cfg.generate_textures else None, seed=cfg.seed,
                                       built_rgb=_built_colour(context), log=self.log_info, style=st,
                                       repaint=self._repainter() if (st is not None and cfg.generate_textures and cfg.repaint_textures) else None,
                                       report=report, where=self._place_words(context),
@@ -449,6 +484,9 @@ class UrbanRiverbankStage(PipelineStage):
             except Exception:
                 pass
             self._gen = None
+        if self._redux is not None:
+            self._redux.close()
+            self._redux = None
         super().clean_up()
 
     def run(self, context: PipelineContext) -> PipelineContext:

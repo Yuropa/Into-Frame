@@ -2714,6 +2714,27 @@ stages:
   # Plan-named far structures (a bridge, a building block) the detection path left
   # in the backdrop, as placeholder geometry at the plan's bearing and distance,
   # coloured from their own pixels (pipeline/structures/structure_placeholders.py).
+  # Material Director (pipeline/material_director/): before anything invented is textured, one
+  # agent call decides what each invented surface is made of. It is shown the photograph with
+  # the things extracted from it boxed and numbered, and the list of surfaces the later stages
+  # will invent (today the urban dressing's stone, paving, roofing, facades and metalwork). Per
+  # surface: `share` -- the photograph shows this same material on a named thing, so the
+  # surface is made from that patch of the photograph (used as it is when large enough, laid
+  # out to a full repeat from scattered copies when smaller, its colour only when it is a few
+  # pixels); or `transfer` -- nothing in the photograph is that material, so the generated
+  # texture is repainted from the agent's words for the material and held to the colour of a
+  # clean reference crop of the photograph; with no clean crop it is held to the picture's
+  # measured tones as before. (Showing the crop to the model as an image, FLUX.1-Redux, is
+  # Urban Riverbank's reference_scale and is off: it painted the crop's contents into textures.)
+  # The agent may find no valid source at all. Cached in cache/material_director/ by
+  # (photograph, surfaces, things, model); no call when the scene invents no surface.
+  # Without a key or past the cap there is no plan and the surfaces are made as before.
+  - name: Material Director
+    stage: MaterialDirectorStage
+    enabled: true
+    model: anthropic:claude-sonnet-5-5
+    max_usd_per_run: 0.5
+
   - name: Structure Placeholders
     stage: StructurePlaceholdersStage
     enabled: true
@@ -2732,6 +2753,7 @@ stages:
     stage: UrbanRiverbankStage
     enabled: true
     generate_textures: true      # FLUX.1-dev + seamless LoRA stone, paving and zinc (cache/urban-materials); false: drawn
+    reference_scale: 0.0         # > 0: the Material Director's reference crop is also shown to the repaint as an image (FLUX.1-Redux tokens at this scale); off: it leaked the crop's contents into textures
     lower_quay_m: 14.0
     upper_rise_m: 5.5            # without a bridge deck to set the street level
 

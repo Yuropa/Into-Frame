@@ -35,6 +35,7 @@ from pipeline.scene_plan.scene_plan import ScenePlanStage
 from pipeline.species.species_assets import SpeciesAssetsStage
 from pipeline.structures.structure_placeholders import StructurePlaceholdersStage
 from pipeline.urban.urban_riverbank import UrbanRiverbankStage
+from pipeline.material_director.material_director import MaterialDirectorStage
 from pipeline.lighting.exposure_fit import ExposureFitStage
 from pipeline.scene_edits.scene_edits import SceneEditsStage
 from pipeline.inventory_review.inventory_review import InventoryReviewStage
@@ -361,6 +362,7 @@ STAGE_REGISTRY: dict[str, type[PipelineStage]] = {
     "SpeciesAssetsStage": SpeciesAssetsStage,
     "StructurePlaceholdersStage": StructurePlaceholdersStage,
     "UrbanRiverbankStage": UrbanRiverbankStage,
+    "MaterialDirectorStage": MaterialDirectorStage,
     "ExposureFitStage": ExposureFitStage,
     "SceneEditsStage": SceneEditsStage,
     "InventoryReviewStage": InventoryReviewStage,

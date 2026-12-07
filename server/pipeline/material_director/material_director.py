@@ -1,0 +1,249 @@
+"""Material Director stage: decides, before anything invented is textured, what each
+invented surface is made of (director.py), and works the decision out against the
+photograph (share.py): which patch, at what scale, usable directly, grown, or only as a
+reference.
+
+Input   ContextKey.INPUT, OBJECT_COUNT, metadata_<i>, SCENE_PLAN, DEPTH (optional)
+Output  "material_plan": {"schema_version", "surfaces": {<surface id>: {
+            "decision": "share" | "transfer", "how": "direct" | "grown" | "reference" | "photo",
+            "source", "source_name", "patch_box", "reference_box", "tone_box", "m_per_px", "material", "why", "note"}},
+          "summary", "model", "usage"}
+        and, beside it in the stage's folder, decisions.json, the boxed photograph and the patches.
+
+Consumers read the plan with `plan_for(context)` and a surface's entry with `entry(plan, id)`;
+with no plan (no key, the stage off) they do what they did before. Today's consumer is Urban
+Riverbank (pipeline/urban/materials.py: its stone, paving, roofing and facades). A stage that
+invents surfaces lists them through SURFACE_PROVIDERS.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Callable, Optional
+
+import numpy as np
+from PIL import Image
+
+from pipeline.material_director import share
+from pipeline.material_director.director import SCHEMA_VERSION, MaterialDirector
+from pipeline.pipeline_context import ContextKey, PipelineContext
+from pipeline.pipeline_stage import PipelineStage, PipelineStageConfiguration
+
+_ROOT = Path(__file__).resolve().parents[3]
+PLAN_KEY = "material_plan"
+# Photographed things that are no material source.
+MIN_REFERENCE_PX = 64            # short side of a reference crop the image model can read a surface from
+MAX_REFERENCE_ASPECT = 4.0
+NOT_SOURCES = frozenset({"sky", "cloud", "lake", "ocean", "sea", "river", "water", "person", "animal", "bird",
+                         "indeterminate", "sun", "moon"})
+
+
+def _urban_surfaces(context: PipelineContext) -> list[dict]:
+    """The urban dressing's surfaces, when the scene plan calls for the dressing."""
+    try:
+        from pipeline.urban import materials as mat
+        from pipeline.urban.urban_riverbank import plan_triggers
+        plan_obj = context.input_object(ContextKey.SCENE_PLAN) or {}
+        plan = plan_obj.get("plan", plan_obj) if isinstance(plan_obj, dict) else {}
+        on = str((plan.get("camera") or {}).get("on_structure") or "").lower()
+        if not plan or not (plan_triggers(plan)[0] or any(w in on for w in ("building", "roof", "balcony", "bridge"))):
+            return []
+        return [dict(s, maker="Urban Riverbank") for s in mat.SURFACES]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+# Each returns [{"id", "what", "tile_m"}] for the surfaces its stage will invent in this scene.
+SURFACE_PROVIDERS: list[Callable[[PipelineContext], list[dict]]] = [_urban_surfaces]
+
+
+def plan_for(context: PipelineContext) -> Optional[dict]:
+    """The material plan a consumer stage reads, or None."""
+    try:
+        rec = context.input_object(PLAN_KEY)
+    except Exception:  # noqa: BLE001
+        rec = None
+    return rec if isinstance(rec, dict) and rec.get("surfaces") else None
+
+
+def entry(plan: Optional[dict], surface: str) -> Optional[dict]:
+    return (plan or {}).get("surfaces", {}).get(surface) if plan else None
+
+
+def photo_sources(context: PipelineContext, max_sources: int = 40, min_px: int = 12) -> list[dict]:
+    """Things extracted from the photograph that can carry a material: [{idx, class, name, box (px)}]."""
+    count = int(context.input_object(ContextKey.OBJECT_COUNT) or 0)
+    rows = []
+    for i in range(count):
+        m = context.object(f"metadata_{i}")
+        if not isinstance(m, dict) or m.get("in_captured_fov") is False:
+            continue
+        box = m.get("photo_box")
+        cls = str(m.get("class") or "").lower()
+        if not box or len(box) != 4 or cls in NOT_SOURCES or not cls:
+            continue
+        if min(float(box[2]), float(box[3])) < min_px:
+            continue
+        rows.append({"idx": i, "class": cls, "name": str(m.get("name") or cls), "box": [float(v) for v in box]})
+    rows.sort(key=lambda r: -r["box"][2] * r["box"][3])
+    return sorted(rows[:max_sources], key=lambda r: r["idx"])
+
+
+def metres_per_pixel(context: PipelineContext, photo: Image.Image, box) -> Optional[float]:
+    """How much of the world one photograph pixel covers at the box (median range there), or None."""
+    try:
+        from util.captured_cone import captured_cone_from_context
+        depth = context.input_depth(ContextKey.DEPTH)
+        d = np.asarray(depth.depth, dtype=np.float64)
+        if d.ndim != 2:
+            return None
+        W, H = photo.size
+        sx, sy = d.shape[1] / W, d.shape[0] / H
+        x0, y0 = int(box[0] * W * sx), int(box[1] * H * sy)
+        x1, y1 = int((box[0] + box[2]) * W * sx) + 1, int((box[1] + box[3]) * H * sy) + 1
+        r = float(np.median(d[y0:y1, x0:x1]))
+        cone = captured_cone_from_context(context, 4096, 2048)
+        if cone is None or not np.isfinite(r) or r <= 0:
+            return None
+        return r * 2.0 * float(np.tan(np.radians(float(cone.hfov_deg)) / 2.0)) / W
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def resolve(decisions: list[dict], surfaces: list[dict], sources: list[dict], photo: Image.Image,
+            m_per_px: Callable[[list], Optional[float]] = lambda box: None) -> dict:
+    """The agent's decisions worked out against the photograph: {surface id: entry}. A share
+    whose patch cannot hold a texture becomes a transfer toward that patch, and says so."""
+    by_id = {s["id"]: s for s in surfaces}
+    names = {int(s["idx"]): s.get("name") for s in sources}
+    out = {}
+    for d in decisions:
+        s = by_id.get(d.get("surface"))
+        if s is None:
+            continue
+        e = {"decision": d["decision"], "how": None, "source": d.get("source"),
+             "source_name": names.get(d.get("source")) if d.get("source") is not None else None,
+             "patch_box": d.get("patch_box"), "reference_box": d.get("reference_box"), "m_per_px": None,
+             "material": d.get("material") or s["what"], "why": d.get("why") or "", "agent_decision": d["decision"]}
+        if d.get("note"):
+            e["note"] = d["note"]
+        if d["decision"] == "share":
+            patch = share.crop_box(photo, d.get("patch_box"))
+            mpp = m_per_px(d["patch_box"]) if d.get("patch_box") else None
+            how, why = share.classify(patch, mpp, float(s.get("tile_m") or 3.0))
+            e["m_per_px"] = round(float(mpp), 5) if mpp else None
+            if how == "none":
+                # Too little of the material to be a texture; its colour is still the material's own.
+                e.update({"decision": "transfer", "how": "reference", "reference_box": d.get("patch_box"), "patch_box": None,
+                          "tone_box": d.get("patch_box"),
+                          "note": f"shared material, but {why}: restyled toward that patch instead"})
+            else:
+                e.update({"how": how, "note": why})
+        if e["decision"] == "transfer" and e.get("reference_box"):
+            # A reference is shown to the image model as a picture: a thin strip or a few pixels
+            # shows it no surface, only whatever stands along the strip.
+            ref = share.crop_box(photo, e["reference_box"])
+            if ref is None or min(ref.size) < MIN_REFERENCE_PX or max(ref.size) > MAX_REFERENCE_ASPECT * min(ref.size):
+                size = f"{ref.width}x{ref.height} px" if ref is not None else "empty"
+                e["note"] = ((e.get("note") + "; ") if e.get("note") else "") + \
+                    f"the reference is {size}, too thin or small to show a surface: the photograph as a whole is the reference"
+                e["reference_box"] = None
+                e["how"] = None
+        if e["decision"] == "transfer" and e["how"] is None:
+            e["how"] = "reference" if e.get("reference_box") else "photo"
+        out[d["surface"]] = e
+    # A surface the agent left out keeps what its stage did before; it is listed so that shows.
+    for sid in by_id:
+        out.setdefault(sid, {"decision": "transfer", "how": "photo", "source": None, "source_name": None, "patch_box": None,
+                             "reference_box": None, "m_per_px": None, "material": by_id[sid]["what"],
+                             "why": "", "agent_decision": None, "note": "no decision from the agent"})
+    return out
+
+
+class MaterialDirectorConfiguration(PipelineStageConfiguration):
+    def __init__(self, model: str = "anthropic:claude-sonnet-5-5", cache_dir: str | None = None, refresh: bool = False,
+                 no_api: bool = False, max_usd_per_run: float = 0.5, timeout_s: float = 600.0, retries: int = 1,
+                 max_tokens: int = 4000, base_url: str | None = None, key_service: str = "anthropic",
+                 key_user: str = "3dcodeverse", max_sources: int = 40, **kwargs):
+        super().__init__(**kwargs)
+        self.model = str(model)
+        self.cache_dir = Path(cache_dir) if cache_dir else _ROOT / "cache" / "material_director"
+        self.refresh = bool(refresh)
+        self.no_api = bool(no_api)
+        self.max_usd_per_run = float(max_usd_per_run)
+        self.timeout_s = float(timeout_s)
+        self.retries = int(retries)
+        self.max_tokens = int(max_tokens)
+        self.base_url = base_url
+        self.key_service, self.key_user = key_service, key_user
+        self.max_sources = int(max_sources)
+
+
+class MaterialDirectorStage(PipelineStage):
+    @classmethod
+    def config_class(cls):
+        return MaterialDirectorConfiguration
+
+    def has_expected_output(self, context: PipelineContext) -> bool:
+        rec = context.object(PLAN_KEY)
+        return isinstance(rec, dict) and rec.get("schema_version") == SCHEMA_VERSION
+
+    def model_names(self) -> list[str]:
+        # the image-reference model its decisions are carried out with (pipeline/material_director/transfer.py)
+        from pipeline.material_director.transfer import MODEL_NAMES
+        return list(MODEL_NAMES)
+
+    def run(self, context: PipelineContext) -> PipelineContext:
+        try:
+            return self._run(context)
+        except Exception as exc:  # noqa: BLE001 -- no plan is a working state: every consumer does what it did before
+            import traceback
+            self.log_warning(f"Material Director failed, no material plan: {type(exc).__name__}: {exc}\n{traceback.format_exc()}")
+            context.add_object(PLAN_KEY, {"schema_version": SCHEMA_VERSION, "surfaces": {}, "summary": "",
+                                          "note": f"error: {type(exc).__name__}: {exc}"})
+            return context
+
+    def _run(self, context: PipelineContext) -> PipelineContext:
+        cfg: MaterialDirectorConfiguration = self.config
+        empty = {"schema_version": SCHEMA_VERSION, "surfaces": {}, "summary": ""}
+        surfaces = [s for provider in SURFACE_PROVIDERS for s in provider(context)]
+        photo = context.input_image(ContextKey.INPUT)
+        if not surfaces or photo is None:
+            self.log_info("Material Director: nothing in this scene is invented with a texture of its own; no decisions needed")
+            context.add_object(PLAN_KEY, {**empty, "note": "no invented surfaces"})
+            return context
+        pil = (photo.image if hasattr(photo, "image") else photo).convert("RGB")
+        from pipeline.scene_plan.scene_plan import photo_sha256
+        sources = photo_sources(context, cfg.max_sources)
+        plan_words = ""
+        try:
+            plan_obj = context.input_object(ContextKey.SCENE_PLAN) or {}
+            place = (plan_obj.get("plan", plan_obj) or {}).get("place") or {}
+            plan_words = str(place.get("name") or place.get("kind") or "")[:160] if isinstance(place, dict) else ""
+        except Exception:  # noqa: BLE001
+            pass
+        director = MaterialDirector(cfg.model, cfg.cache_dir, cfg.max_usd_per_run, cfg.no_api, cfg.refresh, cfg.timeout_s,
+                                    cfg.retries, cfg.max_tokens, cfg.base_url, cfg.key_service, cfg.key_user,
+                                    log=self.log_info, warn=self.log_warning, name=self.name)
+        record = director.decide(pil, photo_sha256(pil), surfaces, sources, plan_words, out_dir=self.output)
+        if record is None:
+            context.add_object(PLAN_KEY, {**empty, "note": "no agent decision (call refused or failed)"})
+            return context
+        resolved = resolve(record.get("decisions") or [], surfaces, sources, pil,
+                           lambda box: metres_per_pixel(context, pil, box))
+        plan = {"schema_version": SCHEMA_VERSION, "surfaces": resolved, "summary": record.get("summary", ""),
+                "model": record.get("model"), "usage": record.get("usage"), "source": record.get("source")}
+        for sid, e in resolved.items():
+            src = f" from {e['source_name']!r}" if e.get("source_name") else ""
+            self.log_info(f"  {sid}: {e['decision']} ({e['how']}){src} -- {e.get('note') or e.get('why')}")
+        if self.output is not None:
+            (self.output / "decisions.json").write_text(json.dumps(plan, indent=1))
+            for sid, e in resolved.items():
+                crop = share.crop_box(pil, e.get("patch_box") or e.get("reference_box"))
+                if crop is not None:
+                    crop.save(self.output / f"patch_{sid}.png")
+        n_share = sum(1 for e in resolved.values() if e["decision"] == "share")
+        self.log_info(f"Material Director: {n_share} surface(s) share a photographed material, "
+                      f"{len(resolved) - n_share} are restyled toward the photograph")
+        context.add_object(PLAN_KEY, plan)
+        return context
