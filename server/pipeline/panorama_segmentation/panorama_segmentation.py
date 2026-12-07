@@ -765,11 +765,38 @@ class PanoramaRegionStage(PipelineStage):
             if cfg.water_reference_type_map else None
         )
         if water_reference is not None:
+            before_check = resolved_type_idx_map
             resolved_type_idx_map, rejected = _reject_unreferenced_water(
                 resolved_type_idx_map,
                 seg.runnerup_type_idx_map,
                 water_reference.depth.astype(resolved_type_idx_map.dtype),
             )
+            # The check is against phantom water in the generated surround. Water inside the
+            # photographed frame, in a scene whose plan reads water there, is the photograph's
+            # own: a lagoon carrying a building's reflection was missed by the first pass and
+            # then struck out of this one, and the pond was built as a dirt path.
+            try:
+                plan = context.input_object(ContextKey.SCENE_PLAN)
+                body = (plan.get("plan") if isinstance(plan.get("plan"), dict) else plan) if isinstance(plan, dict) else {}
+                water_kind = str((body.get("water") or {}).get("kind") or "none").lower()
+                photo_in = context.input_image(ContextKey.INPUT)
+                intr_in = context.input_intrinsics(ContextKey.INTRINSICS)
+                if water_kind not in ("none", "") and rejected.any() and photo_in is not None and intr_in is not None:
+                    from util.captured_cone import CapturedCone, PANORAMA_PITCH_KEY
+                    H_c, W_c = rejected.shape
+                    cone_c = CapturedCone.from_fov(placement_fov_deg(intr_in.fov), W_c, H_c, photo_in.rgb().width, photo_in.rgb().height,
+                                                   pitch_deg=float(context.input_object(PANORAMA_PITCH_KEY) or 0.0))
+                    (u0, u1), (v0, v1) = cone_c.u_range, cone_c.v_range
+                    inside = np.zeros((H_c, W_c), dtype=bool)
+                    inside[int(max(0, v0)):int(min(H_c, v1)), int(max(0, u0)):int(min(W_c, u1))] = True
+                    back = rejected & inside
+                    if back.any():
+                        resolved_type_idx_map = np.where(back, before_check, resolved_type_idx_map)
+                        rejected = rejected & ~back
+                        self.log_info(f"  Kept {back.sum() / back.size * 100:.2f}% of panorama as water inside the photographed "
+                                      f"frame (the scene plan reads {water_kind} there) though the first pass did not")
+            except Exception as exc:  # noqa: BLE001
+                self.log_warning(f"  water kept-in-frame check skipped ({type(exc).__name__}: {exc})")
             n_rejected = int(rejected.sum())
             if n_rejected > 0:
                 self.log_info(

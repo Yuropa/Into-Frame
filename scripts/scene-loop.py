@@ -359,7 +359,10 @@ def main() -> int:
         stage = a.stage
         # A stand-in the review wants as a real model (a row of buildings): the stage that
         # built the stand-in builds the models, and Graph Build is downstream of it.
-        remodel = [x["key"] for x in new if x.get("kind") == "fix" and str((x.get("entry") or {}).get("issue")) == "needs_model"]
+        # Only a row (the review boxed its buildings): one thing's model comes from the object
+        # path, which has run for it already, and a rebuild from here would change nothing.
+        remodel = [x["key"] for x in new if x.get("kind") == "fix" and str((x.get("entry") or {}).get("issue")) == "needs_model"
+                   and len((x.get("entry") or {}).get("parts") or []) >= 2]
         if stage == "auto":
             stage = "Inventory Review" if to_model else ("Structure Placeholders" if remodel else ("Graph Build" if new else None))
         it["remodel"] = remodel

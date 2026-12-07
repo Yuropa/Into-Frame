@@ -118,7 +118,7 @@ Categories: """ + ", ".join(CATEGORIES) + "."
 class InventoryReviewConfiguration(PipelineStageConfiguration):
     def __init__(self, model: str = "anthropic:claude-sonnet-5-5", cache_dir: str | None = None,
                  refresh: bool = False, no_api: bool = False, max_usd_per_run: float = 1.0, timeout_s: float = 600.0,
-                 retries: int = 1, max_tokens: int = 8000, base_url: str | None = None, key_service: str = "anthropic",
+                 retries: int = 1, max_tokens: int = 16000, base_url: str | None = None, key_service: str = "anthropic",
                  key_user: str = "3dcodeverse", min_box_px: int = 10, max_boxes: int = 80, apply: bool = True,
                  required: bool = False, recover_missing: bool = True, recover_classes: list[str] | None = None,
                  recover_min_px: int = 12, photo_detect_sr_factor: float = 2.0, graph_todo: bool = True,
@@ -230,6 +230,13 @@ def plan_text(plan: Optional[ScenePlan]) -> str:
     return "\n".join(out) or "(plan lists no objects)"
 
 
+def _cut_off(reply, max_tokens: int, n_rows: int) -> bool:
+    """The reply ran into the token limit, or decided under half the boxes it was shown."""
+    data = reply.data if isinstance(getattr(reply, "data", None), dict) else {}
+    decided = len(data.get("decisions") or [])
+    return int(getattr(reply, "output_tokens", 0) or 0) >= int(max_tokens) - 8 or (n_rows >= 4 and decided < 0.5 * n_rows)
+
+
 def review_key(photo_sha: str, rows: list[tuple[int, dict]], model: str) -> str:
     h = hashlib.sha256()
     h.update(f"{photo_sha}:v{SCHEMA_VERSION}:{model}:".encode())
@@ -286,6 +293,8 @@ class InventoryReviewStage(PipelineStage):
         if cache_file.is_file() and not cfg.refresh:
             try:
                 record = json.loads(cache_file.read_text())
+                if len(rows) >= 4 and len(record.get("decisions") or []) < 0.5 * len(rows):
+                    raise ValueError(f"cached review decides {len(record.get('decisions') or [])} of {len(rows)} boxes: cut off")
                 record["source"] = "cache"
                 self.log_info(f"Inventory Review: cached review {cache_file.name} (no call)")
             except ValueError:
@@ -354,6 +363,18 @@ class InventoryReviewStage(PipelineStage):
             self.log_info(f"Inventory Review: {len(rows)} boxes to {cfg.model} (cache miss {cache_file.name[:12]})")
             reply: ModelReply = model.read_photo(annotated, SYSTEM, user, TOOL_NAME, REVIEW_SCHEMA, cfg.max_tokens,
                                                  extra_images=[pil], purpose="Record the inventory review.")
+            # An answer cut off at the token limit parses as an empty review: no decisions,
+            # nothing missing, and the scene was then built as if every box had been kept (a
+            # rotunda's fragments erased, the rotunda never recovered). Ask once more with room.
+            if _cut_off(reply, cfg.max_tokens, len(rows)):
+                self.log_warning(f"Inventory Review: the answer was cut off at {reply.output_tokens} tokens with "
+                                 f"{len((reply.data or {}).get('decisions') or [])} of {len(rows)} decisions; asking again with more room")
+                self.ledger.record(self.name, reply, cache_file.name, "cut off")
+                more = max(cfg.max_tokens + 2000, min(2 * cfg.max_tokens, 20000))   # a plain (unstreamed) call's ceiling
+                reply = model.read_photo(annotated, SYSTEM, user, TOOL_NAME, REVIEW_SCHEMA, more,
+                                         extra_images=[pil], purpose="Record the inventory review.")
+                if _cut_off(reply, more, len(rows)):
+                    raise RuntimeError(f"answer cut off again at {reply.output_tokens} tokens")
         except (NoApiError, SpendCapError) as exc:
             if cfg.required:
                 raise

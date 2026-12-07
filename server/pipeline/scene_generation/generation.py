@@ -225,7 +225,8 @@ class SceneGenerationConfiguration(PipelineStageConfiguration):
         # onto the water mesh is dropped (see ground_y_at / dropped_in_water).
         self.water_allowed_classes = frozenset(
             water_allowed_classes if water_allowed_classes is not None
-            else ["boat", "animal", "person", "rock", "bird"]
+            # ... and what is built in water: a fountain in a lagoon was dropped as if it were a shrub
+            else ["boat", "ship", "animal", "person", "rock", "bird", "fountain", "buoy", "pier", "dock", "jetty"]
         )
         # Classes that float: a painted instance whose snap lands on ground is
         # dropped (Paris: boats standing on the quay 5-11 m from the river), and
@@ -1074,6 +1075,11 @@ class SceneGenerationStage(PipelineStage):
         if far_field.get("radius_max"):
             far_clip = max(far_clip, float(far_field["radius_max"]) * 1.3)
         scene.far_clip_plane = max(50.0, min(far_clip, 2000.0))
+        try:
+            from util.captured_cone import PANORAMA_PITCH_KEY
+            scene.capture_pitch_deg = float(context.input_object(PANORAMA_PITCH_KEY) or 0.0)
+        except Exception:  # noqa: BLE001
+            scene.capture_pitch_deg = 0.0
 
         if panorama is not None:
             scene.skybox = panorama_key
@@ -2156,6 +2162,23 @@ class SceneGenerationStage(PipelineStage):
                 # below. The gates exist to catch a RECONSTRUCTION that turned out to
                 # describe something other than its detection, which is a question a
                 # card cannot fail -- so it is not asked.
+                # A named landmark's own reconstruction is fitted to its photographed box: taller
+                # and narrower (or the reverse) by up to a quarter, as a row's houses are
+                # (structures/rows.fit_model). What hides its foot in the photograph (trees
+                # before a rotunda) gives the generator a squat building, and scaled to its
+                # height alone it came out a third too wide, past the size gate, and stood as a
+                # flat billboard. Not for a long body: its width in the picture depends on its yaw.
+                stretch_u = stretch_v = 1.0
+                if use_mesh and not using_card and landmark_ground_y is not None and width > 1e-6 and height > 1e-6:
+                    _ext = category_mesh.mesh.bounds[1] - category_mesh.mesh.bounds[0]
+                    _hor, _low = float(max(_ext[0], _ext[2])), float(min(_ext[0], _ext[2]))
+                    if float(_ext[1]) > 1e-6 and _low > 1e-6 and _hor / _low < _MIN_MESH_ELONGATION_FOR_END_ON:
+                        squat = (_hor / float(_ext[1])) / (float(width) / float(height))
+                        stretch_v = float(np.clip(np.sqrt(squat), 0.8, 1.25))
+                        stretch_u = float(np.clip(1.0 / np.sqrt(squat), 0.8, 1.25))
+                        if abs(stretch_v - 1.0) > 0.02:
+                            self.log_info(f"  landmark {idx} ({cls}): its model is {_hor / float(_ext[1]):.2f}:1 against "
+                                          f"{float(width) / float(height):.2f}:1 photographed; x{stretch_v:.2f} taller, x{stretch_u:.2f} wider")
                 if use_mesh and not using_card:
                     # Does this mesh actually describe this instance's detection, and
                     # what does it render at if so? Both questions are answered before
@@ -2165,7 +2188,7 @@ class SceneGenerationStage(PipelineStage):
                     # an unbounded 1/extent_y can.
                     mesh_extents = category_mesh.mesh.bounds[1] - category_mesh.mesh.bounds[0]
                     mesh_scale, mesh_rejection, mesh_gate = mesh_instance_scale(
-                        mesh_extents, width, height,
+                        mesh_extents * np.array([stretch_u, stretch_v, stretch_u]), width, height,
                         min_height_fraction=self.config.min_mesh_height_fraction,
                         by_length=cls in ("boat", "ship", "car", "truck", "bus") or mesh_key in kind_length_m,
                         # A landmark moved out along its ray is meant to be big.
@@ -2277,7 +2300,8 @@ class SceneGenerationStage(PipelineStage):
                             tall = mesh_scale * float(mesh_extents[1])
                             if tall > cap:
                                 mesh_scale *= cap / tall
-                        scale_x = scale_y = scale_z = mesh_scale
+                        scale_x = scale_z = mesh_scale * stretch_u
+                        scale_y = mesh_scale * stretch_v
                     mesh_min_y = float(category_mesh.mesh.bounds[0][1]) * scale_y
                     mesh_place_y = terrain_y - mesh_min_y if terrain_y is not None else position[1]
                     if landmark_rows is not None:

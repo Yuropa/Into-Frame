@@ -78,6 +78,9 @@ class StructurePlaceholdersConfiguration(PipelineStageConfiguration):
         # (_photo_block_mesh) when at least this much of its camera-facing surface is in frame.
         project_photo: bool = True,
         project_photo_min_fraction: float = 0.25,
+        # A block whose building Inventory Review boxed in the photograph is cut to the
+        # building's outline (box-prompted SAM2), so it does not carry the sky round it.
+        cut_to_silhouette: bool = True,
         # A plan landmark that names a row of buildings (pipeline/structures/rows.py) is read
         # off the photograph's depth and built house by house, each one its silhouette
         # pushed back and carrying the photograph; what stands behind the row and is not
@@ -105,6 +108,7 @@ class StructurePlaceholdersConfiguration(PipelineStageConfiguration):
         self.pier_spacing_m = float(pier_spacing_m)
         self.project_photo = bool(project_photo)
         self.project_photo_min_fraction = float(project_photo_min_fraction)
+        self.cut_to_silhouette = bool(cut_to_silhouette)
         self.rows = bool(rows)
         self.row_depth_m = float(row_depth_m)
         self.row_models = str(row_models)
@@ -154,14 +158,23 @@ def _flat_colour_mesh(parts: list[tuple[np.ndarray, np.ndarray]], rgb: tuple[int
 
 def _photo_block_mesh(centre: np.ndarray, u: np.ndarray, half_u: float, half_y: float, half_w: float,
                       photo: PILImage.Image, hfov_deg: float, vfov_deg: float, pitch_deg: float, cam_y: float,
-                      rgb: tuple[int, int, int], n: int = 12) -> tuple[trimesh.Trimesh, float]:
+                      rgb: tuple[int, int, int], n: int = 12,
+                      alpha: Optional[np.ndarray] = None) -> tuple[trimesh.Trimesh, float]:
     """A block (as _oriented_box) that carries the photograph: every face turned towards
     the camera is a grid whose UVs are its vertices' projections into the photograph, so
     from the camera the block shows exactly the pixels of the building it stands in for
     (its windows, roofline and paint) and keeps them, with parallax, as the viewer moves.
     Faces turned away, and whatever projects outside the frame, take the flat colour (a
     band under the photograph in the texture). Camera at x = z = 0, y = cam_y, looking
-    along +z, pitched down pitch_deg. Returns (mesh, fraction of its vertices in frame)."""
+    along +z, pitched down pitch_deg. Returns (mesh, fraction of its vertices in frame).
+
+    alpha (H x W bool, the photograph's pixels that are the building): the block is then cut
+    to that outline. The texture carries it as a cut-out, cells that show none of it are
+    left open, and so are the faces that would be flat colour: what stands is the
+    photographed building against whatever is behind it, not its box with the photograph's
+    sky in the corners (a rotunda stood in a blue rectangle)."""
+    if alpha is not None:
+        n = max(n, 40)
     w = np.array([-u[2], 0.0, u[0]])
     up = np.array([0.0, 1.0, 0.0])
     pad = 0.08
@@ -169,6 +182,10 @@ def _photo_block_mesh(centre: np.ndarray, u: np.ndarray, half_u: float, half_y: 
     band = max(4, int(round(H * pad)))
     tex = PILImage.new("RGB", (W, H + band), tuple(int(c) for c in rgb))
     tex.paste(photo.convert("RGB"), (0, 0))
+    if alpha is not None:
+        a = np.full((H + band, W), 255, dtype=np.uint8)
+        a[:H] = np.where(np.asarray(alpha, dtype=bool), 255, 0)
+        tex.putalpha(PILImage.fromarray(a, mode="L"))
     scale_v = H / float(H + band)
     flat_uv = np.array([0.5, 1.0 - (H + band / 2.0) / float(H + band)])
     pr = math.radians(pitch_deg)
@@ -207,6 +224,15 @@ def _photo_block_mesh(centre: np.ndarray, u: np.ndarray, half_u: float, half_y: 
                     # the backdrop that already carries the rest of the building.
                     if facing and not cell_ok[i, j]:
                         continue
+                    if alpha is not None:
+                        if not cell_ok[i, j]:
+                            continue
+                        cu = np.array([pu[i, j], pu[i + 1, j], pu[i + 1, j + 1], pu[i, j + 1]]) * (W - 1)
+                        cv = np.array([pv[i, j], pv[i + 1, j], pv[i + 1, j + 1], pv[i, j + 1]]) * (H - 1)
+                        x0, x1 = int(np.floor(cu.min())), int(np.ceil(cu.max()))
+                        y0, y1 = int(np.floor(cv.min())), int(np.ceil(cv.max()))
+                        if not alpha[max(0, y0):y1 + 1, max(0, x0):x1 + 1].any():
+                            continue
                     idx = [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)]
                     k0 = len(verts)
                     for (ii, jj) in idx:
@@ -217,9 +243,17 @@ def _photo_block_mesh(centre: np.ndarray, u: np.ndarray, half_u: float, half_y: 
             if facing:
                 seen += int(cell_ok.sum())
                 total += n * n
+    if alpha is not None and not faces:
+        # the outline does not fall on this block at all: the plain block, not nothing
+        return _photo_block_mesh(centre, u, half_u, half_y, half_w, photo, hfov_deg, vfov_deg, pitch_deg, cam_y, rgb)
     tm = trimesh.Trimesh(np.asarray(verts), np.asarray(faces), process=False)
     tm.fix_normals()
-    tm.visual = trimesh.visual.texture.TextureVisuals(uv=np.asarray(uvs, dtype=np.float64), image=tex)
+    if alpha is not None:
+        material = trimesh.visual.material.PBRMaterial(baseColorTexture=tex, metallicFactor=0.0, roughnessFactor=1.0,
+                                                       alphaMode="MASK", alphaCutoff=0.5, doubleSided=True)
+        tm.visual = trimesh.visual.texture.TextureVisuals(uv=np.asarray(uvs, dtype=np.float64), material=material)
+    else:
+        tm.visual = trimesh.visual.texture.TextureVisuals(uv=np.asarray(uvs, dtype=np.float64), image=tex)
     return tm, (seen / total if total else 0.0)
 
 
@@ -437,6 +471,22 @@ class StructurePlaceholdersStage(PipelineStage):
         except Exception as exc:  # noqa: BLE001
             self.log_warning(f"Rows: houses not cut out ({type(exc).__name__}: {exc}); each is shown as its columns")
         return out
+
+    def _skyline_alpha(self, photo: PILImage.Image, box: list) -> Optional[np.ndarray]:
+        """The photograph's pixels a building boxed [x, y, w, h] (fractions) is seen over: in
+        each column its cut-out (box-prompted SAM2) reaches, everything from its roofline
+        down. So the sky above and beside it is cut away, and what stands before its foot
+        (trees, a bank) stays on the block as it did. None when it could not be cut out."""
+        W, H = photo.size
+        x, y, w, h = (float(v) for v in box)
+        got = self._house_masks(photo, [(0, 0, (x, y, x + w, y + h))])
+        m = got.get(0)
+        if m is None:
+            return None
+        cols = m.any(axis=0)
+        top = np.argmax(m, axis=0)
+        rows = np.arange(H)[:, None]
+        return (rows >= top[None, :]) & cols[None, :]
 
     def _row_model_request(self, context: PipelineContext, cfg, slug: str, read, W: int) -> tuple[str, list]:
         """(why this row's houses are to be real 3D models, the review's box for each house);
@@ -775,13 +825,21 @@ class StructurePlaceholdersStage(PipelineStage):
 
         # What Scene Generation already placed as a mesh, by class, bearing and name.
         placed: list[tuple[str, float, float, float, str, float]] = []
+        # ... and what it stood up as a picture that turns to face the viewer (its model was
+        # refused): a block built for the same thing takes its place.
+        flat: list[tuple] = []
         pano = context.input_panorama(ContextKey.PANORAMA)
         pano_h = float(pano.height) if pano is not None else 2048.0
         for obj in scene.objects:
-            if obj.source_index is None or not obj.mesh:
+            if obj.source_index is None:
                 continue
             m = context.input_object(f"metadata_{obj.source_index}") or {}
             lx, lz = terrain_local_xz(obj.position["x"], obj.position["z"], yaw, camera_x=camera_xz[0], camera_z=camera_xz[1])
+            if not obj.mesh:
+                flat.append((obj, str(m.get("class", "")).lower(), self._bearing_of_local(lx, lz),
+                             str(m.get("name") or m.get("phrase") or "").lower(),
+                             (float(m["box"][3]) * 180.0 / pano_h) if m.get("box") else 0.0))
+                continue
             placed.append((str(m.get("class", "")).lower(), self._bearing_of_local(lx, lz), float(math.hypot(lx, lz)),
                            float(m.get("world_height") or 0.0), str(m.get("name") or m.get("phrase") or "").lower(),
                            # its height in the picture, degrees (the detection box on the 2:1 panorama)
@@ -855,6 +913,7 @@ class StructurePlaceholdersStage(PipelineStage):
                 colour_note = "not measured (" + colour_note + "); neutral grey"
             parts: list[tuple[np.ndarray, np.ndarray]] = []
             photo_block = None
+            cut_out = False
             if category == "tree":
                 # The plan's named tree (Rainier's lone fir at the left edge) as an
                 # instance of the species layer's conifer, scaled to the plan height,
@@ -987,6 +1046,25 @@ class StructurePlaceholdersStage(PipelineStage):
                         lx, lz = d * math.sin(az), d * math.cos(az)
                         gy2 = ground_y(lx, lz)
                         gy = gy2 if gy2 is not None else gy
+                silhouette = None
+                if cfg.project_photo and cfg.cut_to_silhouette and photo is not None and hfov > 0.0:
+                    # The outline it is cut to: the review's box when that is this thing (it set the
+                    # block's bearing above), else the box of its own detection, when that lies
+                    # within the block as seen from the camera.
+                    cut_box = None
+                    half_ang = math.degrees(math.atan2(w / 2.0, d))
+                    if rbox is not None and abs(math.degrees(az) - (rbox[0] + rbox[2] / 2.0 - 0.5) * hfov) <= half_ang:
+                        cut_box = rbox
+                    else:
+                        det = self._detection_box(context, photo, category, str(lm.get("phrase") or name), bearing, hfov)
+                        if det is not None:
+                            bx, by, bw, bh = det[1]
+                            # ... and is the thing, not a fragment of it: at least half the block's width
+                            if (abs(((bx + bw / 2.0) / photo.width - 0.5) * hfov - bearing) <= half_ang
+                                    and bw / photo.width * hfov >= half_ang):
+                                cut_box = [bx / photo.width, by / photo.height, bw / photo.width, bh / photo.height]
+                    if cut_box is not None:
+                        silhouette = self._skyline_alpha(photo, cut_box)
                 u = np.array([math.cos(az), 0.0, -math.sin(az)])  # facing the camera
                 centre = np.array([lx, gy + h / 2.0, lz])
                 parts.append(_oriented_box(centre, u, w / 2.0, h / 2.0, max(8.0, w * 0.4)))
@@ -999,10 +1077,13 @@ class StructurePlaceholdersStage(PipelineStage):
                         if cone is not None:
                             photo_tm, in_frame = _photo_block_mesh(centre, u, w / 2.0, h / 2.0, max(8.0, w * 0.4), photo,
                                                                    float(cone.hfov_deg), float(cone.vfov_deg), float(cone.pitch_deg),
-                                                                   float(cam[1]), colour)
+                                                                   float(cam[1]), colour, alpha=silhouette)
                             if in_frame >= cfg.project_photo_min_fraction:
                                 photo_block = photo_tm
                                 note += f", carrying the photograph ({in_frame:.0%} of its camera-facing surface is in frame)"
+                                if silhouette is not None and getattr(photo_tm.visual.material, "alphaMode", None) == "MASK":
+                                    cut_out = True
+                                    note += ", cut to its outline in the photograph"
                     except Exception as exc:
                         self.log_warning(f"  '{name}': photograph not projected ({type(exc).__name__}: {exc})")
             tm = photo_block if photo_block is not None else _flat_colour_mesh(parts, colour)
@@ -1011,7 +1092,17 @@ class StructurePlaceholdersStage(PipelineStage):
             obj = Object3D.mesh(key, 0.0, 0.0, 0.0)
             obj.name = name
             obj.rotation = vec3(0.0, yaw, 0.0)
+            if cut_out:
+                obj.unlit = True                  # the photograph's own pixels, lit already
             scene.add_object(obj)
+            # The same thing standing as a turning picture is taken down: the block is it now.
+            gone = [] if photo_block is None else [fl for fl in flat if (fl[1] == category or bool(name_words & _name_words(fl[3])))
+                    and self._dbearing(fl[2], bearing) <= tol and (fl[4] <= 0.0 or fl[4] >= 0.25 * ang)]
+            for fl in gone:
+                if fl[0] in scene.objects:
+                    scene.objects.remove(fl[0])
+                    flat.remove(fl)
+                    note += f"; billboard of detection {fl[0].source_index} taken down"
             self.log_info(f"  '{name}' ({category}, {lm.get('evidence')}): {note}; bearing {bearing:.0f}, "
                           f"{d:.0f} m" + (f" (plan {distance:.0f} m, scaled x{f:.2f})" if f < 0.999 else "")
                           + f"; colour {colour} from {colour_note}")

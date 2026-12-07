@@ -179,7 +179,7 @@ class PanoramaStage(PipelineStage):
             panorama, cubemap = pano.panorama, pano.cubemap
             pitch = 0.0
             if self.config.level_horizon and intrinsics is not None:
-                measured = self._measure_pitch(input_image.rgb(), intrinsics)
+                measured = self._measure_pitch(input_image.rgb(), intrinsics, context.input_object(ContextKey.SCENE_PLAN))
                 if measured is not None and abs(measured) >= self.config.level_horizon_min_deg:
                     from util.equirect_rotate import rotate_equirect_pitch
                     from util.panorama_utils import Panorama
@@ -194,10 +194,10 @@ class PanoramaStage(PipelineStage):
                     cubemap = panorama.to_cubemap(face_w)
                     self.log_info(
                         f"Panorama levelled: the camera looked {'down' if pitch > 0 else 'up'} "
-                        f"{abs(pitch):.2f} deg (sea horizon), panorama rotated so the horizon is on its middle row"
+                        f"{abs(pitch):.2f} deg ({self._pitch_source}), panorama rotated so the horizon is on its middle row"
                     )
                 elif measured is not None:
-                    self.log_info(f"Camera pitch {measured:+.2f} deg from the sea horizon — under "
+                    self.log_info(f"Camera pitch {measured:+.2f} deg from the {self._pitch_source} — under "
                                   f"{self.config.level_horizon_min_deg:.1f} deg, panorama left as generated")
             if generator_type == PanoramaGeneratorType.WORLDGEN and intrinsics is not None:
                 panorama, cubemap, pitch = self._continue_picture(
@@ -261,9 +261,17 @@ class PanoramaStage(PipelineStage):
                       + (f", picture centred {new_pitch:.0f} deg below the horizon" if turn else ""))
         return best[1].panorama, best[1].cubemap, new_pitch
 
-    def _measure_pitch(self, photo, intrinsics) -> "float | None":
+    _pitch_source = "sea horizon"
+
+    def _measure_pitch(self, photo, intrinsics, plan=None) -> "float | None":
         """Camera pitch in degrees (positive looking down) from the sky/water
         boundary in the photograph, or None when the frame has no sea horizon.
+
+        Without a sea horizon, a pond or lake the Scene Plan reads as broad gives it too:
+        its far waterline lies only atan(eye height above the water / distance) under the
+        horizon, a degree or two. Left at zero, a camera tilted 5 degrees up to take in a
+        building read its lagoon's far shore 7 degrees down, so 110 m of water became a
+        24 m strip and the lawn a hillside.
 
         SegFormer (the same model Panorama Regions uses) labels the photo; in
         every column the bottom of the top sky run is checked for water right
@@ -305,17 +313,53 @@ class PanoramaStage(PipelineStage):
             if is_water[bottom:bottom + 4, c].any():
                 rows.append(bottom - 0.5)
         fraction = len(rows) / float(w)
-        if fraction < self.config.level_horizon_min_columns:
-            self.log_info(f"No sea horizon in the photograph ({fraction:.0%} of columns have water under sky) — panorama left as generated")
-            return None
-        row = float(np.median(rows))
         iw = float(getattr(intrinsics, "width", w) or w)
         ih = float(getattr(intrinsics, "height", h) or h)
         fy = float(intrinsics.fy) * h / ih
         py = float(getattr(intrinsics, "py", ih / 2.0) or ih / 2.0) * h / ih
+        self._pitch_source = "sea horizon"
+        if fraction < self.config.level_horizon_min_columns:
+            self.log_info(f"No sea horizon in the photograph ({fraction:.0%} of columns have water under sky)")
+            far = self._far_waterline_row(is_water, plan, fy)
+            if far is None:
+                self.log_info("No broad still water either — panorama left as generated")
+                return None
+            row, note = far
+            pitch = float(np.degrees(np.arctan2(py - row, fy)))
+            self._pitch_source = "far waterline of the plan's still water"
+            self.log_info(f"{note} -> horizon at row {row:.0f} of {h}, camera pitch {pitch:+.2f} deg")
+            return pitch
+        row = float(np.median(rows))
         pitch = float(np.degrees(np.arctan2(py - row, fy)))
         self.log_info(f"Sea horizon at row {row:.0f} of {h} in {fraction:.0%} of columns -> camera pitch {pitch:+.2f} deg")
         return pitch
+
+    def _far_waterline_row(self, is_water, plan, fy: float):
+        """(the horizon's row, a note) from the far shore of a pond or lake the Scene Plan
+        reads as at least 40 m across, or None. The far waterline is the top of the water
+        in the columns where it reaches highest (a tree or a bank hides it in the others)."""
+        import numpy as np
+        if not isinstance(plan, dict):
+            return None
+        body = plan.get("plan") if isinstance(plan.get("plan"), dict) else plan
+        water = body.get("water") if isinstance(body.get("water"), dict) else {}
+        kind = str(water.get("kind") or "").lower()
+        width = float(water.get("width_m") or 0.0)
+        if kind not in ("pond", "lake") or width < 40.0:
+            return None
+        h, w = is_water.shape
+        cols = is_water.any(axis=0)
+        if cols.mean() < 0.2 or is_water.mean() < 0.02:
+            return None
+        tops = np.argmax(is_water, axis=0)[cols].astype(np.float64)
+        far_row = float(np.percentile(tops, 10.0))
+        if (np.abs(tops - far_row) <= 0.02 * h).mean() < 0.15:
+            return None                       # no level run of far shore: the water's top is ragged
+        below = float(water.get("level_below_camera_m") or 2.0)
+        dip = min(float(np.degrees(np.arctan2(max(below, 0.5), width))), 3.0)
+        row = far_row - fy * float(np.tan(np.radians(dip)))
+        return row, (f"Far waterline of the {kind} at row {far_row:.0f} ({cols.mean():.0%} of columns have water); "
+                     f"it lies {dip:.1f} deg under the horizon ({below:.1f} m below the eye, {width:.0f} m out)")
 
     def has_expected_output(self, context: PipelineContext) -> bool:
         _, _, output_key, cubemap_key, _, _ = self._resolved_keys()

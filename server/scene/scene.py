@@ -14,6 +14,10 @@ class Scene:
         self.eye_height_meters = 1.8  # target world-space depth of the terrain center below the viewer
         self.terrain_center_y = 0.0   # world-space Y of the terrain surface directly below the capture point
         self.extrinsics = CameraExtrinsics.identity()
+        # How far the capture camera looked down (positive) or up from level, in degrees. The
+        # panorama is levelled by it (PanoramaStage), so the world and `extrinsics` are level
+        # and the photograph's own view is `extrinsics` pitched by this.
+        self.capture_pitch_deg = 0.0
         self.objects = []
         self.skybox = ""
         self.lighting = None  # Optional[SceneLighting]
@@ -44,6 +48,7 @@ class Scene:
             "cameraHeight":   self.camera_height,
             "eyeHeightMeters": self.eye_height_meters,
             "terrainCenterY":  self.terrain_center_y,
+            "capturePitchDeg": self.capture_pitch_deg,
             "lighting":       self.lighting.encode() if self.lighting is not None else None,
             "grassField":     self.grass_field,
             "atmosphere":     self.atmosphere,
@@ -66,6 +71,7 @@ class Scene:
         obj.camera_height   = data.get("cameraHeight", 0.0)
         obj.eye_height_meters = data.get("eyeHeightMeters", 1.8)
         obj.terrain_center_y  = data.get("terrainCenterY", 0.0)
+        obj.capture_pitch_deg = float(data.get("capturePitchDeg", 0.0) or 0.0)
         lighting_data       = data.get("lighting")
         obj.lighting        = SceneLighting.decode(lighting_data) if lighting_data else None
         obj.grass_field     = data.get("grassField")
