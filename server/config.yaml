@@ -2728,11 +2728,13 @@ stages:
   # surface: `share` -- the photograph shows this same material on a named thing, so the
   # surface is made from that patch of the photograph (used as it is when large enough, laid
   # out to a full repeat from scattered copies when smaller, its colour only when it is a few
-  # pixels); or `transfer` -- nothing in the photograph is that material, so the generated
-  # texture is repainted from the agent's words for the material and held to the colour of a
-  # clean reference crop of the photograph; with no clean crop it is held to the picture's
-  # measured tones as before. (Showing the crop to the model as an image, FLUX.1-Redux, is
-  # Urban Riverbank's reference_scale and is off: it painted the crop's contents into textures.)
+  # pixels); or `transfer` -- nothing in the photograph shows that material's surface, so the
+  # generated texture is redrawn in the look of the nearest related surface the agent names
+  # (Urban Riverbank's style_transfer: a style-only image reference, SDXL with the IP-Adapter
+  # on its style block, which takes colour, grain and light and no shapes). A reference that
+  # is only a thin strip gives its colour, and the photograph as a whole gives the look.
+  # (FLUX.1-Redux as the reference, Urban Riverbank's reference_scale, is off: it painted the
+  # reference's contents into textures.)
   # The agent may find no valid source at all. Cached in cache/material_director/ by
   # (photograph, surfaces, things, model); no call when the scene invents no surface.
   # Without a key or past the cap there is no plan and the surfaces are made as before.
@@ -2760,6 +2762,13 @@ stages:
     stage: UrbanRiverbankStage
     enabled: true
     generate_textures: true      # FLUX.1-dev + seamless LoRA stone, paving and zinc (cache/urban-materials); false: drawn
+    style_transfer: true         # the Material Director's `transfer`: a repainted texture is redrawn in the look of the photograph's nearest related surface, style only (SDXL + h94/IP-Adapter on the style block; `main.py download` fetches the named files, 4.3 GB)
+    style_scale: 1.5             # the adapter's weight on the style block (1.0 barely moved a wall; 2.5 grew weeds on paving)
+    style_strength: 0.7          # how far the repainted texture may be left (a composed facade bay: 0.45 at most)
+    style_photo_scale: 1.0       # the same two with the photograph as a whole for the look: no part of it shows the surface (a thin
+    style_photo_strength: 0.6    # strip of far wall gives its colour only; as a style reference it came back as wood grain)
+    break_repeats: true          # each plain tile becomes atlas_repeats x atlas_repeats varied repeats in one image (same layout, another grain, each block its own tone, drift and staining over the whole; pipeline/urban/variation.py); the mesh's UVs are divided to match
+    atlas_repeats: 4
     reference_scale: 0.0         # > 0: the Material Director's reference crop is also shown to the repaint as an image (FLUX.1-Redux tokens at this scale); off: it leaked the crop's contents into textures
     lower_quay_m: 14.0
     upper_rise_m: 5.5            # without a bridge deck to set the street level
@@ -2959,6 +2968,33 @@ stages:
     clock: false             # a pendulum drawn in frame to read the clip's time scale
     use_video: true          # false: fit from the agent's priors alone (no GPU)
     use_api: true            # false: class priors stand in for the agent
+
+  - name: Physics Blocks
+    stage: PhysicsBlocksStage
+    enabled: true
+    # What a physics engine needs for every built object (physics/blocks.py), written to
+    # Physics Blocks/physics_objects.json and carried in the bundle's physics section
+    # ("objects"): kind (static | rigid | skeleton | floating), mass, centre of mass,
+    # friction, restitution, drag, wind area and drag coefficient, buoyancy, and a skeleton
+    # for whatever bends, hangs or streams (cantilever, hanging, sheet, rope, moored:
+    # physics/archetypes.py). Every value records its source (prior, llm, scaling, physics,
+    # probe:<id>) and a confidence. Priors and scaling first; one agent call (about $0.10)
+    # corrects them and poses questions a generated clip could answer.
+    # probes: true answers those questions (physics/probes/): a shot is set up, the video
+    # model animates it, the clip is measured, the agent looks at frames and accepts, retries
+    # or rejects. About two GPU minutes a clip, so off by default; scripts/physics-probe.py
+    # runs the same on a built scene. A clip may set ratios (bounce heights), poses (the
+    # furthest lean) and thresholds (it slides or it does not); anything in seconds only with
+    # time_scale, which stays unset: the calibration (scripts/physics-probe.py calibrate, 9 Dec,
+    # 16 clips) found no clock the clips keep. A dropped ball fell on a parabola in 3 of 8 clips,
+    # at 1.5-2.3 clip seconds per real second, and a 3 m drop ran 1.36x slower than a 1.5 m one;
+    # a pendulum swung in 6 of 8, at 0.74-1.9, its period going up 1.35x for three times the
+    # length where physics says 1.73x.
+    use_api: true
+    model: anthropic:claude-sonnet-5-5
+    probes: false
+    max_objects: 3           # objects probed, the most numerous first
+    num_frames: 97           # 8k+1; 97 = 4 s at 24 fps
 
   - name: Report
     stage: ReportGenerationStage

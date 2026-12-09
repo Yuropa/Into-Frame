@@ -80,6 +80,7 @@ from pipeline.motion_classification.scene_animation import SceneAnimationStage
 from pipeline.scene_graph.scene_graph_stage import SceneGraphStage
 from pipeline.scene_graph.graph_build import GraphBuildStage
 from pipeline.dynamics.dynamics_fit import DynamicsFitStage
+from pipeline.physics_blocks.physics_blocks import PhysicsBlocksStage
 from pipeline.scene_motion.scene_motion import SceneMotionStage
 from pipeline.skybox_inpainting.skybox_inpainting import SkyboxInpaintingStage
 from pipeline.report.report import ReportGenerationStage
@@ -417,6 +418,7 @@ STAGE_REGISTRY: dict[str, type[PipelineStage]] = {
     "SceneGraphStage": SceneGraphStage,
     "GraphBuildStage": GraphBuildStage,
     "DynamicsFitStage": DynamicsFitStage,
+    "PhysicsBlocksStage": PhysicsBlocksStage,
     "SceneMotionStage": SceneMotionStage,
     "SkyboxInpaintingStage": SkyboxInpaintingStage,
     "ReportGenerationStage": ReportGenerationStage,
@@ -499,6 +501,15 @@ class Pipeline:
         self.download_models()
         return self._run_pipeline(progress_queue)
 
+    @staticmethod
+    def fetch_model(model: str):
+        """One entry of a stage's model_names(): a repository, or "repo::pattern,pattern" for
+        the named files of one only (a repository that holds many variants of a model)."""
+        repo, _, patterns = model.partition("::")
+        if patterns:
+            return snapshot_download(repo_id=repo, allow_patterns=[p for p in patterns.split(",") if p])
+        return snapshot_download(repo_id=repo)
+
     def download_models(self):
         all_models = sorted(set(
             model
@@ -518,7 +529,7 @@ class Pipeline:
         if self.config.log_mode == "verbose":
             for model in all_models:
                 self.log_info(f"Checking for model: {model}")
-                snapshot_download(repo_id=model)
+                self.fetch_model(model)
         else:
             with Progress(
                 SpinnerColumn(),
@@ -542,7 +553,7 @@ class Pipeline:
                     )
                     stall_hint.start()
                     try:
-                        snapshot_download(repo_id=model)
+                        self.fetch_model(model)
                     finally:
                         stall_hint.cancel()
 

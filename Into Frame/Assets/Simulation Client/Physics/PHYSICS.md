@@ -115,6 +115,93 @@ Limits worth knowing before judging it:
 - The wind is projected to the gust pattern's own divergence, not to zero: fronts keep their
   strength, and a strong gust can now pile up a little in front of a wall.
 
+## Object blocks, user controls (9 Dec, uncompiled)
+
+A bundle whose `physics.json` is version 2 carries a **physics block** per model
+(`objects`; FORMAT "Object blocks"): kind, mass, centre of mass, friction, bounce, drag, wind
+area, buoyancy and, for things that bend or hang, a skeleton, each number with its source.
+Unity's own engine runs them; only the wind field and the water surface are ours.
+
+| File | What it does |
+|---|---|
+| `IFPhysicsBlock.cs` | Reads a block: a value, and its source for the Inspector. |
+| `IFPhysicsObject.cs` | `kind: rigid` -> `Rigidbody` (mass, centre of mass), collider by the block's word (box, sphere, capsule, convex hull), `PhysicsMaterial` (static and dynamic friction, bounciness). `IFWindForce` takes the block's `cd` and `area_m2` and now resists falls too, so there is a terminal speed. In water: `IFBuoyancy` + `IFWaterSplash`. |
+| `IFJointSkeleton.cs` | `kind: skeleton` -> a `Rigidbody` per bone and a `ConfigurableJoint` per joint (slerp drive = the block's spring and damper, swing limit), pins to the world, gravity where the block says so, wind drag per bone. `Bind()` skins the mesh to the bones at run time. A `moored` floater gets a `SpringJoint` tether. |
+| `IFWindController.cs` | The user's wind: speed, direction, a gust. Drives `WindGrid.speedScale` and `directionOffsetDeg`, so plants, water, skeletons and rigid bodies all follow. |
+| `IFInteractor.cs` | Push, grab and throw; a click on the water presses the surface and leaves a ring. |
+| `IFWaterSplash.cs` | Spray (Unity particles) and a hard press on the water grid when a body goes in. |
+
+`BundlePhysics` adds the controller and the interactor to the bundle's root (**User Controls**
+on the component turns them off) and decides per model: a `rigid` block with at most
+**Max Dynamic Instances** instances becomes objects with `IFPhysicsObject`; a `skeleton`
+block that the wind grid does not already bend (a flag, a hanging lamp, a rope, a lone mast)
+with at most **Max Jointed Instances** becomes bones and joints; plants in their hundreds keep
+the wind grid's sway slices. Floating movers take their mass and damping from their block.
+
+**Controls** (new Input System, `Keyboard.current` / `Mouse.current` / `Gamepad.current`):
+
+| | Keyboard and mouse | Gamepad |
+|---|---|---|
+| Wind slower / faster | `[` / `]` | D-pad down / up |
+| Turn the wind | `,` / `.` | D-pad left / right |
+| A gust | `G` | right shoulder |
+| Calm / restore | `H` | left shoulder |
+| Push a body, or poke the water | left click | right trigger (screen centre) |
+| Grab and carry (under 150 kg) | hold right click | hold left trigger |
+| Throw a stone | `T` | Y / triangle |
+
+**A bundle to test with:** `scratch/phys2/bundle/paris-scratch/` (the from-scratch Paris build
+with blocks from the agent; `physics.json` version 2). To add blocks to any bundle:
+`cd server && python -m physics.bundle <bundle dir> --run ../output/<run id> [--blocks
+<physics_objects.json>]`; without `--blocks` it uses the run's `Physics Blocks/` stage output,
+else class priors.
+
+**What to look at, in order:**
+1. The console line `[BundlePhysics] ...` still prints; `Dynamic Count` and `Jointed Count` on
+   the component say how many bodies and skeletons were made. Paris has no loose bodies of its
+   own (the agent called its benches fixed); set **Dynamic Below Kg** to 500 on the loader to
+   free the benches and bollards, which then use the older `bodies` numbers.
+2. **Wind.** Hold `]`: the HUD line at the bottom left shows the speed and its Beaufort name.
+   Trees should lean further and the river roughen. `G`: the gust should arrive at the trees
+   nearest upwind first and travel down the quay, not hit everything at once. `,` `.` turn it;
+   the wind shadows behind buildings should swing round.
+3. **Water.** Click the river: a ring spreads from the click and the nearest boat rocks as it
+   passes. Hold and drag: a wake. `T` at the water: a splash, a ring, and the stone sinks.
+4. **Bodies.** `T` at the paving: the stone bounces (restitution 0.25 of its own material) and
+   rolls. Push a freed bench with a click; carry a bollard with right click; drop it in the
+   river.
+5. **An Inspector check.** Select a made body: `IFPhysicsObject` lists mass, friction, bounce,
+   drag coefficient, `terminalMs`, `slidesAtMs`, and under **Sources** where each came from
+   (`llm (0.50)`, `prior (0.30)`, `probe:drop_bounce:... (0.60)`).
+
+**Most likely not to compile or to behave wrongly:**
+- `PhysicsMaterialCombine` / `PhysicsMaterial` (Unity 6 names; `PhysicMaterialCombine` before).
+- `Rigidbody.linearDamping` / `angularDamping` / `linearVelocity` (Unity 6; `drag`,
+  `angularDrag`, `velocity` before). The existing files already use the Unity 6 names.
+- `IFJointSkeleton`: the joint's axes. Bones are built with local +Y along the bone and the
+  joint's default axes; if a cantilever twists instead of bending, set `cj.axis = Vector3.right`
+  and `cj.secondaryAxis = Vector3.forward` after creating it. `Bind()` replaces each
+  `MeshRenderer` with a `SkinnedMeshRenderer`; a shader that bends in the vertex stage
+  (`_SwaySlice`) must have that off for a jointed model (the loader sends such models through
+  `MakeDynamic`, which never sets a sway slice).
+- Model-frame positions in a block are GL; `IFPhysicsBlock.ToUnity` negates x. If a centre of
+  mass or a flag's bones come out mirrored, that sign is the one to flip.
+- `IFWaterSplash`: `Shader.Find("Universal Render Pipeline/Particles/Unlit")` is null in a
+  build unless the shader is included; the spray then draws with the fallback or not at all.
+- The poke and the splash borrow `WaterGrid` body slots (8 at most, boats included): with
+  eight boats in a scene neither will show. Raise `WaterGrid.MaxBodies` and the body arrays in
+  `WaterSim.compute` together.
+
+**Where the numbers come from** (server side, for reference): `server/physics/blocks.py` fills
+each block from class priors and physical scaling, one agent call corrects them and poses
+questions, and probes (`server/physics/probes/`, `scripts/physics-probe.py`) answer the
+questions with generated clips. A clip sets ratios (bounce heights), poses (the furthest
+lean) and thresholds (it slides or it does not), never anything in seconds: the calibration of
+9 Dec (16 clips of a dropped ball and a pendulum of known size) found the video model keeps no
+clock. Its falls were parabolas in 3 of 8 clips, at 1.5 to 2.3 clip seconds per real second,
+and a pendulum three times as long swung only 1.35 times slower where physics says 1.73. So
+frequencies stay with physical scaling and damping with the agent.
+
 ## Fallbacks (each logs one warning)
 
 - No compute shader support, or the `.compute` files not found: the wind is the analytic gust

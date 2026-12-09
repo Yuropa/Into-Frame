@@ -27,6 +27,11 @@ public class BundlePhysics : MonoBehaviour
     [Tooltip("Fixed colliders are made within this distance of the capture point.")]
     public float colliderRadiusM = 60f;
     public int maxStaticColliders = 600;
+    [Tooltip("Add the wind controller (speed, direction, gust) and the interactor (push, grab, poke the water, throw).")]
+    public bool userControls = true;
+    [Tooltip("Models the bundle's blocks call a skeleton (hanging, sheet, rope, or a cantilever that does not sway by the wind grid) become jointed bones when they have at most this many instances.")]
+    public int maxJointedInstances = 24;
+    public int JointedCount { get; private set; }
 
     public WindGrid Wind { get; private set; }
     public WaterGrid Water { get; private set; }
@@ -38,7 +43,7 @@ public class BundlePhysics : MonoBehaviour
     public readonly List<SwaySample> swaySamples = new List<SwaySample>();
 
     object _phys;
-    Dictionary<string, object> _bodies, _swayModels, _skeletons;
+    Dictionary<string, object> _bodies, _swayModels, _skeletons, _objects;
     List<object> _slices;
     Transform _colliders, _dynamics;
     readonly Dictionary<int, WaterGrid.Body> _moverBodies = new Dictionary<int, WaterGrid.Body>();
@@ -54,6 +59,8 @@ public class BundlePhysics : MonoBehaviour
         bp._swayModels = BundleJson.Obj(sway, "models") ?? new Dictionary<string, object>();
         bp._slices = BundleJson.Arr(sway, "slices") ?? new List<object>();
         bp._skeletons = BundleJson.Obj(phys, "skeletons") ?? new Dictionary<string, object>();
+        // physics blocks (physics.json version 2, "objects"): kind, mass, friction, drag and skeleton per model
+        bp._objects = BundleJson.Obj(phys, "objects") ?? new Dictionary<string, object>();
 
         var wind = BundleJson.Obj(phys, "wind");
         if (wind != null)
@@ -85,6 +92,13 @@ public class BundlePhysics : MonoBehaviour
                         headingOffsetRad = BundleJson.F(b, "headingOffsetDeg", 0f) * Mathf.Deg2Rad,
                         underway = BundleJson.B(b, "underway"),
                     };
+                    var fb = bp.Block(body.key);
+                    if (fb != null && IFPhysicsBlock.Kind(fb) == "floating")
+                    {
+                        // the block's reading of the hull overrides the water section's prior
+                        body.mass = Mathf.Max(IFPhysicsBlock.F(fb, body.mass, "mass_kg"), 1f);
+                        body.dampingRatio = Mathf.Clamp(IFPhysicsBlock.F(fb, body.dampingRatio, "buoyancy", "damping_ratio"), 0.02f, 1f);
+                    }
                     wg.AddBody(body);
                     if (body.mover >= 0) bp._moverBodies[body.mover] = body;
                 }
@@ -92,6 +106,12 @@ public class BundlePhysics : MonoBehaviour
             else Destroy(go);
         }
         if (debugView) root.AddComponent<PhysicsDebugView>();
+        // the user's controls: the wind (speed, direction, a gust) and a hand on bodies and water
+        if (bp.userControls)
+        {
+            if (bp.Wind != null) root.AddComponent<IFWindController>();
+            root.AddComponent<IFInteractor>();
+        }
         Debug.Log($"[BundlePhysics] wind {(bp.Wind != null && bp.Wind.Ready ? $"{bp.Wind.Size}x{bp.Wind.Size} at {bp.Wind.CellSize:F2} m" : "analytic")}, " +
                   $"{bp._slices.Count} sway slice(s), water {(bp.Water != null ? $"{bp.Water.Size}x{bp.Water.Size} at {bp.Water.CellSize:F2} m, {bp.Water.bodies.Count} floating" : "none")}");
         return bp;
@@ -137,12 +157,28 @@ public class BundlePhysics : MonoBehaviour
         }
     }
 
+    /// <summary>The model's physics block (FORMAT "physics.objects"), or null in a version 1 bundle.</summary>
+    public object Block(string key)
+    {
+        if (_objects == null || key == null) return null;
+        return _objects.TryGetValue(key, out var o) ? o : null;
+    }
+
     string BodyKind(string key) => BundleJson.S(BundleJson.Obj(_bodies, key), "body", "static");
 
     /// <summary>True when this static model's instances should be GameObjects with Rigidbodies
     /// instead of an instanced batch.</summary>
     public bool WantsObjects(string key, int count, bool sways)
     {
+        var block = Block(key);
+        if (block != null)
+        {
+            string kind = IFPhysicsBlock.Kind(block);
+            if (kind == "rigid") return count <= maxDynamicInstances;
+            // a skeleton the wind grid does not already bend (a flag, a hanging lamp, a rope; a lone mast)
+            if (kind == "skeleton" && !sways && IFPhysicsBlock.Archetype(block) != "" && BundleJson.Obj(block, "skeleton") != null)
+                return count <= maxJointedInstances && IFPhysicsBlock.Archetype(block) != "moored";
+        }
         if (sways || count > maxDynamicInstances) return false;
         var b = BundleJson.Obj(_bodies, key);
         if (b == null) return false;
@@ -177,6 +213,19 @@ public class BundlePhysics : MonoBehaviour
             _dynamics.SetParent(transform, false);
         }
         go.transform.SetParent(_dynamics, true);
+        var block = Block(key);
+        if (block != null && IFPhysicsBlock.Kind(block) == "skeleton")
+        {
+            // held somewhere and free elsewhere: bones and joints in Unity's solver, the mesh skinned to them
+            var js = IFJointSkeleton.Build(go, key, block);
+            if (js != null) { js.Bind(); JointedCount++; return; }
+        }
+        if (block != null && IFPhysicsBlock.Has(block, "mass_kg") && IFPhysicsBlock.Kind(block) != "static")
+        {
+            IFPhysicsObject.Setup(go, key, block, localBounds, Water != null);
+            DynamicCount++;
+            return;
+        }
         var b = BundleJson.Obj(_bodies, key);
         var box = go.AddComponent<BoxCollider>();
         box.center = localBounds.center;

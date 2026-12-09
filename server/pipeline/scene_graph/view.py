@@ -432,6 +432,15 @@ def build_view(run_dir: Path, config_path: Path = DEFAULT_CONFIG, title: Optiona
             log(f"Scene Graph: dynamics linked from {ds['file']}: {ds['linked']} node(s), {ds['corrected']} body correction(s), by evidence {ds['by_evidence']}")
     except Exception as e:
         run.warn(f"dynamics not linked ({type(e).__name__}: {e})")
+    # the physics blocks (Physics Blocks stage, also after this one): kind, mass, friction,
+    # drag and skeleton per object, each with its own source
+    try:
+        from pipeline.scene_graph import physics_link
+        ps = physics_link.apply(g, run_dir, log)
+        if ps.get("file") and log:
+            log(f"Scene Graph: physics blocks linked from {ps['file']}: {ps['linked']} node(s) {ps['by_kind']}, {ps['probed']} read by a probe")
+    except Exception as e:
+        run.warn(f"physics blocks not linked ({type(e).__name__}: {e})")
 
     placed_by_source: dict[int, dict[str, int]] = {}
     for r in rows:

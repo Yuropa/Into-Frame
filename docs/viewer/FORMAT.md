@@ -286,7 +286,7 @@ triangle budget.
 
 ## physics (optional)
 
-`manifest.physics = {"file": "physics.json", "version": 1}` when the bundle carries what a
+`manifest.physics = {"file": "physics.json", "version": 2}` when the bundle carries what a
 physics engine needs; a viewer that ignores it plays the scene as before (the analytic sway
 and water above). `server/physics/bundle.py` writes it from the bundle's own files, the run's
 `physical_properties.json` and the fitted skeletons; `server/physics/` is the reference that
@@ -322,7 +322,8 @@ cell (iz, ix) has its centre at `(x0 + (ix + 0.5) dx, z0 + (iz + 0.5) dx)`.
                        "class": "tree", "material": "green wood", "massKg": 13400.0,
                        "friction": [static, dynamic], "restitution": 0.1,
                        "collider": "mesh" | "box" | "capsule" | "convex" | "none",
-                       "boundsMin": [x, y, z], "boundsMax": [x, y, z], "evidence": "default"}}
+                       "boundsMin": [x, y, z], "boundsMax": [x, y, z], "evidence": "default"}},
+  "objects": {"<key>": {physics block}}                                                  // version 2
 }
 ```
 
@@ -407,6 +408,59 @@ in x, z) is its course's tangent when underway, else its yaw less `headingOffset
 **Rigid bodies** (`bodies`, by model key): the Scene Graph stage's estimate (`evidence:
 "default"`: a prior per class, not a reading of the object). `static` and `rooted` are fixed
 colliders (a rooted one sways); `floating` rides the water grid; `dynamic` is a free rigid body.
+
+**Object blocks** (`objects`, by model key; version 2; `server/physics/blocks.py`). One block
+per model: everything an engine with rigid bodies and joints needs, and where each number came
+from. `bodies` above stays for version 1 readers; where both speak, the block is the newer.
+
+```json
+{"key": "<key>", "class": "bench", "what_it_is": "a park bench", "kind": "static" | "rigid" | "skeleton" | "floating",
+ "why": "...", "size_m": [x, y, z], "frame": "model (GL: the bundle's GLB)",
+ "material": V, "collider": V ("none" | "sphere" | "capsule" | "box" | "convex" | "mesh"),
+ "mass_kg": V, "centre_of_mass": V ([x, y, z] in the model's frame, metres),
+ "friction": {"static": V, "dynamic": V}, "restitution": V,
+ "drag": {"linear": V, "angular": V},                       // per second: the engine's own damping terms (linear is 0, see wind)
+ "wind": {"area_m2": V, "cd": V, "terminal_ms": V, "slides_at_ms": V, "tips_at_ms": V},
+ "buoyancy": {"displaced_m3": V, "draft_m": V, "waterline_area_m2": V, "heave_hz": V, "damping_ratio": V},   // floating
+ "skeleton": {"archetype": "cantilever" | "hanging" | "sheet" | "rope" | "moored", "gravity": bool,
+              "bones": [{"name", "parent": name | null, "head": [x, y, z], "tail": [x, y, z], "mass_kg"}],
+              "joints": [{"bone", "type": "spring" | "free" | "tether", "k": N m/rad, "d": N m s/rad, "limit_deg",
+                          "rest_length_m", "slack_m"}],        // tether: k in N/m, d in N s/m
+              "pins": [{"bone", "at": "head" | "tail", "to": "world"}],
+              "freq_hz": V, "damping_ratio": V, "max_deflection_deg": V, "drag": {"cdA_m2": [per bone]},
+              "sim": {mass-spring form, as "Skeleton" above plus "gravity" and "air_damping_per_s"}},
+ "questions": [{"probe", "ask", "why"}], "probes": ["<probe id>"]}
+```
+
+`V` is `{"v": value, "src": source, "conf": 0..1, "unit", "note"}`. `src` is `geometry` (measured
+from the mesh), `prior` (the class table: not a reading of this object), `llm` (an agent's number
+for this object, having seen the photograph), `scaling` (a physical law applied to other values
+here: mass = density x volume, a frequency from size), `physics` (a law with nothing to choose: a
+pendulum's period, Archimedes) or `probe:<id>` (read from a generated clip; the note starts with
+the kind of reading in brackets: `[ratio]`, `[angle]`, `[count]`, `[threshold]` or `[clock]`).
+
+- *kind*. `static`: a fixed collider. `rigid`: a free rigid body, asleep until touched, with the
+  block's mass, centre of mass, friction (static, dynamic) and restitution. `skeleton`: held
+  somewhere and bending, hanging or streaming. `floating`: lifted by the water.
+- *wind*. Air resistance is one force, `0.5 x 1.225 x cd x area_m2 x |u_rel| x u_rel` on the
+  velocity relative to the wind, so `drag.linear` is 0: the same term gives a falling body its
+  `terminal_ms`, slides it when a gust passes `slides_at_ms` (drag = static friction x weight)
+  and tips it at `tips_at_ms` (drag x half its height = weight x half its base).
+- *skeleton*. `bones` and `joints` are for an engine with joints: one body per bone from `head`
+  to `tail`, each jointed to its parent at its head (to the world when pinned) with an angular
+  spring `k` and damper `d` about its rest pose and a swing limit; `gravity` says whether the
+  bones weigh anything (false for a cantilever: its spring is the effective stiffness its sway
+  frequency shows, weight included). `sim` is the same thing as masses and springs, the form
+  `server/physics/skeleton.py` steps: the reference the stiffness was tuned against (a
+  cantilever's joints are scaled until `sim` rings at `freq_hz`). Archetypes: *cantilever*
+  (clamped at its base: plants, masts, posts), *hanging* (pinned at its top, a pendulum whose
+  `freq_hz` is `sqrt(g / L) / 2 pi`), *sheet* (cloth as strips of bones away from the held edge,
+  `held`: `side` a flag, `top` a curtain, `top+front` an awning), *rope* (links between pins,
+  `sag_m` from its slack), *moored* (a floating body's tether: one `tether` joint from the body
+  to an anchor at the bone's tail, slack inside `rest_length_m`).
+- *questions* are what the agent asked a clip to show; *probes* the ids of the probe results
+  that set a value here (`server/physics/probes/`; the run's `Physics Blocks/probes.json` has
+  each one's prompt, clip, measurement and the agent's review).
 
 ## What the viewer reads, and asks for
 

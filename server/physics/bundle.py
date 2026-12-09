@@ -190,7 +190,7 @@ def _lookup(table: dict, key: str):
 
 # ── the build ────────────────────────────────────────────────────────────────────
 def build(bundle: Path, run: Path | None = None, wind_n: int = 128, wind_size_m: float = 200.0,
-          water_n: int = 256, water_max_m: float = 400.0, log=print) -> dict:
+          water_n: int = 256, water_max_m: float = 400.0, log=print, blocks: Path | None = None) -> dict:
     bundle = Path(bundle)
     manifest = json.loads((bundle / "manifest.json").read_text())
     inst = json.loads((bundle / manifest.get("instances", "instances.json")).read_text())
@@ -505,11 +505,34 @@ def build(bundle: Path, run: Path | None = None, wind_n: int = 128, wind_size_m:
             rigid[key]["evidence"] = rg.get("evidence") or bt.get("evidence") or "agent-prior"
             if bt.get("corrected"):
                 rigid[key]["bodyWas"] = bt.get("prior")
-    out = {"version": 1, "frame": "GL", "wind": wind_json, "water": water_json,
+    # ── objects: the physics block of every model (physics/blocks.py), values with their sources ──
+    objects = {}
+    try:
+        from physics import blocks as _blocks
+        saved = (json.loads(Path(blocks).read_text()).get("objects") or {}) if blocks else _load_blocks(run)
+        for key in rigid:
+            b = _lookup(saved, key)
+            if b is None:
+                e = _lookup(props, key)
+                b = _blocks.from_prior(key, e) if e else None
+            if b is None:
+                continue
+            b = _blocks.to_gl(_blocks.compact(dict(b, key=key)))
+            if rigid[key]["body"] == "floating" and b["kind"] != "floating" and "mass_kg" in b:
+                b["kind"] = "floating"; _blocks.fill_derived(b); b.pop("skeleton", None) if (b.get("skeleton") or {}).get("archetype") != "moored" else None
+            objects[key] = b
+        n_kind = {}
+        for b in objects.values():
+            n_kind[b["kind"]] = n_kind.get(b["kind"], 0) + 1
+        log(f"physics: {len(objects)} object block(s) {n_kind}; {sum(1 for b in objects.values() if b.get('probes'))} carry a probe's reading"
+            + ("" if saved else " (priors only: no physics_objects.json in the run)"))
+    except Exception as exc:  # noqa: BLE001 -- the older sections still stand
+        log(f"physics: object blocks not written ({type(exc).__name__}: {exc})")
+    out = {"version": 2, "frame": "GL", "wind": wind_json, "water": water_json,
            "sway": {"slices": slices, "kinds": kinds, "models": models, "gain": 1.0, "levels": ["trunk", "crown", "flutter"]},
-           "skeletons": skeletons, "bodies": rigid}
+           "skeletons": skeletons, "bodies": rigid, "objects": objects}
     (bundle / "physics.json").write_text(json.dumps(out, separators=(",", ":")))
-    entry = {"file": "physics.json", "version": 1}
+    entry = {"file": "physics.json", "version": 2}
     manifest["physics"] = entry
     total = sum(f.stat().st_size for f in bundle.rglob("*") if f.is_file() and f.name != "manifest.json")
     manifest["bytes"] = int(total)
@@ -535,6 +558,21 @@ def _load_dynamics(run) -> dict:
         for k in set([key] + list(rec.get("members") or [])):
             out[k] = rec
     return out
+
+
+def _load_blocks(run) -> dict:
+    """The run's physics blocks by model key (physics/blocks.py `physics_objects.json`, wherever
+    the run keeps it: "Physics Blocks/", "Physics Probes/" or its root), newest first; or {}."""
+    if run is None:
+        return {}
+    run = Path(run)
+    cands = [c for c in [run / "physics_objects.json"] + sorted(run.glob("*/physics_objects.json")) if c.is_file()]
+    if not cands:
+        return {}
+    try:
+        return json.loads(max(cands, key=lambda c: c.stat().st_mtime).read_text()).get("objects") or {}
+    except Exception:  # noqa: BLE001
+        return {}
 
 
 def _load_skeletons(run) -> dict:
@@ -567,8 +605,9 @@ def main() -> int:
     ap.add_argument("--wind-n", type=int, default=128)
     ap.add_argument("--wind-size", type=float, default=200.0)
     ap.add_argument("--water-n", type=int, default=256)
+    ap.add_argument("--blocks", default=None, help="a physics_objects.json to take the object blocks from (default: the run's own, else priors)")
     a = ap.parse_args()
-    build(Path(a.bundle), Path(a.run) if a.run else None, a.wind_n, a.wind_size, a.water_n)
+    build(Path(a.bundle), Path(a.run) if a.run else None, a.wind_n, a.wind_size, a.water_n, blocks=Path(a.blocks) if a.blocks else None)
     return 0
 
 
