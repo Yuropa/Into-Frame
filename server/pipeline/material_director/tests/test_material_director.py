@@ -71,14 +71,17 @@ def test_reply_becomes_assignments():
     a = plan["urban_ashlar"]
     assert (a["decision"], a["how"], a["source"], a["source_name"]) == ("share", "direct", 4, "brick embankment wall"), a
     p = plan["urban_plain"]                                                  # shared in name, a few pixels in fact
-    assert (p["decision"], p["how"]) == ("transfer", "photo") and p["patch_box"] is None and p["reference_box"] is None, p
+    assert (p["decision"], p["how"]) == ("transfer", "reference") and p["patch_box"] is None and p["reference_box"], p
     assert p["agent_decision"] == "share" and "too few pixels" in p["note"] and p["tone_box"]      # its colour is still the wall's
     f = plan["urban_flagstones"]
     assert (f["decision"], f["how"]) == ("transfer", "reference") and f["reference_box"], f
     z = plan["urban_zinc"]                                                   # an unknown source, no patch: not a share
     assert (z["decision"], z["how"], z["source"]) == ("transfer", "photo", None), z
-    c = plan["urban_cobbles"]                                                # a 900x30 strip is no reference: the whole photograph
-    assert (c["decision"], c["how"], c["reference_box"]) == ("transfer", "photo", None) and "too thin" in c["note"], c
+    c = plan["urban_cobbles"]                                                # a 900x30 strip is a reference: its look is taken, not its layout
+    assert (c["decision"], c["how"]) == ("transfer", "reference") and c["reference_box"], c
+    tiny = resolve([{"surface": "urban_cobbles", "decision": "transfer", "source": None, "patch_box": None,
+                     "reference_box": frac((0, 790, 200, 8)), "material": "setts", "why": ""}], mat.SURFACES, SOURCES, photo)["urban_cobbles"]
+    assert (tiny["how"], tiny["reference_box"]) == ("photo", None) and "too small" in tiny["note"], tiny   # 8 px: no surface
     assert plan["urban_asphalt"]["agent_decision"] is None                   # left out by the agent: listed, untouched
     print("PASS test_reply_becomes_assignments")
     return plan, photo
@@ -92,6 +95,12 @@ def test_textures_take_the_right_source():
         calls.append((image.size, reference.size if reference is not None else None))
         return image
 
+    styled = []
+
+    def restyle(image, prompt, reference, seed, composed=False, tone=None, max_dl=100.0, whole=False):
+        styled.append((reference.size, tone.size if tone is not None else None, whole))
+        return Image.new("RGB", image.size, (10, 200, 10)) if reference.size == (600, 200) else None
+
     class Style:                      # the least of pipeline.urban.style.SourceStyle that apply_style reads
         painted = False
 
@@ -103,7 +112,8 @@ def test_textures_take_the_right_source():
     sty.repaint_prompt = lambda style, material: material
     sty.edge_keep = lambda new, base, *a, **k: new
     try:
-        out = mat.build_textures(None, seed=1, style=Style(), repaint=repaint, materials=plan, photo=photo, log=lambda s: None)
+        out = mat.build_textures(None, seed=1, style=Style(), repaint=repaint, materials=plan, photo=photo, log=lambda s: None,
+                                 restyle=restyle)
     finally:
         sty.condition, sty.restyle, sty.distance, sty.repaint_prompt, sty.edge_keep = keep
     # the shared wall is the photograph's brick: red, and never handed to the repaint
@@ -115,10 +125,15 @@ def test_textures_take_the_right_source():
     refs = [c[1] for c in calls]
     paving_px = (600, 200)
     assert paving_px in refs, refs                                            # the paving: restyled toward its reference crop
-    assert all(r in (None, paving_px) for r in refs), refs                    # the whole photograph is never shown as a reference
+    assert photo.size not in refs, refs                                       # the whole photograph is never shown as a reference
+    # the style reference redraws what has a reference (its result stands), and nothing that has none
+    assert (paving_px, None, False) in styled, styled                         # a reference that shows a surface is the look
+    assert (photo.size, None, True) in styled, styled                         # a strip is not: the photograph is
+    flags = np.asarray(out["urban_flagstones"].convert("RGB"), dtype=np.float32).reshape(-1, 3).mean(axis=0)
+    assert flags[1] > 150 and flags[0] < 60, flags
     assert None in refs, refs                                                 # no part of the photograph to refer to: shown nothing
     plain = np.asarray(out["urban_plain"].convert("RGB"), dtype=np.float32).reshape(-1, 3).mean(axis=0)
-    assert np.abs(plain - np.array([90, 110, 80])).max() < 25, plain          # the few-pixel wall gave its colour
+    assert np.abs(plain - np.array([90, 110, 80])).max() < 25, plain          # the far wall gave its colour (the style pass declined)
     # the wrapped shared texture tiles: its left and right columns agree
     a = np.asarray(out["urban_ashlar"].convert("RGB"), dtype=np.float32)
     assert np.abs(a[:, 0] - a[:, -1]).mean() < 40.0

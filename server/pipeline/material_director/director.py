@@ -12,9 +12,10 @@ One call decides, per invented surface:
   share     the photograph shows this material on a named thing (the embankment wall, the
             bridge, a roof): the surface is built from those pixels (share.py), so the
             invented wall is the photographed wall's stone.
-  transfer  nothing in the photograph is that material: the generated texture is restyled
-            toward a reference the agent names (a crop of the photograph, or the photograph
-            as a whole) with an image-reference model (transfer.py), not palette statistics.
+  transfer  nothing in the photograph shows that material's surface: the generated texture
+            is redrawn in the look of the nearest related surface the agent names, however
+            thin (transfer.py: a style-only image reference; a thin strip gives its colour
+            and the photograph as a whole the look).
 
 The agent may say that nothing in the photograph is a valid source. Its reply is cached in
 cache/material_director/ by (photograph, surfaces, sources, model); a rerun costs nothing.
@@ -32,7 +33,7 @@ from typing import Any, Callable, Optional
 from PIL import Image, ImageDraw, ImageFont
 
 _ROOT = Path(__file__).resolve().parents[3]
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 TOOL_NAME = "record_materials"
 
 BOX = {"type": ["array", "null"], "items": {"type": "number"}, "minItems": 4, "maxItems": 4,
@@ -55,9 +56,9 @@ SCHEMA: dict[str, Any] = {
                 "patch_box": {**BOX, "description": "share: the cleanest patch of that material in the photograph, as large as it "
                                                     "can be with nothing else in it (no people, plants, windows, sky, water, hard "
                                                     "shadow edge), [x, y, w, h] as fractions of the photograph. transfer: null"},
-                "reference_box": {**BOX, "description": "transfer: the part of the photograph whose look (tone, weathering, light, "
-                                                        "sharpness) the generated texture should take, [x, y, w, h] as fractions; "
-                                                        "null for the photograph as a whole. share: null"},
+                "reference_box": {**BOX, "description": "transfer: the nearest related surface in the photograph, tight on it, whose "
+                                                        "look (colour, grain, weathering, light) the generated texture takes, "
+                                                        "[x, y, w, h] as fractions; null when nothing is related. share: null"},
                 "material": {"type": "string", "description": "the material in four to twelve words an image model can draw "
                                                               "(weathered pale limestone ashlar with dark water stains)"},
                 "why": {"type": "string", "description": "one line: what in the photograph decides this"},
@@ -80,14 +81,15 @@ largest patch of that material, with nothing else in it. The surface is then mad
 only when it is really the same material in the real place, not merely a similar colour, and only when the patch \
 shows the material's surface (a far silhouette of a few pixels shows none: then it is transfer with that patch as \
 reference_box).
-- transfer: nothing in the photograph is that material (the photograph has no paving; no facade is visible). A \
-generated texture is restyled toward reference_box: a part of the photograph that is mostly one surface of a \
-similar kind in the same light (for paving, a stretch of ground or quay; for a facade, a building's wall), at least \
-a twentieth of the photograph high and wide. The image model is shown that crop, so whatever else is in it (boats, \
-cars, trees, signs, sky) leaks into the texture: when no such clean part exists, give null and the photograph as a \
-whole sets the tone and light.
+- transfer: nothing in the photograph is that material at a size that shows its surface (the photograph has no \
+paving; the only stone is a far strip). A generated texture is redrawn in the look of reference_box: the model takes \
+the reference's colour, grain, weathering and light and none of its shapes, so name the part of the photograph that \
+is the nearest related surface in the same light, however thin or small (the far strip of quay wall for stone walls \
+and copings; a stretch of bank, path or deck for paving; a distant building's wall for facades and roofs; a boat's \
+dark fittings for painted metal). Keep the box tight on that surface: what else is inside sets the colour too (trees \
+make it green, water makes it blue). Give null only when nothing in the photograph is a related surface at all.
 
-It is normal for a photograph to offer no valid source for most surfaces: say transfer then. Do not share a material \
+It is normal for a photograph to offer no patch to share for most surfaces: say transfer then, with the nearest related reference. Do not share a material \
 across different materials to be helpful (water is not paving, foliage is not a wall, sky is nothing). Give a \
 decision for every listed surface, each once."""
 

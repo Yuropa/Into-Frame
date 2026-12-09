@@ -24,6 +24,9 @@ from typing import Callable, Optional
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
+from pipeline.material_director.transfer import tone_to
+from pipeline.urban import variation as var
+
 # metres one texture repeat covers (u, v), matching riverbank.py's UV scales
 TILE_M = {
     "urban_ashlar": (3.2, 3.2), "urban_coping": (1.5, 1.5), "urban_cobbles": (1.5, 1.5),
@@ -168,11 +171,12 @@ FACADE_BAYS = 3          # bays per facade texture repeat: windows differ within
 
 
 def facade_column(variant: int, storeys: int, px_per_m: int = 110, stone: Optional[Image.Image] = None, seed: int = 0,
-                  bay_m: float = 3.4, storey_m: float = 3.2) -> Image.Image:
+                  bay_m: float = 3.4, storey_m: float = 3.2, repeats: int = 1) -> Image.Image:
     """One bay of a Haussmann street wall, every storey above the shops: the first floor
     with balconettes, the second (the 'etage noble') and the top floor with a continuous
     balcony, the others with a rail inside the window. Tiles by bay (u); v runs 0..1 from
-    the first floor to the cornice."""
+    the first floor to the cornice. `repeats`: so many texture repeats side by side, every
+    bay its own (curtains, blinds, closed shutters), for a mesh whose UVs are divided by it."""
     rows = []
     for k in range(storeys):
         if k == 1 or k == storeys - 1:
@@ -183,9 +187,9 @@ def facade_column(variant: int, storeys: int, px_per_m: int = 110, stone: Option
             style = "rail"
         bays = [facade_bay(variant, px_per_m=px_per_m, stone=stone, seed=seed + 31 * k + 7 * b, bay_m=bay_m,
                            storey_m=storey_m, style=style, tall=1.08 if k == 1 else (0.92 if k == storeys - 1 else 1.0))
-                for b in range(FACADE_BAYS)]
+                for b in range(FACADE_BAYS * repeats)]
         W1, H1 = bays[0].size
-        row = Image.new("RGB", (W1 * FACADE_BAYS, H1))
+        row = Image.new("RGB", (W1 * FACADE_BAYS * repeats, H1))
         for b, im in enumerate(bays):
             row.paste(im, (b * W1, 0))
         rows.append(row)
@@ -239,6 +243,22 @@ def facade_bay(variant: int, px_per_m: int = 160, stone: Optional[Image.Image] =
         cw2 = ww * rng.uniform(0.14, 0.24)
         d.rectangle([x0 + fw, y0 + fw, x0 + fw + cw2, y_floor - fw], fill=cur)
         d.rectangle([x0 + ww - fw - cw2, y0 + fw, x0 + ww - fw, y_floor - fw], fill=cur)
+    # A blind drawn part of the way down in some windows, and now and then closed shutters:
+    # a street wall where every window is the same open window reads as a stamp.
+    u = rng.uniform()
+    if u < 0.3:
+        lv = rng.uniform(205, 235)
+        d.rectangle([x0 + fw, y0 + fw, x0 + ww - fw, y0 + fw + (wh - 2 * fw) * rng.uniform(0.25, 0.8)],
+                    fill=(int(lv), int(lv * 0.97), int(lv * 0.9)))
+    elif u < 0.42:
+        sh = rng.uniform(0.82, 1.0)
+        col = tuple(int(c * sh) for c in ((168, 172, 166) if rng.uniform() < 0.6 else (214, 210, 198)))
+        d.rectangle([x0, y0, x0 + ww, y_floor - 0.02 * m], fill=col)
+        yy = y0 + 0.05 * m
+        while yy < y_floor - 0.05 * m:
+            d.line([(x0 + 0.04 * m, yy), (x0 + ww - 0.04 * m, yy)], fill=tuple(int(c * 0.8) for c in col), width=max(1, int(0.012 * m)))
+            yy += 0.06 * m
+        d.line([(x0 + ww / 2, y0), (x0 + ww / 2, y_floor)], fill=tuple(int(c * 0.6) for c in col), width=max(2, int(0.02 * m)))
     # balcony: railing across the window's lower 0.95 m (every second variant a full-width balcony)
     rail_top = y_floor - 0.95 * m
     style = style or ("full" if variant == 1 else "window")
@@ -527,6 +547,38 @@ def surface_of(key: str) -> Optional[str]:
 PHOTO_REFERENCE_SCALE = 0.0
 
 
+FACADE_REPEATS = 2       # facade texture repeats laid side by side, each bay its own
+# which way each tile's repeat is broken up by variation.atlas (u, v). A road keeps its v: it
+# runs once across the road's width, with the markings.
+ATLAS = {"urban_ashlar": (True, True), "urban_quaywall": (True, True), "urban_bridge_stone": (True, True),
+         "urban_coping": (True, True), "urban_cobbles": (True, True), "urban_flagstones": (True, True),
+         "urban_bridge_walk": (True, True), "urban_asphalt": (True, True), "urban_plain": (True, True),
+         "urban_road": (True, False), "urban_bridge_road": (True, False)}
+VARIANT_STRENGTH = 0.5          # image-to-image strength of a variant, from the accepted repaint
+MIN_VARIANT_AGREEMENT = 0.4     # variation.same_layout between a variant and the repaint it came from (four
+#                                 repaints of one wall measured 0.5 to 0.58 with each other, unlike ones under 0.25)
+MIN_STRUCTURE = 0.18     # variation.structure_agreement a repaint must keep with its start (kept layouts
+#                          measured 0.28 to 0.33, a tile redrawn as something else 0.02)
+
+
+def shows_surface(crop: Image.Image) -> bool:
+    """A crop big and square enough to show a surface, not only a colour."""
+    return min(crop.size) >= 64 and max(crop.size) <= 4 * min(crop.size)
+
+
+def tone_source(crop: Image.Image, min_share: float = 0.3) -> Optional[Image.Image]:
+    """The pixels of a reference crop that can be a built surface's colour: not sky or water
+    (blue), not foliage (green). None when they are under `min_share` of the crop -- a
+    bridge seen across a river is mostly the river."""
+    from skimage.color import rgb2lab
+    a = np.asarray(crop.convert("RGB"), dtype=np.float32).reshape(-1, 3)
+    lab = rgb2lab(a.reshape(-1, 1, 3) / 255.0).reshape(-1, 3)
+    keep = ~(lab[:, 2] < -8.0) & ~((lab[:, 1] < -8.0) & (lab[:, 2] > 6.0))
+    if keep.mean() < min_share or keep.sum() < 24:
+        return None
+    return Image.fromarray(a[keep].astype(np.uint8).reshape(-1, 1, 3), "RGB")
+
+
 def _reference(materials: Optional[dict], photo: Optional[Image.Image], key: str):
     """(the picture a texture is restyled toward, its strength or None for the stage's own,
     a patch of the surface's own material to hold its colour to, or None): the Material
@@ -546,7 +598,8 @@ def _reference(materials: Optional[dict], photo: Optional[Image.Image], key: str
 
 def apply_style(out: dict, style, repaint: Optional[Callable] = None, seed: int = 0,
                 log: Callable[[str], None] = print, where: str = "", materials: Optional[dict] = None,
-                photo: Optional[Image.Image] = None, locked: Optional[set] = None) -> dict:
+                photo: Optional[Image.Image] = None, locked: Optional[set] = None, restyle: Optional[Callable] = None,
+                variants: Optional[dict] = None, n_variants: int = 4) -> dict:
     """Every urban texture moved to the source picture's look (pipeline/urban/style.py):
     colour-matched per role, and -- with `repaint(image, prompt, strength, seed)` -- repainted
     image-to-image from that colour-matched start, so the drawn windows, awnings and slabs
@@ -556,6 +609,7 @@ def apply_style(out: dict, style, repaint: Optional[Callable] = None, seed: int 
     report = {}
     if style is None:
         return report
+    pending: list = []
     done: dict[int, Image.Image] = {}                 # shared images (bridge walk = flagstones) are styled once
     # A composed texture's wall is the facade's stone, whatever share of it is glass or zinc.
     fac = next((out[k] for k in sorted(out) if k.startswith("urban_facade")), None)
@@ -614,30 +668,122 @@ def apply_style(out: dict, style, repaint: Optional[Callable] = None, seed: int 
                                   reference=ref, reference_scale=ref_scale)
                 else:
                     got = repaint(base, sty.repaint_prompt(style, material), strength, seed + sum(map(ord, key)))
+                composed = key.startswith(("urban_facade", "urban_shopfront", "urban_mansard"))
+                if got is not None and not composed:
+                    # The repaint may only change the surface, not what the tile is: at this strength it
+                    # sometimes returns another layout (paving as slabs three metres across, seen at an
+                    # angle). Asked again more gently, then refused.
+                    for gentler in (strength - 0.2, None):
+                        agree = var.structure_agreement(base, got)
+                        a, b = var.feature_scale(base), var.feature_scale(got)
+                        if agree >= MIN_STRUCTURE and not (a > 0 and b > 0 and not 0.6 <= b / a <= 1.6):
+                            break
+                        log(f"urban texture {key}: the repaint left the tile's layout (agreement {agree:.2f}, needs {MIN_STRUCTURE}; "
+                            f"features {b / a if a > 0 else 1.0:.2f} times the start's size); "
+                            + (f"asked again at strength {gentler:.2f}" if gentler else "refused, the laid-out texture stands"))
+                        got = repaint(base, sty.repaint_prompt(style, material), gentler, seed + sum(map(ord, key)) + 1) if gentler else None
+                        if got is None:
+                            break
                 if got is not None:
                     wu, wv = next((v for p, v in WRAPS.items() if key.startswith(p)), (True, True))
-                    got = sty.edge_keep(got, base, wu, wv)
-                    composed = key.startswith(("urban_facade", "urban_shopfront", "urban_mansard"))
+                    # toward its edges it returns to the start, in its own colour (returning to the
+                    # start's left a pale frame round every repeat)
+                    got = sty.edge_keep(got, tone_to(base, got), wu, wv)
                     hold = own_material if own_material is not None else (ref if ref is not photo else None)
-                    if hold is not None and not composed:
-                        # the colour of the photograph's own patch or of the agent's clean reference
-                        from pipeline.terrain.material_tiles import match_albedo
-                        new = match_albedo(got, hold)
-                    else:
+                    styling = (restyle is not None and photo is not None and e.get("agent_decision") is not None
+                               and not key.startswith(("urban_shopfront", "urban_mansard")))
+                    def held(g):
+                        if hold is not None and not composed and (own_material is not None or shows_surface(hold)):
+                            # the colour of the photograph's own patch or of the agent's clean reference
+                            from pipeline.terrain.material_tiles import match_albedo
+                            return match_albedo(g, hold)
                         # the repaint drifts in colour: hold it to the source again, without adding noise
-                        new = sty.restyle(got, style, role, seed, add_detail=False, brushwork=0.35, strength=0.6, **kw)
+                        return sty.restyle(g, style, role, seed, add_detail=False, brushwork=0.35, strength=0.6, **kw)
+                    new = held(got)
+                    # Variants for the atlas (variation.atlas): the accepted repaint repainted again, gently,
+                    # from other seeds -- the same stones with other stains. (Repainting the start again
+                    # at full strength gave other layouts: setts of another size, a carved relief on a
+                    # coping; laid side by side they made a patchwork.) Each returns to the first at its
+                    # edges, so any of them tiles against any other.
+                    gots = [got]
+                    if variants is not None and not composed and wu and wv and n_variants > 1:
+                        for j in range(1, n_variants):
+                            g = repaint(got, sty.repaint_prompt(style, material), VARIANT_STRENGTH, seed + sum(map(ord, key)) + 1000 * j)
+                            if g is not None and var.same_layout(got, g, MIN_VARIANT_AGREEMENT)[0]:
+                                gots.append(sty.edge_keep(g, tone_to(got, g), wu, wv))
+                    news = [new] + [held(g) for g in gots[1:]]
+                    if len(news) > 1:
+                        variants[id(new)] = news
+                    if styling:
+                        # The Material Director's `transfer`, done after every repaint (the two models
+                        # do not fit on one card together): see the pass below.
+                        pending.append((key, gots, news, material, hold, seed + sum(map(ord, key)), composed, wu, wv))
             except Exception as exc:     # noqa: BLE001 -- the colour-matched texture stands
                 log(f"urban texture {key}: repaint failed ({type(exc).__name__}: {exc}); colour-matched only")
         done[id(img)] = new
         out[key] = new
         report[key] = {"role": role, "before": before, "after": sty.distance(new, style, role)}
+    # The Material Director's `transfer`: each repainted surface redrawn in the look of the
+    # photograph (material_director/transfer.py: a style-only image reference). What the pass
+    # may change is the surface's colour and grain, never its layout or scale (variation.
+    # lock_structure: on the bridge it had turned paving into slabs metres across, cracked).
+    #   * a reference that shows a surface (64 px and more on its short side, no longer than
+    #     four times that) is the look, and the colour (lightness moved 40 at most);
+    #   * a thinner or smaller one (a far quay wall is a band 20 px high) is the colour only,
+    #     and that in part: lightness moved 25 at most and half the hue (the strip is in shade,
+    #     and shade is dark and blue); the photograph as a whole is the look, and gives no
+    #     colour (it is mostly water and sky);
+    #   * a reference that is mostly water, sky or foliage gives no colour: the surface keeps
+    #     the picture's measured tone for its role, as before.
+    # A facade's composed bay is left less far, so its windows stay where the block's bays are;
+    # a drawn shopfront and dormer are not redrawn (they came back melted). Each plain tile is
+    # variant (the same start repainted from other seeds) is redrawn the same way. A failure
+    # leaves the colour-held repaint.
+    for key, gots, fallbacks, material, hold, sd, composed, wu, wv in pending:
+        try:
+            surface = hold is not None and shows_surface(hold)
+            colour = tone_source(hold) if hold is not None else None
+            if colour is None:
+                surface = False
+            made = []
+            for j, (got, fallback) in enumerate(zip(gots, fallbacks)):
+                start = (fallback.convert("RGB") if colour is None else
+                         tone_to(got, colour, 40.0 if surface else 25.0, 1.0 if surface else 0.5))
+                styled = restyle(start, material, hold if surface else photo, sd + 101 * j, composed, whole=not surface)
+                if styled is None:
+                    break
+                styled = var.lock_structure(start, styled, (wu, wv))
+                if not surface:
+                    styled = tone_to(styled, start)
+                made.append(sty.edge_keep(styled, start, wu, wv))
+            if not made:
+                continue
+        except Exception as exc:  # noqa: BLE001
+            log(f"urban texture {key}: style transfer failed ({type(exc).__name__}: {exc}); colour-held repaint")
+            continue
+        old = out[key]
+        for k in out:
+            if out[k] is old:
+                out[k] = made[0]
+                report.setdefault(k, {})["transfer"] = "the reference's look" if surface else "the photograph's look" + (
+                    ", the reference's colour in part" if colour is not None else "")
+        if variants is not None:
+            variants.pop(id(old), None)
+            if len(made) > 1:
+                variants[id(made[0])] = made
+        log(f"urban texture {key}: redrawn in the look of " + (f"its reference ({hold.width}x{hold.height} px)" if surface else
+            "the photograph" + (f", toward the colour of its reference ({hold.width}x{hold.height} px)" if colour is not None else
+                                (" (its reference is mostly water, sky or foliage: no colour taken)" if hold is not None else "")))
+            + (f"; {len(made)} variants" if len(made) > 1 else ""))
     return report
 
 
 def build_textures(generate: Optional[Callable[[str, int, int], Optional[Image.Image]]] = None,
                    seed: int = 0, built_rgb: Optional[tuple] = None, log: Callable[[str], None] = print,
                    style=None, repaint: Optional[Callable] = None, report: Optional[dict] = None, where: str = "",
-                   lamps_lit: bool = False, materials: Optional[dict] = None, photo: Optional[Image.Image] = None) -> dict:
+                   lamps_lit: bool = False, materials: Optional[dict] = None, photo: Optional[Image.Image] = None,
+                   restyle: Optional[Callable] = None, repeats: Optional[dict] = None, atlas_n: int = 4,
+                   atlas_cell: int = 512) -> dict:
     """{mesh key: PIL image} for every urban mesh key. `generate(prompt, size, seed)` makes a
     seamless material (None: procedural only). With `style` (urban/style.py's measurement
     of the source picture) every texture is then moved to the picture's look (apply_style);
@@ -719,7 +865,7 @@ def build_textures(generate: Optional[Callable[[str, int, int], Optional[Image.I
             stone = tint_match(stone, built_rgb, 0.5)
     for v in range(3):
         for n in (5, 6):
-            out[f"urban_facade_{v}_{n}"] = facade_column(v, n, stone=stone, seed=seed)
+            out[f"urban_facade_{v}_{n}"] = facade_column(v, n, stone=stone, seed=seed, repeats=FACADE_REPEATS if repeats is not None else 1)
     for k in range(3):
         out[f"urban_shopfront_{k}"] = shopfront_bay(stone=stone, seed=seed + 5 * k, awning=k)
     out["urban_mansard"] = mansard_bay(seed=seed, zinc=(out["urban_zinc"] if id(out["urban_zinc"]) in locked else gen.get("urban_zinc")))
@@ -737,8 +883,39 @@ def build_textures(generate: Optional[Callable[[str, int, int], Optional[Image.I
                 out[k] = _recolour(out[k], tuple(float(v) for v in dark))
                 locked.add(id(out[k]))
             log(f"urban metalwork: the photographed paint's colour {tuple(int(v) for v in dark)}")
+    variants: dict = {}
     if style is not None:
-        rep = apply_style(out, style, repaint, seed, log, where=where, materials=materials, photo=photo, locked=locked)
+        rep = apply_style(out, style, repaint, seed, log, where=where, materials=materials, photo=photo, locked=locked,
+                          restyle=restyle, variants=variants if repeats is not None else None)
         if report is not None:
             report.update(rep)
+    if repeats is not None:
+        # The repeat broken up (variation.atlas): each plain tile becomes atlas_n x atlas_n repeats in
+        # one image, and `repeats` tells the caller what to divide that mesh's UVs by.
+        for k in out:
+            if k.startswith("urban_facade"):
+                repeats[k] = (FACADE_REPEATS, 1)
+        made: dict[int, Image.Image] = {}
+        for k in sorted(out):
+            n = next((v for p, v in ATLAS.items() if k.startswith(p)), None)
+            if n is None or atlas_n < 2 or out[k].mode == "RGBA":
+                continue
+            img = out[k]
+            if id(img) not in made:
+                tile_m = next((v[0] for p, v in TILE_M.items() if k.startswith(p)), 4.0)
+                made[id(img)] = var.atlas(variants.get(id(img)) or [img], n=atlas_n, cell=atlas_cell, seed=seed + sum(map(ord, k)),
+                                          tile_m=tile_m, wrap=n, blocks=k not in ("urban_asphalt", "urban_road", "urban_bridge_road"),
+                                          flip_v=_role(k) in ("paving", "road"))
+                log(f"urban texture {k}: {atlas_n} repeats a side in one image, {len(variants.get(id(img)) or [img])} variant(s), "
+                    f"repeat now {tile_m * atlas_n:g} m")
+            out[k] = made[id(img)]
+            repeats[k] = (atlas_n if n[0] else 1, atlas_n if n[1] else 1)
+        if repeats.get("urban_ashlar") and "urban_quaywall" in out:
+            # the river face is the same masonry as it now stands, darker and greener toward the water
+            # line of each repeat (made before the styling above, it had kept the unstyled stone)
+            qa = np.asarray(out["urban_ashlar"].convert("RGB"), dtype=np.float32)
+            nv = repeats["urban_ashlar"][1]
+            rows = np.tile(np.linspace(0.0, 1.0, qa.shape[0] // nv), nv)[:qa.shape[0], None, None]
+            out["urban_quaywall"] = _to_img(qa * (0.80 - 0.14 * rows) * np.array([0.98, 1.0, 0.97]))
+            repeats["urban_quaywall"] = repeats["urban_ashlar"]
     return out

@@ -52,7 +52,10 @@ class UrbanRiverbankConfiguration(PipelineStageConfiguration):
     def __init__(self, name: str, device, torch_dtype: Any, log: Logger, keys=None, seed: int = 0,
                  generate_textures: bool = True, texture_steps: int = 28, texture_guidance: float = 3.5,
                  lora_scale: float = 0.8, match_source_style: bool = True, repaint_textures: bool = True,
-                 repaint_max_px: int = 1536, reference_scale: float = 0.0, **geometry):
+                 repaint_max_px: int = 1536, reference_scale: float = 0.0, style_transfer: bool = True,
+                 style_scale: float = 1.5, style_strength: float = 0.7, style_photo_scale: float = 1.0,
+                 style_photo_strength: float = 0.6, break_repeats: bool = True,
+                 atlas_repeats: int = 4, **geometry):
         super().__init__(name, device, torch_dtype, log, keys, seed=seed)
         self.generate_textures = bool(generate_textures)
         # The invented surfaces take their look from the picture (pipeline/urban/style.py):
@@ -65,6 +68,19 @@ class UrbanRiverbankConfiguration(PipelineStageConfiguration):
         # reference's contents into the texture (material_director/transfer.py); the reference then
         # gives the repaint its material words and its colour only.
         self.reference_scale = float(reference_scale)
+        # The Material Director's `transfer`: a repainted texture is redrawn in the look of the
+        # photograph's nearest related surface by a style-only image reference (SDXL with the
+        # IP-Adapter on its style block; material_director/transfer.py).
+        self.style_transfer = bool(style_transfer)
+        self.style_scale = float(style_scale)
+        self.style_strength = float(style_strength)
+        # with the photograph as a whole for the look (no part of it shows the surface)
+        self.style_photo_scale = float(style_photo_scale)
+        self.style_photo_strength = float(style_photo_strength)
+        # Each plain tile laid out as atlas_repeats x atlas_repeats varied repeats in one image
+        # (pipeline/urban/variation.py), so a stain is not seen again every four metres.
+        self.break_repeats = bool(break_repeats)
+        self.atlas_repeats = int(atlas_repeats)
         self.texture_steps = int(texture_steps)
         self.texture_guidance = float(texture_guidance)
         self.lora_scale = float(lora_scale)
@@ -139,13 +155,15 @@ def _built_colour(context: PipelineContext) -> Optional[tuple]:
         return None
 
 
-def textured(tm: trimesh.Trimesh, image: PILImage.Image, roughness: float = 0.85) -> trimesh.Trimesh:
-    """The mesh with one base-colour texture; an RGBA image is a cut-out (glTF MASK)."""
+def textured(tm: trimesh.Trimesh, image: PILImage.Image, roughness: float = 0.85, repeats=(1, 1)) -> trimesh.Trimesh:
+    """The mesh with one base-colour texture; an RGBA image is a cut-out (glTF MASK).
+    `repeats`: how many of the mesh's texture repeats the image holds (u, v): its UVs are
+    divided by them (materials.build_textures' atlases)."""
     from trimesh.visual.material import PBRMaterial
     out = trimesh.Trimesh(tm.vertices, tm.faces, process=False)
     cut = image.mode == "RGBA"
     out.visual = trimesh.visual.TextureVisuals(
-        uv=np.asarray(tm.visual.uv),
+        uv=np.asarray(tm.visual.uv, dtype=np.float64) / np.asarray(repeats, dtype=np.float64),
         material=PBRMaterial(baseColorTexture=image if cut else image.convert("RGB"), metallicFactor=0.0,
                              roughnessFactor=roughness, doubleSided=True,
                              alphaMode="MASK" if cut else None, alphaCutoff=0.5 if cut else None))
@@ -317,6 +335,8 @@ class UrbanRiverbankStage(PipelineStage):
         super().__init__(config)
         self._gen = None
         self._redux = None
+        self._styler = None
+        self._repeats: dict = {}
 
     def _generator(self):
         """FLUX.1-dev with the seamless-texture LoRA (the near plate's model), cached by prompt."""
@@ -405,6 +425,54 @@ class UrbanRiverbankStage(PipelineStage):
             return img
         return repaint
 
+    def model_names(self) -> list[str]:
+        if self.config.style_transfer and self.config.generate_textures:
+            from pipeline.material_director.transfer import STYLE_MODEL_NAMES
+            return list(STYLE_MODEL_NAMES)
+        return []
+
+    def _restyler(self):
+        """The style-only reference pass (material_director/transfer.StyleReference), cached by
+        the start image, the reference, the prompt and the settings."""
+        cfg: UrbanRiverbankConfiguration = self.config
+        cache = ROOT / "cache" / "urban-materials"
+        cache.mkdir(parents=True, exist_ok=True)
+
+        def restyle(image: PILImage.Image, prompt: str, reference: PILImage.Image, seed: int, composed: bool = False,
+                    tone: Optional[PILImage.Image] = None, max_dl: float = 100.0, whole: bool = False) -> Optional[PILImage.Image]:
+            src, ref = image.convert("RGB"), reference.convert("RGB")
+            scale = cfg.style_photo_scale if whole else cfg.style_scale
+            strength = cfg.style_photo_strength if whole else cfg.style_strength
+            strength = min(strength, 0.45) if composed else strength
+            tone_tag = f"|tone:{hashlib.sha1(tone.convert('RGB').tobytes()).hexdigest()[:12]}:{max_dl:g}" if tone is not None else ""
+            h = hashlib.sha1(src.tobytes() + ref.tobytes() + f"|{src.size}|{ref.size}|{prompt}|{seed}|{scale:g}|{strength:g}{tone_tag}"
+                             .encode()).hexdigest()[:16]
+            path = cache / f"style_{h}.png"
+            if path.is_file():
+                return PILImage.open(path).convert("RGB")
+            if self._styler is None:
+                import torch
+                if self._gen is not None:       # FLUX fills the card; every repaint is done by now
+                    try:
+                        self._gen.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    self._gen = None
+                    import gc
+                    gc.collect()
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                from pipeline.material_director.transfer import StyleReference
+                device = self.config.device
+                if torch.cuda.is_available():   # the card with the most room: FLUX may still be resident on one
+                    device = f"cuda:{max(range(torch.cuda.device_count()), key=lambda i: torch.cuda.mem_get_info(i)[0])}"
+                self._styler = StyleReference(device)
+            img = self._styler.restyle(src, prompt, ref, scale=scale, strength=strength, seed=seed,
+                                       size=min(1024, cfg.repaint_max_px), tone=tone, max_dl=max_dl)
+            img.save(path)
+            return img
+        return restyle
+
     @staticmethod
     def _place_words(context: PipelineContext) -> str:
         """The Scene Plan's place, short, for the repaint prompts ("in <place>")."""
@@ -459,7 +527,13 @@ class UrbanRiverbankStage(PipelineStage):
                                       built_rgb=_built_colour(context), log=self.log_info, style=st,
                                       repaint=self._repainter() if (st is not None and cfg.generate_textures and cfg.repaint_textures) else None,
                                       report=report, where=self._place_words(context),
-                                      lamps_lit=self._lamps_lit(context))
+                                      lamps_lit=self._lamps_lit(context),
+                                      repeats=self._repeats if cfg.break_repeats else None, atlas_n=cfg.atlas_repeats,
+                                      restyle=self._restyler() if (st is not None and cfg.generate_textures and cfg.repaint_textures
+                                                                   and cfg.style_transfer and not st.painted) else None)
+        if self._styler is not None:
+            self._styler.close()
+            self._styler = None
         if st is not None:
             de = [(v["before"] or {}).get("delta_e") for v in report.values() if v.get("before")]
             da = [(v["after"] or {}).get("delta_e") for v in report.values() if v.get("after")]
@@ -570,7 +644,7 @@ class UrbanRiverbankStage(PipelineStage):
                  "urban_lamp": 0.5, "urban_bollard": 0.5}
         for key, tm in dressing.meshes.items():
             img = textures.get(key) or textures["urban_ashlar"]
-            context.add_mesh(key, Mesh(textured(tm, img, rough.get(key, 0.85))))
+            context.add_mesh(key, Mesh(textured(tm, img, rough.get(key, 0.85), self._repeats.get(key if key in textures else "urban_ashlar", (1, 1)))))
         # Trees: the species meshes' own height and a placed instance's LODs to copy.
         tree_lods = {}
         for k in tree_keys:
@@ -617,7 +691,7 @@ class UrbanRiverbankStage(PipelineStage):
         for key, tm in meshes.items():
             base = key[len("camera_"):]
             img = textures.get(base) or textures["urban_ashlar"]
-            context.add_mesh(key, Mesh(textured(tm, img, rough.get(base, 0.85))))
+            context.add_mesh(key, Mesh(textured(tm, img, rough.get(base, 0.85), self._repeats.get(base if base in textures else "urban_ashlar", (1, 1)))))
             obj = Object3D.mesh(key, float(tmpl.position["x"]), float(tmpl.position["y"]), float(tmpl.position["z"]))
             obj.name = key
             obj.rotation = dict(tmpl.rotation)

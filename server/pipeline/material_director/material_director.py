@@ -32,8 +32,10 @@ from pipeline.pipeline_stage import PipelineStage, PipelineStageConfiguration
 _ROOT = Path(__file__).resolve().parents[3]
 PLAN_KEY = "material_plan"
 # Photographed things that are no material source.
-MIN_REFERENCE_PX = 64            # short side of a reference crop the image model can read a surface from
-MAX_REFERENCE_ASPECT = 4.0
+# A reference gives its look only (transfer.StyleReference: none of its shapes are drawn), so a
+# thin strip serves; under this it is a handful of pixels and no surface at all.
+MIN_REFERENCE_PX = 12            # short side of a reference crop
+MAX_REFERENCE_ASPECT = 60.0
 NOT_SOURCES = frozenset({"sky", "cloud", "lake", "ocean", "sea", "river", "water", "person", "animal", "bird",
                          "indeterminate", "sun", "moon"})
 
@@ -140,13 +142,12 @@ def resolve(decisions: list[dict], surfaces: list[dict], sources: list[dict], ph
             else:
                 e.update({"how": how, "note": why})
         if e["decision"] == "transfer" and e.get("reference_box"):
-            # A reference is shown to the image model as a picture: a thin strip or a few pixels
-            # shows it no surface, only whatever stands along the strip.
+            # A few pixels show no surface.
             ref = share.crop_box(photo, e["reference_box"])
             if ref is None or min(ref.size) < MIN_REFERENCE_PX or max(ref.size) > MAX_REFERENCE_ASPECT * min(ref.size):
                 size = f"{ref.width}x{ref.height} px" if ref is not None else "empty"
                 e["note"] = ((e.get("note") + "; ") if e.get("note") else "") + \
-                    f"the reference is {size}, too thin or small to show a surface: the photograph as a whole is the reference"
+                    f"the reference is {size}, too small to show a surface: no reference"
                 e["reference_box"] = None
                 e["how"] = None
         if e["decision"] == "transfer" and e["how"] is None:
@@ -189,9 +190,9 @@ class MaterialDirectorStage(PipelineStage):
         return isinstance(rec, dict) and rec.get("schema_version") == SCHEMA_VERSION
 
     def model_names(self) -> list[str]:
-        # the image-reference model its decisions are carried out with (pipeline/material_director/transfer.py)
-        from pipeline.material_director.transfer import MODEL_NAMES
-        return list(MODEL_NAMES)
+        # the style-reference model its `transfer` is carried out with (pipeline/material_director/transfer.py)
+        from pipeline.material_director.transfer import STYLE_MODEL_NAMES
+        return list(STYLE_MODEL_NAMES)
 
     def run(self, context: PipelineContext) -> PipelineContext:
         try:
