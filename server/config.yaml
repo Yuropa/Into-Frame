@@ -2769,6 +2769,10 @@ stages:
     style_photo_strength: 0.6    # strip of far wall gives its colour only; as a style reference it came back as wood grain)
     break_repeats: true          # each plain tile becomes atlas_repeats x atlas_repeats varied repeats in one image (same layout, another grain, each block its own tone, drift and staining over the whole; pipeline/urban/variation.py); the mesh's UVs are divided to match
     atlas_repeats: 4
+    match_seams: true            # invented paving against the ground beside it (the terrain's texture within 8 m): regraded toward it when the tone distance (Lab) is over seam_delta_e
+    seam_delta_e: 8.0
+    seam_max_dl: 15.0
+    retone_trees: false          # street trees in the photographed trees' leaf colour (the Material Director's tree_foliage); off: lit leaf pixels taken as leaf colour and lit again came out yellow-green on Paris
     reference_scale: 0.0         # > 0: the Material Director's reference crop is also shown to the repaint as an image (FLUX.1-Redux tokens at this scale); off: it leaked the crop's contents into textures
     lower_quay_m: 14.0
     upper_rise_m: 5.5            # without a bridge deck to set the street level

@@ -55,7 +55,9 @@ class UrbanRiverbankConfiguration(PipelineStageConfiguration):
                  repaint_max_px: int = 1536, reference_scale: float = 0.0, style_transfer: bool = True,
                  style_scale: float = 1.5, style_strength: float = 0.7, style_photo_scale: float = 1.0,
                  style_photo_strength: float = 0.6, break_repeats: bool = True,
-                 atlas_repeats: int = 4, **geometry):
+                 atlas_repeats: int = 4, match_seams: bool = True, seam_delta_e: float = 8.0, seam_max_dl: float = 15.0,
+                 retone_trees: bool = False,
+                 **geometry):
         super().__init__(name, device, torch_dtype, log, keys, seed=seed)
         self.generate_textures = bool(generate_textures)
         # The invented surfaces take their look from the picture (pipeline/urban/style.py):
@@ -81,6 +83,15 @@ class UrbanRiverbankConfiguration(PipelineStageConfiguration):
         # (pipeline/urban/variation.py), so a stain is not seen again every four metres.
         self.break_repeats = bool(break_repeats)
         self.atlas_repeats = int(atlas_repeats)
+        # Invented paving is compared in tone with the ground beside it and regraded toward it when
+        # they differ by more than seam_delta_e (Lab), by at most seam_max_dl in lightness.
+        self.match_seams = bool(match_seams)
+        self.seam_delta_e = float(seam_delta_e)
+        self.seam_max_dl = float(seam_max_dl)
+        # Street trees retoned to the photographed trees' leaf colour (photo_match.tree_copy). Off: the
+        # photograph's leaf pixels are lit leaves, and taken as the leaves' own colour and lit again they
+        # came out yellower and brighter than the modelled trees (Paris). Needs the light divided out first.
+        self.retone_trees = bool(retone_trees)
         self.texture_steps = int(texture_steps)
         self.texture_guidance = float(texture_guidance)
         self.lora_scale = float(lora_scale)
@@ -337,6 +348,8 @@ class UrbanRiverbankStage(PipelineStage):
         self._redux = None
         self._styler = None
         self._repeats: dict = {}
+        self._mplan = None
+        self._photo = None
 
     def _generator(self):
         """FLUX.1-dev with the seamless-texture LoRA (the near plate's model), cached by prompt."""
@@ -520,8 +533,10 @@ class UrbanRiverbankStage(PipelineStage):
                 photo = (ph.image if hasattr(ph, "image") else ph).convert("RGB")
             except Exception:  # noqa: BLE001
                 photo = None
-            record["materials"] = {sid: {k: e.get(k) for k in ("decision", "how", "source_name", "note")}
+            record["materials"] = {sid: {k: e.get(k) for k in ("rung", "agent_rung", "decision", "how", "source_name", "shaded", "note")}
                                    for sid, e in mplan["surfaces"].items()}
+            record["omitted"] = dict(mplan.get("omit") or {})
+        self._mplan, self._photo = mplan, photo
         textures = mat.build_textures(materials=(mplan or {}).get("surfaces") if photo is not None else None, photo=photo,
                                       generate=self._generator() if cfg.generate_textures else None, seed=cfg.seed,
                                       built_rgb=_built_colour(context), log=self.log_info, style=st,
@@ -529,6 +544,7 @@ class UrbanRiverbankStage(PipelineStage):
                                       report=report, where=self._place_words(context),
                                       lamps_lit=self._lamps_lit(context),
                                       repeats=self._repeats if cfg.break_repeats else None, atlas_n=cfg.atlas_repeats,
+                                      omit=(mplan or {}).get("omit") if photo is not None else None,
                                       restyle=self._restyler() if (st is not None and cfg.generate_textures and cfg.repaint_textures
                                                                    and cfg.style_transfer and not st.painted) else None)
         if self._styler is not None:
@@ -640,6 +656,42 @@ class UrbanRiverbankStage(PipelineStage):
         dressing.meshes["urban_bench"] = rb.bench_mesh()
         dressing.meshes["urban_bollard"] = rb.bollard_mesh()
         textures = self._styled_textures(context, record)
+        from pipeline.material_director.material_director import entry, omitted
+        from pipeline.urban import photo_match as pm
+        if omitted(self._mplan, "urban_street_furniture"):
+            n0 = len(dressing.instances)
+            dressing.instances = [i for i in dressing.instances if i.kind == "tree"]
+            for k in ("urban_lamp", "urban_bench", "urban_bollard"):
+                dressing.meshes.pop(k, None)
+            self.log_info(f"  no street furniture here (the Material Director): {n0 - len(dressing.instances)} lamps, benches and bollards not placed")
+        # Seams: the invented paving against the ground beside it, as the terrain's texture has it.
+        if cfg.match_seams:
+            try:
+                foot = np.concatenate([np.asarray(dressing.meshes[k].vertices)[:, [0, 2]] for k in ("urban_cobbles", "urban_flagstones")
+                                       if k in dressing.meshes] or [np.zeros((0, 2))])
+                beside = pm.ground_beside(terrain.mesh, foot, above_y=water_y + 0.5)
+                if beside is not None:
+                    from pipeline.material_director.transfer import tone_to
+                    src = PILImage.fromarray(beside.astype(np.uint8).reshape(-1, 1, 3), "RGB")
+                    seams, moved = {}, {}
+                    for k in ("urban_cobbles", "urban_flagstones", "urban_bridge_walk"):
+                        if k not in textures or k not in dressing.meshes:
+                            continue
+                        before = pm.seam_tone(textures[k], beside)
+                        seams[k] = {"before": before}
+                        if before["delta_e"] > cfg.seam_delta_e:
+                            if id(textures[k]) not in moved:
+                                moved[id(textures[k])] = tone_to(textures[k], src, cfg.seam_max_dl, 0.0)   # lightness only: the ground's colour is the light's as much as its own
+                            textures[k] = moved[id(textures[k])]
+                            seams[k]["after"] = pm.seam_tone(textures[k], beside)
+                        self.log_info(f"  seam {k}: tone distance to the ground beside it {before['delta_e']} (lightness {before['delta_l']:+})"
+                                      + (f" -> {seams[k]['after']['delta_e']} after regrading the invented side" if "after" in seams[k]
+                                         else f", within {cfg.seam_delta_e}: left"))
+                    record["seams"] = seams
+                else:
+                    self.log_info("  seams: no photographed ground beside the invented paving to compare with")
+            except Exception as exc:  # noqa: BLE001
+                self.log_warning(f"seam tone check failed ({type(exc).__name__}: {exc})")
         rough = {"urban_asphalt": 0.95, "urban_road": 0.95, "urban_bridge_road": 0.95, "urban_zinc": 0.6, "urban_mansard": 0.6,
                  "urban_lamp": 0.5, "urban_bollard": 0.5}
         for key, tm in dressing.meshes.items():
@@ -652,6 +704,41 @@ class UrbanRiverbankStage(PipelineStage):
             h = float(m.mesh.extents[1]) if m is not None else None
             lods = next((o.lods for o in scene.objects if o.mesh == k and o.lods), None)
             tree_lods[k] = (h, lods)
+        # Street trees in the photographed trees' colour (the Material Director's tree_foliage and
+        # tree_bark): a retoned copy of each species mesh the dressing plants, under a key of its own.
+        try:
+            fol_e, bark_e = entry(self._mplan, "tree_foliage"), entry(self._mplan, "tree_bark")
+            from pipeline.material_director.share import crop_box
+            # the whole photographed thing when the agent named one: its sunlit and shaded leaves together are
+            # the colour a crown has (a small sunlit box alone gave yellow-green trees)
+            box = lambda e: ((e or {}).get("source_box") or (e or {}).get("patch_box") or (e or {}).get("reference_box")
+                             or (e or {}).get("tone_box"))
+            fol = pm.foliage_pixels(crop_box(self._photo, box(fol_e))) if self._photo is not None and box(fol_e) else None
+            brk = pm.bark_pixels(crop_box(self._photo, box(bark_e))) if self._photo is not None and box(bark_e) else None
+            if not cfg.retone_trees:
+                fol = brk = None
+            if fol is not None or brk is not None:
+                used = sorted({i.key for i in dressing.instances if i.kind == "tree"})
+                renamed = {}
+                for k in used:
+                    m = context.input_mesh(k)
+                    copy = pm.tree_copy(m, fol, brk) if m is not None else None
+                    if copy is not None:
+                        renamed[k] = f"{k}_photo"
+                        context.add_mesh(renamed[k], copy)
+                        tree_lods[renamed[k]] = (tree_lods.get(k, (None, None))[0], None)   # its far LODs are the old colour: none
+                for i in dressing.instances:
+                    if i.kind == "tree" and i.key in renamed:
+                        i.key = renamed[i.key]
+                med = lambda px: [int(v) for v in np.median(px, axis=0)] if px is not None else None
+                record["trees_from_photo"] = {"meshes": renamed, "foliage_rgb": med(fol), "bark_rgb": med(brk),
+                                              "foliage_from": (fol_e or {}).get("source_name"), "bark_from": (bark_e or {}).get("source_name")}
+                self.log_info(f"  street trees: {len(renamed)} species meshes retoned to the photographed trees "
+                              f"(foliage {med(fol)}, bark {med(brk)})")
+            else:
+                self.log_info("  street trees: left as modelled" + ("" if cfg.retone_trees else " (retone_trees is off)"))
+        except Exception as exc:  # noqa: BLE001
+            self.log_warning(f"street trees not retoned ({type(exc).__name__}: {exc})")
         terrain_obj = next((o for o in scene.objects if o.mesh == "terrain_mesh"), None)
         tmpl = terrain_obj if terrain_obj is not None else Object3D.mesh("terrain_mesh", 0.0, 0.0, 0.0)
         cam = scene.extrinsics.translation if scene.extrinsics is not None else (0.0, 0.0, 0.0)

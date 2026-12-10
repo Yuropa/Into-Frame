@@ -151,11 +151,40 @@ def even_out(tile: np.ndarray, wrap=(True, True), blocks: bool = True) -> np.nda
         labels, real = _blocks(L * gain / 100.0)
         if len(real) >= 4:
             from scipy import ndimage as ndi
+            # A dark fleck that is no joint (a notch in one slab, a hole in the setts) is the first thing
+            # the eye finds again in the next cell: a dark blob under a twelfth of the tile across, standing
+            # clear of the joints, is painted over with its surroundings.
+            dark, n_dark = ndi.label(labels == 0)
+            if n_dark:
+                s_min = min(L.shape)
+                boxes = ndi.find_objects(dark)
+                fleck = np.zeros(L.shape, bool)
+                for i, sl in enumerate(boxes, start=1):
+                    if sl is not None and max(sl[0].stop - sl[0].start, sl[1].stop - sl[1].start) < s_min / 12.0:
+                        fleck[sl] |= dark[sl] == i
+                if fleck.any() and fleck.mean() < 0.05:
+                    fleck = ndi.binary_dilation(fleck, iterations=max(2, s_min // 200))
+                    for c in range(3):
+                        ch = lab[..., c] if c else L
+                        fill = _blur(np.where(fleck, 0.0, ch), s_min / 40.0, wrap) / np.maximum(_blur((~fleck).astype(np.float32), s_min / 40.0, wrap), 1e-3)
+                        if c:
+                            lab[..., c] = np.where(fleck, fill, ch)
+                        else:
+                            L = np.where(fleck, fill, ch)
+                    labels, real = _blocks(L * gain / 100.0)
             means = np.asarray(ndi.mean(L * gain, labels, real), dtype=np.float32)
             g = np.ones(int(labels.max()) + 1, np.float32)
             g[real] = np.clip(float(np.median(means)) / np.maximum(means, 1.0), 0.6, 1.6)
             gain = gain * _blur(g[labels], max(0.6, min(L.shape) / 1500.0), wrap)
     lab[..., 0] = np.clip(L * gain, 0, 100)
+    # A marked stain (a rust blotch on one block) survives all of the above and is found again in
+    # every cell: what stands out from its surroundings at the scale of a hand to a forearm (a
+    # fortieth to an eighth of the tile) is held to one and a half times the usual.
+    s_min = min(L.shape)
+    for c in range(3):
+        d = _blur(lab[..., c], s_min / 40.0, wrap) - _blur(lab[..., c], s_min / 8.0, wrap)
+        lim = 1.5 * float(d.std()) + 1e-3
+        lab[..., c] -= d - np.clip(d, -lim, lim)
     return np.clip(lab2rgb(lab), 0, 1).astype(np.float32) * 255.0
 
 

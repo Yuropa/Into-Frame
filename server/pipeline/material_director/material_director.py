@@ -4,7 +4,8 @@ photograph (share.py): which patch, at what scale, usable directly, grown, or on
 reference.
 
 Input   ContextKey.INPUT, OBJECT_COUNT, metadata_<i>, SCENE_PLAN, DEPTH (optional)
-Output  "material_plan": {"schema_version", "surfaces": {<surface id>: {
+Output  "material_plan": {"schema_version", "omit": {<optional element id>: why}, "surfaces": {<surface id>: {
+            "rung": "share" | "related" | "colour" | "generate", "agent_rung", "shaded",
             "decision": "share" | "transfer", "how": "direct" | "grown" | "reference" | "photo",
             "source", "source_name", "patch_box", "reference_box", "tone_box", "m_per_px", "material", "why", "note"}},
           "summary", "model", "usage"}
@@ -55,8 +56,46 @@ def _urban_surfaces(context: PipelineContext) -> list[dict]:
         return []
 
 
+def _tree_surfaces(context: PipelineContext) -> list[dict]:
+    """The invented street trees' leaves and bark (Urban Riverbank plants the plan's broadleaf
+    species along its quays), when that dressing is built."""
+    if not _urban_surfaces(context):
+        return []
+    try:
+        species = context.input_object(ContextKey.SPECIES_MESHES) or {}
+        names = sorted({str(v.get("species") or "") for k, v in species.items()
+                        if k.startswith("category_mesh_tree_") and "variant_of" not in v
+                        and not any(w in str(v.get("form") or "").lower() for w in ("weep", "conifer", "palm", "column"))} - {""})
+    except Exception:  # noqa: BLE001
+        names = []
+    if not names:
+        return []
+    kind = ", ".join(names[:3])
+    return [{"id": "tree_foliage", "what": f"the leaves of the invented street trees ({kind}): modelled crowns, their colour and "
+                                           f"depth of shade to be the photographed trees'", "tile_m": 1.0, "maker": "Urban Riverbank"},
+            {"id": "tree_bark", "what": f"the trunks and branches of those trees ({kind})", "tile_m": 1.0, "maker": "Urban Riverbank"}]
+
+
+def _urban_elements(context: PipelineContext) -> list[dict]:
+    """What the urban dressing adds that a place may not have."""
+    if not _urban_surfaces(context):
+        return []
+    try:
+        from pipeline.urban import materials as mat
+        return [dict(e) for e in mat.OPTIONAL_ELEMENTS]
+    except Exception:  # noqa: BLE001
+        return []
+
+
 # Each returns [{"id", "what", "tile_m"}] for the surfaces its stage will invent in this scene.
-SURFACE_PROVIDERS: list[Callable[[PipelineContext], list[dict]]] = [_urban_surfaces]
+SURFACE_PROVIDERS: list[Callable[[PipelineContext], list[dict]]] = [_urban_surfaces, _tree_surfaces]
+# Each returns [{"id", "what"}] for the optional elements its stage would add: the agent may say to leave one out.
+ELEMENT_PROVIDERS: list[Callable[[PipelineContext], list[dict]]] = [_urban_elements]
+
+
+def omitted(plan: Optional[dict], element: str) -> bool:
+    """True when the plan says not to invent this optional element."""
+    return bool(plan) and element in (plan.get("omit") or {})
 
 
 def plan_for(context: PipelineContext) -> Optional[dict]:
@@ -114,19 +153,27 @@ def metres_per_pixel(context: PipelineContext, photo: Image.Image, box) -> Optio
 
 def resolve(decisions: list[dict], surfaces: list[dict], sources: list[dict], photo: Image.Image,
             m_per_px: Callable[[list], Optional[float]] = lambda box: None) -> dict:
-    """The agent's decisions worked out against the photograph: {surface id: entry}. A share
-    whose patch cannot hold a texture becomes a transfer toward that patch, and says so."""
+    """The agent's decisions worked out against the photograph: {surface id: entry}. Each
+    entry carries the rung the agent chose (`agent_rung`) and the one that holds (`rung`):
+    a patch that cannot hold a texture drops a share or related to colour, and a colour box
+    of a handful of pixels drops to generate; `note` says so."""
     by_id = {s["id"]: s for s in surfaces}
     names = {int(s["idx"]): s.get("name") for s in sources}
+    W, H = photo.size
+    boxes = {int(s["idx"]): [round(s["box"][0] / W, 4), round(s["box"][1] / H, 4), round(s["box"][2] / W, 4), round(s["box"][3] / H, 4)]
+             for s in sources}
     out = {}
     for d in decisions:
         s = by_id.get(d.get("surface"))
         if s is None:
             continue
-        e = {"decision": d["decision"], "how": None, "source": d.get("source"),
+        rung = d.get("rung") or ("share" if d["decision"] == "share" else ("colour" if d.get("reference_box") else "generate"))
+        e = {"decision": d["decision"], "how": None, "rung": rung, "agent_rung": rung, "source": d.get("source"),
              "source_name": names.get(d.get("source")) if d.get("source") is not None else None,
-             "patch_box": d.get("patch_box"), "reference_box": d.get("reference_box"), "m_per_px": None,
-             "material": d.get("material") or s["what"], "why": d.get("why") or "", "agent_decision": d["decision"]}
+             "source_box": boxes.get(d.get("source")) if d.get("source") is not None else None,
+             "patch_box": d.get("patch_box"), "reference_box": d.get("reference_box"), "shaded": bool(d.get("shaded")),
+             "m_per_px": None, "material": d.get("material") or s["what"], "why": d.get("why") or "",
+             "agent_decision": d["decision"]}
         if d.get("note"):
             e["note"] = d["note"]
         if d["decision"] == "share":
@@ -136,13 +183,13 @@ def resolve(decisions: list[dict], surfaces: list[dict], sources: list[dict], ph
             e["m_per_px"] = round(float(mpp), 5) if mpp else None
             if how == "none":
                 # Too little of the material to be a texture; its colour is still the material's own.
-                e.update({"decision": "transfer", "how": "reference", "reference_box": d.get("patch_box"), "patch_box": None,
-                          "tone_box": d.get("patch_box"),
-                          "note": f"shared material, but {why}: restyled toward that patch instead"})
+                e.update({"decision": "transfer", "how": "reference", "rung": "colour", "reference_box": d.get("patch_box"),
+                          "patch_box": None, "tone_box": d.get("patch_box"),
+                          "note": f"{rung}, but {why}: its colour instead"})
             else:
                 e.update({"how": how, "note": why})
         if e["decision"] == "transfer" and e.get("reference_box"):
-            # A few pixels show no surface.
+            # A few pixels show no surface and no dependable colour.
             ref = share.crop_box(photo, e["reference_box"])
             if ref is None or min(ref.size) < MIN_REFERENCE_PX or max(ref.size) > MAX_REFERENCE_ASPECT * min(ref.size):
                 size = f"{ref.width}x{ref.height} px" if ref is not None else "empty"
@@ -150,14 +197,17 @@ def resolve(decisions: list[dict], surfaces: list[dict], sources: list[dict], ph
                     f"the reference is {size}, too small to show a surface: no reference"
                 e["reference_box"] = None
                 e["how"] = None
+                e["rung"] = "generate"
         if e["decision"] == "transfer" and e["how"] is None:
             e["how"] = "reference" if e.get("reference_box") else "photo"
+            e["rung"] = "colour" if e.get("reference_box") else "generate"
         out[d["surface"]] = e
     # A surface the agent left out keeps what its stage did before; it is listed so that shows.
     for sid in by_id:
-        out.setdefault(sid, {"decision": "transfer", "how": "photo", "source": None, "source_name": None, "patch_box": None,
-                             "reference_box": None, "m_per_px": None, "material": by_id[sid]["what"],
-                             "why": "", "agent_decision": None, "note": "no decision from the agent"})
+        out.setdefault(sid, {"decision": "transfer", "how": "photo", "rung": "generate", "agent_rung": None, "source": None,
+                             "source_name": None, "patch_box": None, "reference_box": None, "shaded": False, "m_per_px": None,
+                             "material": by_id[sid]["what"], "why": "", "agent_decision": None,
+                             "note": "no decision from the agent"})
     return out
 
 
@@ -226,25 +276,31 @@ class MaterialDirectorStage(PipelineStage):
         director = MaterialDirector(cfg.model, cfg.cache_dir, cfg.max_usd_per_run, cfg.no_api, cfg.refresh, cfg.timeout_s,
                                     cfg.retries, cfg.max_tokens, cfg.base_url, cfg.key_service, cfg.key_user,
                                     log=self.log_info, warn=self.log_warning, name=self.name)
-        record = director.decide(pil, photo_sha256(pil), surfaces, sources, plan_words, out_dir=self.output)
+        elements = [e for provider in ELEMENT_PROVIDERS for e in provider(context)]
+        record = director.decide(pil, photo_sha256(pil), surfaces, sources, plan_words, out_dir=self.output, elements=elements)
         if record is None:
             context.add_object(PLAN_KEY, {**empty, "note": "no agent decision (call refused or failed)"})
             return context
         resolved = resolve(record.get("decisions") or [], surfaces, sources, pil,
                            lambda box: metres_per_pixel(context, pil, box))
-        plan = {"schema_version": SCHEMA_VERSION, "surfaces": resolved, "summary": record.get("summary", ""),
+        plan = {"schema_version": SCHEMA_VERSION, "surfaces": resolved, "omit": record.get("omit") or {},
+                "summary": record.get("summary", ""),
                 "model": record.get("model"), "usage": record.get("usage"), "source": record.get("source")}
         for sid, e in resolved.items():
             src = f" from {e['source_name']!r}" if e.get("source_name") else ""
-            self.log_info(f"  {sid}: {e['decision']} ({e['how']}){src} -- {e.get('note') or e.get('why')}")
+            self.log_info(f"  {sid}: {e['rung']}" + (f" (asked: {e['agent_rung']})" if e.get("agent_rung") not in (None, e["rung"]) else "")
+                          + f"{src}{' (in shade)' if e.get('shaded') else ''} -- {e.get('note') or e.get('why')}")
+        for el, why in (plan["omit"] or {}).items():
+            self.log_info(f"  not invented here: {el} -- {why}")
         if self.output is not None:
             (self.output / "decisions.json").write_text(json.dumps(plan, indent=1))
             for sid, e in resolved.items():
                 crop = share.crop_box(pil, e.get("patch_box") or e.get("reference_box"))
                 if crop is not None:
                     crop.save(self.output / f"patch_{sid}.png")
-        n_share = sum(1 for e in resolved.values() if e["decision"] == "share")
-        self.log_info(f"Material Director: {n_share} surface(s) share a photographed material, "
-                      f"{len(resolved) - n_share} are restyled toward the photograph")
+        from collections import Counter
+        rungs = Counter(e["rung"] for e in resolved.values())
+        self.log_info("Material Director: " + ", ".join(f"{rungs[r]} {r}" for r in ("share", "related", "colour", "generate") if rungs[r])
+                      + (f"; {len(plan['omit'])} optional element(s) not invented" if plan["omit"] else ""))
         context.add_object(PLAN_KEY, plan)
         return context

@@ -486,8 +486,8 @@ def build_view(run_dir: Path, config_path: Path = DEFAULT_CONFIG, title: Optiona
         md = Path(run_dir) / "Material Director" / "decisions.json"
         if md.is_file():
             mats = json.loads(md.read_text())
-            g.meta["materials"] = {"summary": mats.get("summary"), "surfaces": {
-                sid: {k: e.get(k) for k in ("decision", "how", "source", "source_name", "patch_box", "reference_box", "material", "why", "note")}
+            g.meta["materials"] = {"summary": mats.get("summary"), "omit": mats.get("omit") or {}, "surfaces": {
+                sid: {k: e.get(k) for k in ("rung", "agent_rung", "decision", "how", "source", "source_name", "patch_box", "reference_box", "shaded", "material", "why", "note")}
                 for sid, e in (mats.get("surfaces") or {}).items()}}
     except Exception:  # noqa: BLE001
         pass

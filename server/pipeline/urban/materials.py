@@ -293,9 +293,10 @@ def facade_bay(variant: int, px_per_m: int = 160, stone: Optional[Image.Image] =
 
 
 def shopfront_bay(px_per_m: int = 120, stone: Optional[Image.Image] = None, seed: int = 0,
-                  bay_m: float = 3.4, height_m: float = 4.4, awning: int = 0) -> Image.Image:
+                  bay_m: float = 3.4, height_m: float = 4.4, awning: int = 0, plain: bool = False) -> Image.Image:
     """One ground-floor bay: rusticated stone pier and a dark shop window or doorway, an
-    awning in one of a few colours across the bay."""
+    awning in one of a few colours across the bay. `plain`: no shop -- the rusticated stone
+    with one tall dark opening in a stone surround (a door or a window, by the seed)."""
     rng = _rng(seed + 11)
     W, H = int(bay_m * px_per_m), int(height_m * px_per_m)
     m = px_per_m
@@ -306,6 +307,15 @@ def shopfront_bay(px_per_m: int = 120, stone: Optional[Image.Image] = None, seed
         a[y:y + 4] *= 0.7
     img = _to_img(a)
     d = ImageDraw.Draw(img)
+    if plain:
+        door = rng.uniform() < 0.35
+        ow = (1.5 if door else 1.2) * m
+        ox0, otop, obot = (W - ow) / 2, (1.0 if door else 1.3) * m, (H if door else H - 1.0 * m)
+        d.rectangle([ox0 - 0.14 * m, otop - 0.2 * m, ox0 + ow + 0.14 * m, obot], fill=tuple(int(min(255, c * 1.05)) for c in tone))
+        g = rng.uniform(30, 60)
+        d.rectangle([ox0, otop, ox0 + ow, obot - (0.0 if door else 0.05 * m)], fill=((58, 46, 36) if door else (int(g), int(g * 1.05), int(g * 1.12))))
+        d.line([(ox0 + ow / 2, otop), (ox0 + ow / 2, obot)], fill=(24, 24, 26), width=max(2, int(0.03 * m)))
+        return img.filter(ImageFilter.GaussianBlur(0.5))
     x0, x1 = 0.35 * m, W - 0.35 * m
     top = 0.9 * m
     d.rectangle([x0, top, x1, H], fill=(28, 30, 32))
@@ -364,7 +374,8 @@ def mansard_bay(px_per_m: int = 120, seed: int = 0, bay_m: float = 3.4, slope_m:
     return img
 
 
-def road_markings(asphalt: Image.Image, width_m: float = 14.0, tile_m: float = 6.0, px_per_m: int = 96) -> Image.Image:
+def road_markings(asphalt: Image.Image, width_m: float = 14.0, tile_m: float = 6.0, px_per_m: int = 96,
+                  paint_lines: bool = True) -> Image.Image:
     """A roadway one texture wide: u along (repeats every tile_m), v across the whole
     width (0..1, no repeat): white edge lines and a dashed centre line on the asphalt."""
     W, H = int(tile_m * px_per_m), int(width_m * px_per_m)
@@ -374,6 +385,8 @@ def road_markings(asphalt: Image.Image, width_m: float = 14.0, tile_m: float = 6
     def band(v0, v1, x0=0, x1=W):
         r0, r1 = int(H - v1 * H), int(H - v0 * H)
         a[r0:r1, x0:x1] = a[r0:r1, x0:x1] * 0.25 + paint * 0.75
+    if not paint_lines:
+        return _to_img(a)
     lw = 0.13 / width_m
     band(0.5 / width_m, 0.5 / width_m + lw)
     band(1 - 0.5 / width_m - lw, 1 - 0.5 / width_m)
@@ -523,6 +536,15 @@ SURFACES = [
     {"id": "urban_zinc", "what": "the buildings' mansard roofs", "tile_m": 3.0},
     {"id": "urban_metalwork", "what": "railings of the bridge and balconies, lamp posts, benches and bollards: painted metal", "tile_m": 1.2},
 ]
+# What the dressing adds that a place may not have; the Material Director may say to leave one out
+# (its plan's `omit`), and the plainer thing is built: a ground floor of stone and plain openings, a
+# road with no paint, no lamps, benches or bollards.
+OPTIONAL_ELEMENTS = [
+    {"id": "urban_shopfronts", "what": "shopfronts with awnings and sign bands along the ground floor of the invented street "
+                                       "buildings (left out: a plain stone ground floor with dark openings)"},
+    {"id": "urban_road_markings", "what": "painted edge and centre lines on the invented roadways (left out: bare asphalt)"},
+    {"id": "urban_street_furniture", "what": "lamp posts, benches and bollards along the invented quays and bridge (left out: none)"},
+]
 # texture key (prefix) -> the surface whose decision it follows
 SURFACE_OF = (("urban_facade", "urban_stone_face"), ("urban_shopfront", "urban_stone_face"), ("urban_mansard", "urban_zinc"),
               ("urban_zinc", "urban_zinc"), ("urban_flagstones", "urban_flagstones"), ("urban_bridge_walk", "urban_flagstones"),
@@ -550,7 +572,7 @@ PHOTO_REFERENCE_SCALE = 0.0
 FACADE_REPEATS = 2       # facade texture repeats laid side by side, each bay its own
 # which way each tile's repeat is broken up by variation.atlas (u, v). A road keeps its v: it
 # runs once across the road's width, with the markings.
-ATLAS = {"urban_ashlar": (True, True), "urban_quaywall": (True, True), "urban_bridge_stone": (True, True),
+ATLAS = {"urban_zinc": (True, True), "urban_ashlar": (True, True), "urban_quaywall": (True, True), "urban_bridge_stone": (True, True),
          "urban_coping": (True, True), "urban_cobbles": (True, True), "urban_flagstones": (True, True),
          "urban_bridge_walk": (True, True), "urban_asphalt": (True, True), "urban_plain": (True, True),
          "urban_road": (True, False), "urban_bridge_road": (True, False)}
@@ -676,7 +698,7 @@ def apply_style(out: dict, style, repaint: Optional[Callable] = None, seed: int 
                     for gentler in (strength - 0.2, None):
                         agree = var.structure_agreement(base, got)
                         a, b = var.feature_scale(base), var.feature_scale(got)
-                        if agree >= MIN_STRUCTURE and not (a > 0 and b > 0 and not 0.6 <= b / a <= 1.6):
+                        if agree >= MIN_STRUCTURE and not (a > 0 and b > 0 and not 0.7 <= b / a <= 1.25):
                             break
                         log(f"urban texture {key}: the repaint left the tile's layout (agreement {agree:.2f}, needs {MIN_STRUCTURE}; "
                             f"features {b / a if a > 0 else 1.0:.2f} times the start's size); "
@@ -747,8 +769,12 @@ def apply_style(out: dict, style, repaint: Optional[Callable] = None, seed: int 
                 surface = False
             made = []
             for j, (got, fallback) in enumerate(zip(gots, fallbacks)):
-                start = (fallback.convert("RGB") if colour is None else
-                         tone_to(got, colour, 40.0 if surface else 25.0, 1.0 if surface else 0.5))
+                # how far the colour is taken: a patch that shows the surface, whole; a colour source the
+                # agent named, whole unless it lies in shade; a strip nobody vouched for, in part
+                named = (materials or {}).get(surface_of(key) or "", {}).get("rung") == "colour"
+                shaded = bool((materials or {}).get(surface_of(key) or "", {}).get("shaded"))
+                max_dl, chroma = (40.0, 1.0) if surface else ((40.0, 1.0) if named and not shaded else (25.0, 0.5 if not named else 0.7))
+                start = fallback.convert("RGB") if colour is None else tone_to(got, colour, max_dl, chroma)
                 styled = restyle(start, material, hold if surface else photo, sd + 101 * j, composed, whole=not surface)
                 if styled is None:
                     break
@@ -783,7 +809,7 @@ def build_textures(generate: Optional[Callable[[str, int, int], Optional[Image.I
                    style=None, repaint: Optional[Callable] = None, report: Optional[dict] = None, where: str = "",
                    lamps_lit: bool = False, materials: Optional[dict] = None, photo: Optional[Image.Image] = None,
                    restyle: Optional[Callable] = None, repeats: Optional[dict] = None, atlas_n: int = 4,
-                   atlas_cell: int = 512) -> dict:
+                   atlas_cell: int = 512, omit: Optional[dict] = None) -> dict:
     """{mesh key: PIL image} for every urban mesh key. `generate(prompt, size, seed)` makes a
     seamless material (None: procedural only). With `style` (urban/style.py's measurement
     of the source picture) every texture is then moved to the picture's look (apply_style);
@@ -852,8 +878,9 @@ def build_textures(generate: Optional[Callable[[str, int, int], Optional[Image.I
     out["urban_quaywall"] = _to_img(qa * (0.80 - 0.14 * rows) * np.array([0.98, 1.0, 0.97]))
     if id(out["urban_ashlar"]) in locked:
         locked.add(id(out["urban_quaywall"]))            # the same photographed stone, wet
-    out["urban_road"] = road_markings(out["urban_asphalt"])
-    out["urban_bridge_road"] = road_markings(out["urban_asphalt"], width_m=14.9)
+    lines = "urban_road_markings" not in (omit or {})
+    out["urban_road"] = road_markings(out["urban_asphalt"], paint_lines=lines)
+    out["urban_bridge_road"] = road_markings(out["urban_asphalt"], width_m=14.9, paint_lines=lines)
     out["urban_bridge_walk"] = out["urban_flagstones"]
     out["urban_bridge_stone"] = out["urban_ashlar"]
     out["urban_bridge_railing"] = railing()
@@ -867,7 +894,7 @@ def build_textures(generate: Optional[Callable[[str, int, int], Optional[Image.I
         for n in (5, 6):
             out[f"urban_facade_{v}_{n}"] = facade_column(v, n, stone=stone, seed=seed, repeats=FACADE_REPEATS if repeats is not None else 1)
     for k in range(3):
-        out[f"urban_shopfront_{k}"] = shopfront_bay(stone=stone, seed=seed + 5 * k, awning=k)
+        out[f"urban_shopfront_{k}"] = shopfront_bay(stone=stone, seed=seed + 5 * k, awning=k, plain="urban_shopfronts" in (omit or {}))
     out["urban_mansard"] = mansard_bay(seed=seed, zinc=(out["urban_zinc"] if id(out["urban_zinc"]) in locked else gen.get("urban_zinc")))
     for k in ("urban_lamp", "urban_bench", "urban_bollard"):
         out[k] = prop_atlas(k, lit=lamps_lit)
@@ -884,11 +911,21 @@ def build_textures(generate: Optional[Callable[[str, int, int], Optional[Image.I
                 locked.add(id(out[k]))
             log(f"urban metalwork: the photographed paint's colour {tuple(int(v) for v in dark)}")
     variants: dict = {}
+    if "urban_shopfronts" in (omit or {}):
+        for k in range(3):
+            locked.add(id(out[f"urban_shopfront_{k}"]))        # not repainted: the repaint is what writes shop signs
     if style is not None:
         rep = apply_style(out, style, repaint, seed, log, where=where, materials=materials, photo=photo, locked=locked,
                           restyle=restyle, variants=variants if repeats is not None else None)
         if report is not None:
             report.update(rep)
+    if "urban_shopfronts" in (omit or {}):
+        # the plain ground floor in the colour of the storeys above it, as they now stand
+        fac = next((out[k] for k in sorted(out) if k.startswith("urban_facade")), None)
+        if fac is not None:
+            wall = tone_source(fac.resize((256, 256))) or fac
+            for k in range(3):
+                out[f"urban_shopfront_{k}"] = tone_to(out[f"urban_shopfront_{k}"], wall, 40.0)
     if repeats is not None:
         # The repeat broken up (variation.atlas): each plain tile becomes atlas_n x atlas_n repeats in
         # one image, and `repeats` tells the caller what to divide that mesh's UVs by.

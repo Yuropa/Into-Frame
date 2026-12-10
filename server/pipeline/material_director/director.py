@@ -7,15 +7,19 @@ textured from prompts. The invented ones looked out of place: each got a generat
 moved to the picture's palette, whether or not the photograph already shows that very
 material a hundred metres away.
 
-One call decides, per invented surface:
+One call decides, per invented surface, the highest rung of a ladder the photograph supports:
 
-  share     the photograph shows this material on a named thing (the embankment wall, the
-            bridge, a roof): the surface is built from those pixels (share.py), so the
-            invented wall is the photographed wall's stone.
-  transfer  nothing in the photograph shows that material's surface: the generated texture
-            is redrawn in the look of the nearest related surface the agent names, however
-            thin (transfer.py: a style-only image reference; a thin strip gives its colour
-            and the photograph as a whole the look).
+  share     the photograph shows this very material on a named thing, at a size that shows
+            its surface: the surface is built from those pixels (share.py).
+  related   it shows the nearest related material at such a size: the surface is laid out
+            from those pixels the same way.
+  colour    the related material is there only small, thin or far: the generated texture
+            takes that thing's colour and contrast (and the photograph's look as a whole:
+            transfer.py, a style-only image reference).
+  generate  nothing related is in the photograph: generated, in the photograph's look.
+
+and which optional elements (shop signs, road markings, street furniture) not to invent at
+all in this place.
 
 The agent may say that nothing in the photograph is a valid source. Its reply is cached in
 cache/material_director/ by (photograph, surfaces, sources, model); a rerun costs nothing.
@@ -33,36 +37,42 @@ from typing import Any, Callable, Optional
 from PIL import Image, ImageDraw, ImageFont
 
 _ROOT = Path(__file__).resolve().parents[3]
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 TOOL_NAME = "record_materials"
 
 BOX = {"type": ["array", "null"], "items": {"type": "number"}, "minItems": 4, "maxItems": 4,
        "description": "[x, y, w, h] as fractions of the photograph, or null"}
 
+RUNGS = ("share", "related", "colour", "generate")
+
 SCHEMA: dict[str, Any] = {
-    "type": "object", "additionalProperties": False, "required": ["surfaces", "summary"],
+    "type": "object", "additionalProperties": False, "required": ["surfaces", "omit", "summary"],
     "properties": {
         "surfaces": {"type": "array", "items": {
             "type": "object", "additionalProperties": False,
-            "required": ["surface", "decision", "source", "patch_box", "reference_box", "material", "why"],
+            "required": ["surface", "decision", "source", "patch_box", "reference_box", "shaded", "material", "why"],
             "properties": {
                 "surface": {"type": "string", "description": "the invented surface's id, exactly as listed"},
-                "decision": {"type": "string", "enum": ["share", "transfer"],
-                             "description": "share: the photograph shows this same material and the surface should be made of it; "
-                                            "transfer: the photograph shows no such material, restyle a generated texture"},
+                "decision": {"type": "string", "enum": list(RUNGS),
+                             "description": "the highest rung of the ladder the photograph supports for this surface"},
                 "source": {"type": ["integer", "null"],
-                           "description": "share: the number of the photographed thing whose material this is, or null when the "
-                                          "material is in the photograph but on nothing numbered (give patch_box). transfer: null"},
-                "patch_box": {**BOX, "description": "share: the cleanest patch of that material in the photograph, as large as it "
-                                                    "can be with nothing else in it (no people, plants, windows, sky, water, hard "
-                                                    "shadow edge), [x, y, w, h] as fractions of the photograph. transfer: null"},
-                "reference_box": {**BOX, "description": "transfer: the nearest related surface in the photograph, tight on it, whose "
-                                                        "look (colour, grain, weathering, light) the generated texture takes, "
-                                                        "[x, y, w, h] as fractions; null when nothing is related. share: null"},
+                           "description": "the number of the photographed thing the material, patch or colour is taken from; null when "
+                                          "it is on nothing numbered (give the box) or the decision is generate"},
+                "patch_box": {**BOX, "description": "share, related: the cleanest patch of the material, as large as it can be with "
+                                                    "nothing else in it (no people, plants, windows, sky, water, hard shadow edge), "
+                                                    "[x, y, w, h] as fractions of the photograph. Otherwise null"},
+                "reference_box": {**BOX, "description": "colour: the part of the named thing whose colour and contrast the surface "
+                                                        "takes, tight on it, in the sun if any of it is, [x, y, w, h] as fractions. "
+                                                        "Otherwise null"},
+                "shaded": {"type": "boolean", "description": "true when the box given lies in shade or against the light"},
                 "material": {"type": "string", "description": "the material in four to twelve words an image model can draw "
                                                               "(weathered pale limestone ashlar with dark water stains)"},
                 "why": {"type": "string", "description": "one line: what in the photograph decides this"},
             }}},
+        "omit": {"type": "array", "description": "optional elements that should not be invented in this place", "items": {
+            "type": "object", "additionalProperties": False, "required": ["element", "why"],
+            "properties": {"element": {"type": "string", "description": "the optional element's id, exactly as listed"},
+                           "why": {"type": "string", "description": "one line: what in the photograph speaks against it"}}}},
         "summary": {"type": "string", "description": "one or two sentences on what the photograph offers as material sources"},
     },
 }
@@ -71,27 +81,32 @@ SYSTEM = """You decide what the invented parts of a 3D scene are made of. The sc
 Image 1 is the photograph with the things extracted from it boxed and numbered. Image 2 is the clean photograph. \
 Everything inside the frame is built from the photograph's own pixels. Outside the frame the builder invents surfaces \
 (listed below with what each one is) and textures them. A viewer turns round and sees both, so an invented surface \
-must look like part of the same place, photographed by the same camera in the same light.
+must look like part of the same place, photographed by the same camera in the same light. The more of each invented \
+surface comes from the photograph itself, the better: take the highest rung of this ladder that the photograph supports.
 
-For each invented surface choose:
-- share: the photograph shows this same material on something real there (the invented quay wall continues the \
-photographed embankment; the invented bridge parapet is the stone of the photographed bridge; an invented roof is the \
-roofing of the photographed roofs). Name the numbered thing if it is numbered, and give patch_box: the cleanest, \
-largest patch of that material, with nothing else in it. The surface is then made from those pixels. Sharing is right \
-only when it is really the same material in the real place, not merely a similar colour, and only when the patch \
-shows the material's surface (a far silhouette of a few pixels shows none: then it is transfer with that patch as \
-reference_box).
-- transfer: nothing in the photograph is that material at a size that shows its surface (the photograph has no \
-paving; the only stone is a far strip). A generated texture is redrawn in the look of reference_box: the model takes \
-the reference's colour, grain, weathering and light and none of its shapes, so name the part of the photograph that \
-is the nearest related surface in the same light, however thin or small (the far strip of quay wall for stone walls \
-and copings; a stretch of bank, path or deck for paving; a distant building's wall for facades and roofs; a boat's \
-dark fittings for painted metal). Keep the box tight on that surface: what else is inside sets the colour too (trees \
-make it green, water makes it blue). Give null only when nothing in the photograph is a related surface at all.
+1. share: the photograph shows this very material on something real there, at a size that shows its surface (the \
+invented quay wall continues the photographed embankment). Give patch_box: the cleanest, largest patch of it. The \
+surface is made from those pixels.
+2. related: the photograph does not show this material, but shows the nearest related one at a size that shows its \
+surface (a photographed building's stone for an invented building's wall; a boat's deck planking for a wooden \
+landing stage; the photographed trees' leaves for invented trees of the same kind). Give patch_box on it. The \
+surface is laid out from those pixels.
+3. colour: the related material is in the photograph only small, thin or far (a far strip of quay wall, a distant \
+building, a line of trees), so its pixels cannot be the texture, but its colour and contrast can be the surface's. \
+Give reference_box tight on it: what else is in the box sets the colour too (trees make it green, water blue). Box \
+the sunlit part when some of it is in the sun, and say shaded when the box is in shade.
+4. generate: nothing in the photograph is related at all. The surface is generated and takes only the \
+photograph's general look. This is the last resort.
 
-It is normal for a photograph to offer no patch to share for most surfaces: say transfer then, with the nearest related reference. Do not share a material \
-across different materials to be helpful (water is not paving, foliage is not a wall, sky is nothing). Give a \
-decision for every listed surface, each once."""
+Do not climb the ladder to be helpful: water is not paving, foliage is not a wall, sky is nothing. But a thin or \
+far source is a good colour source: prefer colour to generate whenever the related material is anywhere in the frame.
+
+Some invented elements are optional (listed separately when there are any). Put one in omit when the photograph \
+gives no sign that such a thing belongs in this place and it would stand out as invented (shop signs and awnings on \
+a quiet embankment; road markings where no road is seen). A plainer version is built instead. Leave it out of omit \
+when it is ordinary for the place.
+
+Give a decision for every listed surface, each once."""
 
 
 def _font(size: int):
@@ -121,7 +136,8 @@ def boxed_photo(photo: Image.Image, sources: list[dict]) -> Image.Image:
     return im
 
 
-def user_text(surfaces: list[dict], sources: list[dict], W: int, H: int, plan_words: str = "") -> str:
+def user_text(surfaces: list[dict], sources: list[dict], W: int, H: int, plan_words: str = "",
+              elements: Optional[list[dict]] = None) -> str:
     lines = [f"The photograph is {W}x{H} px."]
     if plan_words:
         lines.append(f"The place: {plan_words}.")
@@ -132,13 +148,18 @@ def user_text(surfaces: list[dict], sources: list[dict], W: int, H: int, plan_wo
     lines.append(f"\nInvented surfaces ({len(surfaces)}):")
     for s in surfaces:
         lines.append(f"  {s['id']}: {s['what']}" + (f" (made by {s['maker']})" if s.get("maker") else ""))
+    if elements:
+        lines.append(f"\nOptional elements ({len(elements)}):")
+        for e in elements:
+            lines.append(f"  {e['id']}: {e['what']}")
     lines.append("\nGive a decision for every invented surface.")
     return "\n".join(lines)
 
 
-def plan_key(photo_sha: str, surfaces: list[dict], sources: list[dict], model: str) -> str:
+def plan_key(photo_sha: str, surfaces: list[dict], sources: list[dict], model: str, elements: Optional[list[dict]] = None) -> str:
     h = hashlib.sha256(f"materials:v{SCHEMA_VERSION}:{model}:{photo_sha}:".encode())
     h.update(json.dumps([[s["id"], s["what"]] for s in surfaces]).encode())
+    h.update(json.dumps([[e["id"], e["what"]] for e in (elements or [])]).encode())
     h.update(json.dumps([[s["idx"], s.get("class"), s.get("name"), [round(float(v)) for v in s["box"]]] for s in sources]).encode())
     return h.hexdigest()[:40]
 
@@ -157,7 +178,11 @@ def _box(v) -> Optional[list[float]]:
 
 def clean_reply(data: dict, surfaces: list[dict], sources: list[dict]) -> list[dict]:
     """The agent's decisions held to what was asked: known surfaces, each once, known sources,
-    boxes inside the frame. A share with no usable patch is not a share."""
+    boxes inside the frame. `rung` is the ladder's rung as the agent chose it; `decision` is
+    what the builders act on: 'share' (a patch of the photograph becomes the texture: rungs
+    share and related) or 'transfer' (the texture is generated and takes the photograph's
+    colour or look: rungs colour and generate). A share or related with no patch drops to
+    colour when it has any box, else to generate."""
     ids = {s["id"] for s in surfaces}
     known = {int(s["idx"]) for s in sources}
     out, seen = [], set()
@@ -165,20 +190,36 @@ def clean_reply(data: dict, surfaces: list[dict], sources: list[dict]) -> list[d
         if not isinstance(d, dict) or d.get("surface") not in ids or d["surface"] in seen:
             continue
         seen.add(d["surface"])
-        decision = d.get("decision") if d.get("decision") in ("share", "transfer") else "transfer"
+        rung = d.get("decision") if d.get("decision") in RUNGS else ("generate" if d.get("decision") != "transfer" else "colour")
         src = d.get("source")
         src = int(src) if isinstance(src, (int, float)) and int(src) in known else None
         patch, ref = _box(d.get("patch_box")), _box(d.get("reference_box"))
         note = None
-        if decision == "share" and patch is None:
-            decision, note = "transfer", "share without a patch of the material: transfer"
-        if decision == "transfer":
-            ref = ref or patch
-            patch, src = None, None
-        out.append({"surface": d["surface"], "decision": decision, "source": src, "patch_box": patch,
-                    "reference_box": ref if decision == "transfer" else None,
+        if rung in ("share", "related") and patch is None:
+            note = f"{rung} without a patch of the material: " + ("its colour" if ref else "generated")
+            rung = "colour" if ref else "generate"
+        if rung == "colour" and (ref or patch) is None:
+            rung, note = "generate", "colour without a box: generated"
+        if rung in ("colour", "generate"):
+            ref = (ref or patch) if rung == "colour" else None
+            patch = None
+            src = src if rung == "colour" else None
+        else:
+            ref = None
+        out.append({"surface": d["surface"], "decision": "share" if rung in ("share", "related") else "transfer", "rung": rung,
+                    "source": src, "patch_box": patch, "reference_box": ref, "shaded": bool(d.get("shaded")),
                     "material": str(d.get("material") or "")[:200], "why": str(d.get("why") or "")[:300],
                     **({"note": note} if note else {})})
+    return out
+
+
+def clean_omit(data: dict, elements: Optional[list[dict]]) -> dict:
+    """{element id: why} for the optional elements the agent would leave out."""
+    ids = {e["id"] for e in (elements or [])}
+    out = {}
+    for o in (data.get("omit") or []) if isinstance(data, dict) else []:
+        if isinstance(o, dict) and o.get("element") in ids:
+            out.setdefault(o["element"], str(o.get("why") or "")[:300])
     return out
 
 
@@ -201,10 +242,10 @@ class MaterialDirector:
         self.name = name
 
     def decide(self, photo: Image.Image, photo_sha: str, surfaces: list[dict], sources: list[dict],
-               plan_words: str = "", out_dir: Optional[Path] = None) -> Optional[dict]:
+               plan_words: str = "", out_dir: Optional[Path] = None, elements: Optional[list[dict]] = None) -> Optional[dict]:
         """The record {decisions: [...], summary, model, usage, source}, or None with no agent."""
         from pipeline.scene_plan.client import NoApiError, SpendCapError
-        key = plan_key(photo_sha, surfaces, sources, self.model_id)
+        key = plan_key(photo_sha, surfaces, sources, self.model_id, elements)
         cache_file = self.cache_dir / f"{key}.json"
         if cache_file.is_file() and not self.refresh:
             try:
@@ -216,7 +257,7 @@ class MaterialDirector:
                 pass
         W, H = photo.size
         annotated = boxed_photo(photo, sources)
-        user = user_text(surfaces, sources, W, H, plan_words)
+        user = user_text(surfaces, sources, W, H, plan_words, elements)
         if out_dir is not None:
             annotated.save(Path(out_dir) / "sources.jpg", quality=90)
             (Path(out_dir) / "prompt.txt").write_text(SYSTEM + "\n\n---\n\n" + user)
@@ -236,7 +277,7 @@ class MaterialDirector:
                   "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
                   "usage": {"input_tokens": reply.input_tokens, "output_tokens": reply.output_tokens,
                             "usd": round(reply.usd, 4), "seconds": round(reply.seconds, 1)},
-                  "decisions": clean_reply(data, surfaces, sources), "summary": str(data.get("summary", ""))}
+                  "decisions": clean_reply(data, surfaces, sources), "omit": clean_omit(data, elements), "summary": str(data.get("summary", ""))}
         self.ledger.record(self.name, reply, cache_file.name, "cache miss")
         cache_file.parent.mkdir(parents=True, exist_ok=True)
         cache_file.write_text(json.dumps(record, indent=2))
