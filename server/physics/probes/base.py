@@ -69,6 +69,9 @@ def run_probe(probe: library.Probe, block: dict, ctx: dict, clips, out_dir: Path
         rec["review"] = rv
         result["attempts"].append(rec)
         d = rv["reply"]
+        if d.get("decision") not in ("accept", "retry", "reject"):  # a malformed reply decides nothing
+            d["decision"] = "reject"
+            d["note"] = f"(reply had no valid decision) {d.get('note') or ''}"
         log(f"  {block['key']} {probe.name} #{attempt}: reading ok={reading.get('ok')} ({reading.get('why') or ''}) -> {d['decision']} by {rv['by']}: {str(d.get('note'))[:140]}")
         if d["decision"] == "retry" and attempt < max_retries and str(d.get("retry_prompt") or "").strip():
             prompt = str(d["retry_prompt"]).strip()
