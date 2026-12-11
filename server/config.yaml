@@ -2773,6 +2773,18 @@ stages:
     seam_delta_e: 8.0
     seam_max_dl: 15.0
     retone_trees: false          # street trees in the photographed trees' leaf colour (the Material Director's tree_foliage); off: lit leaf pixels taken as leaf colour and lit again came out yellow-green on Paris
+    # Recreation (pipeline/urban/recreate.py): what the photograph shows is rebuilt as geometry and
+    # anchored to it, so the built surround and the photographed view are one representation. off: the
+    # photograph's pixels stay (projected banks, the curtain of tree pixels, cut-outs). agent: one call
+    # decides full / near / off for the scene and recreate or keep_photo per element, with reasons
+    # (recorded in the scene graph's meta). near, full: that mode with no call. Built today: the line of
+    # trees as species meshes at the photographed positions and heights, the quays inside the frame,
+    # and stand-in cut-outs as instances of a model the photograph gave (Graph Build).
+    recreate: "off"
+    recreate_model: anthropic:claude-sonnet-5-5
+    recreate_reach_m: 250.0      # elements farther than this stay photographed
+    recreate_rows: 2             # rows of trees behind the curtain's line
+    recreate_spacing: 0.5        # one tree every this x its height along the line
     reference_scale: 0.0         # > 0: the Material Director's reference crop is also shown to the repaint as an image (FLUX.1-Redux tokens at this scale); off: it leaked the crop's contents into textures
     lower_quay_m: 14.0
     upper_rise_m: 5.5            # without a bridge deck to set the street level
@@ -2860,6 +2872,7 @@ stages:
     keys:
       input: panorama
     # camera_lora_strength: 0.0   # uncomment to disable the Camera-Control-Static LoRA
+    video_model: ltx2             # ltx2 | wan22_5b (Wan 2.2 TI2V-5B, pipeline/video_generation/wan22_client.py; `main.py download` fetches it when chosen)
 
   - name: Video Object Extraction
     stage: VideoObjectExtractionStage
@@ -2997,6 +3010,7 @@ stages:
     use_api: true
     model: anthropic:claude-sonnet-5-5
     probes: false
+    video_model: ltx2        # the probes' clips: ltx2 | wan22_5b
     max_objects: 3           # objects probed, the most numerous first
     num_frames: 97           # 8k+1; 97 = 4 s at 24 fps
 

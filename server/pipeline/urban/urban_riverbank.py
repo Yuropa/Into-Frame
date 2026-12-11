@@ -56,7 +56,9 @@ class UrbanRiverbankConfiguration(PipelineStageConfiguration):
                  style_scale: float = 1.5, style_strength: float = 0.7, style_photo_scale: float = 1.0,
                  style_photo_strength: float = 0.6, break_repeats: bool = True,
                  atlas_repeats: int = 4, match_seams: bool = True, seam_delta_e: float = 8.0, seam_max_dl: float = 15.0,
-                 retone_trees: bool = False,
+                 retone_trees: bool = False, recreate: str = "off", recreate_model: str = "anthropic:claude-sonnet-5-5",
+                 recreate_reach_m: float = 250.0, recreate_rows: int = 2, recreate_spacing: float = 0.5,
+                 recreate_max_usd: float = 0.5,
                  **geometry):
         super().__init__(name, device, torch_dtype, log, keys, seed=seed)
         self.generate_textures = bool(generate_textures)
@@ -92,6 +94,15 @@ class UrbanRiverbankConfiguration(PipelineStageConfiguration):
         # photograph's leaf pixels are lit leaves, and taken as the leaves' own colour and lit again they
         # came out yellower and brighter than the modelled trees (Paris). Needs the light divided out first.
         self.retone_trees = bool(retone_trees)
+        # What the photograph shows, rebuilt as geometry and anchored to it (pipeline/urban/recreate.py).
+        # off: nothing changes. agent: one call decides the mode (full / near / off) and, per element,
+        # recreate or keep the photograph's pixels. near, full: that mode without a call.
+        self.recreate = str(recreate or "off").lower()
+        self.recreate_model = str(recreate_model)
+        self.recreate_reach_m = float(recreate_reach_m)
+        self.recreate_rows = int(recreate_rows)
+        self.recreate_spacing = float(recreate_spacing)
+        self.recreate_max_usd = float(recreate_max_usd)
         self.texture_steps = int(texture_steps)
         self.texture_guidance = float(texture_guidance)
         self.lora_scale = float(lora_scale)
@@ -636,9 +647,24 @@ class UrbanRiverbankStage(PipelineStage):
         upper_y = deck_y - 0.4 if deck_y is not None else None
         rng = np.random.default_rng(cfg.seed + 17)
         tree_keys = _tree_keys(context, scene)
-        dressing = rb.build_riverbank(R, banks, cone, gcfg, bank_kinds, upper_y, tree_keys, rng, log=self.log_info)
+        rec_plan, rec_bins, treeline = self._recreation(context, scene, plan, banks, cone, R, record)
+        from pipeline.urban import recreate as rc
+        dressing = rb.build_riverbank(R, banks, cone, gcfg, bank_kinds, upper_y, tree_keys, rng, log=self.log_info,
+                                      recreate=rc.wants(rec_plan, "banks"))
         for bl, b in zip(dressing.bank_lines, banks):
             bl["normals"] = b.inland.round(4).tolist()
+        # The bank under photographed trees that the terrain has as open water (recreate).
+        far_ground = None
+        if rc.wants(rec_plan, "banks") and rc.wants(rec_plan, "treeline") and rec_bins:
+            def _gy(x, z):
+                v = R.at(np.asarray([x]), np.asarray([z]))[0]
+                return float(v) if np.isfinite(v) else None
+            far = rc.far_bank(rec_bins, _gy, water_y, float(np.median(np.concatenate([b.top_y for b in banks]))), gcfg)
+            if far is not None:
+                dressing.meshes.update(far["meshes"])
+                dressing.notes.append("recreated: " + far["note"])
+                far_ground = far["ground_y"]
+                record.setdefault("recreated", {})["far_bank"] = {"length_m": far["length_m"]}
         if deck_y is not None:
             uy = upper_y if upper_y is not None else float(np.median(banks[0].top_y)) + gcfg.upper_rise_m
             bm, bi = rb.build_camera_bridge(R, banks, deck_y, gcfg, cone, uy)
@@ -695,8 +721,9 @@ class UrbanRiverbankStage(PipelineStage):
         rough = {"urban_asphalt": 0.95, "urban_road": 0.95, "urban_bridge_road": 0.95, "urban_zinc": 0.6, "urban_mansard": 0.6,
                  "urban_lamp": 0.5, "urban_bollard": 0.5}
         for key, tm in dressing.meshes.items():
-            img = textures.get(key) or textures["urban_ashlar"]
-            context.add_mesh(key, Mesh(textured(tm, img, rough.get(key, 0.85), self._repeats.get(key if key in textures else "urban_ashlar", (1, 1)))))
+            tkey = key.replace("recreated_far_", "urban_", 1).replace("recreated_", "urban_", 1)   # a rebuilt stretch of quay is the same stone as the invented one
+            img = textures.get(tkey) or textures["urban_ashlar"]
+            context.add_mesh(key, Mesh(textured(tm, img, rough.get(tkey, 0.85), self._repeats.get(tkey if tkey in textures else "urban_ashlar", (1, 1)))))
         # Trees: the species meshes' own height and a placed instance's LODs to copy.
         tree_lods = {}
         for k in tree_keys:
@@ -704,6 +731,36 @@ class UrbanRiverbankStage(PipelineStage):
             h = float(m.mesh.extents[1]) if m is not None else None
             lods = next((o.lods for o in scene.objects if o.mesh == k and o.lods), None)
             tree_lods[k] = (h, lods)
+        # The photographed line of trees as trees (recreate): planted along the curtain, each as tall
+        # as the curtain stands there; the strips they replace leave the curtain.
+        if rc.wants(rec_plan, "treeline") and treeline is not None and rec_bins and tree_keys:
+            try:
+                def ground_y(x, z):
+                    v = R.at(np.asarray([x]), np.asarray([z]))[0]
+                    return float(v) if np.isfinite(v) else None
+                def blocked(x, z):
+                    return any(_in_band(fp, x, z, dressing) for fp in dressing.footprints)
+                if far_ground is not None:
+                    ground_y = far_ground
+                planted, replaced = rc.plant_treeline(rec_bins, ground_y, water_y, tree_keys, np.random.default_rng(cfg.seed + 29),
+                                                      cfg.recreate_spacing, cfg.recreate_rows, blocked=blocked)
+                for key, x, y, z, hdg, hgt in planted:
+                    dressing.instances.append(rb.Instance(key, x, y, z, hdg, hgt, "tree"))
+                if replaced:
+                    kept = rc.prune_treeline(treeline.mesh, replaced)
+                    tl_obj = next((o for o in scene.objects if o.mesh == ContextKey.TREELINE_BACKDROP), None)
+                    if tl_obj is not None:
+                        if kept is None:
+                            scene.objects = [o for o in scene.objects if o is not tl_obj]
+                        else:
+                            context.add_mesh("treeline_backdrop_kept", Mesh(kept))
+                            tl_obj.mesh = "treeline_backdrop_kept"
+                record.setdefault("recreated", {})["treeline"] = {"trees": len(planted), "strips": len(replaced), "of": len(rec_bins),
+                                                                  "heights_m": [round(float(np.percentile([p[5] for p in planted], q)), 1) for q in (10, 50, 90)] if planted else None}
+                self.log_info(f"  recreated: the photographed line of trees as {len(planted)} trees along {len(replaced)} of {len(rec_bins)} "
+                              f"strips in frame (the curtain keeps the rest)")
+            except Exception as exc:  # noqa: BLE001
+                self.log_warning(f"treeline not recreated ({type(exc).__name__}: {exc})")
         # Street trees in the photographed trees' colour (the Material Director's tree_foliage and
         # tree_bark): a retoned copy of each species mesh the dressing plants, under a key of its own.
         try:
@@ -747,12 +804,83 @@ class UrbanRiverbankStage(PipelineStage):
         record["vessels"] = vary_vessels(context, scene, cone, float(scene.skybox_rotation or 0.0), (float(cam[0]), float(cam[2])),
                                          log=self.log_info)
         context.add_scene(ContextKey.SCENE, scene)
+        rmesh = sorted(k for k in dressing.meshes if k.startswith("recreated_"))
+        if rmesh:
+            record.setdefault("recreated", {})["banks"] = {"meshes": rmesh, "stretches": {bl["side"]: bl.get("recreated") for bl in dressing.bank_lines}}
+        # Models this stage invented where the photograph shows something else: their pixels in the
+        # photo view are not theirs, so Exposure Fit must not fit a colour to them. The recreated ones
+        # stand where the photograph has them and are fitted.
+        record["invented_meshes"] = sorted(k for k in dressing.meshes if not k.startswith("recreated_"))
         record.update({"dressed": True, "why": why, "notes": dressing.notes, "meshes": sorted(dressing.meshes),
                        "trees": stats["trees"], "props": stats["props"], "removed_plants": len(stats["removed"]),
                        "bank_lines": [{k: v for k, v in bl.items() if k != "normals"} for bl in dressing.bank_lines]})
         context.add_object(RECORD, record)
         context.add_object(MARKER, True)
         return context
+
+    def _recreation(self, context: PipelineContext, scene, plan: dict, banks, cone, R, record: dict):
+        """(decision or None, the treeline's strips inside the frame and within reach, the treeline
+        Mesh or None). The decision is the agent's (recreate: agent) or the configured mode's; it is
+        recorded for the stages after this one and for the scene graph."""
+        cfg: UrbanRiverbankConfiguration = self.config
+        if cfg.recreate not in ("agent", "near", "full"):
+            return None, [], None
+        from pipeline.urban import recreate as rc
+        treeline = None
+        try:
+            treeline = context.input_mesh(ContextKey.TREELINE_BACKDROP)
+        except Exception:  # noqa: BLE001
+            treeline = None
+        bins = []
+        if treeline is not None:
+            for b in rc.treeline_bins(treeline.mesh):
+                mid = np.array([[b["x"], 0.5 * (b["bottom"] + b["top"]), b["z"]]])
+                if bool(cone.contains(mid)[0]) and b["depth"] <= cfg.recreate_reach_m:
+                    bins.append(b)
+        in_frame = {}
+        for bank in banks:
+            pts = np.stack([bank.pts[:, 0], bank.top_y, bank.pts[:, 1]], axis=1)
+            m = cone.contains(pts) & R.inside(bank.pts[:, 0], bank.pts[:, 1], 3.0)
+            if m.sum() >= 6:
+                d = np.hypot(bank.pts[m, 0], bank.pts[m, 1])
+                in_frame[bank.side] = (int(m.sum()), float(d.min()), float(d.max()))
+        builds = []
+        try:
+            from pipeline.scene_graph.graph_build import merged_ledger
+            run_dir = getattr(context, "loaded_from", None) or (self.output.parent if self.output is not None else None)
+            led = merged_ledger(Path(run_dir)) if run_dir is not None else {"items": []}
+            builds = [i["entry"] for i in led.get("items", []) if i.get("kind") == "build" and isinstance(i.get("entry"), dict)]
+        except Exception:  # noqa: BLE001
+            builds = []
+        elements = rc.inventory(scene.objects, bins, in_frame, builds, cfg.recreate_reach_m)
+        if cfg.recreate == "agent":
+            photo = context.input_image(ContextKey.INPUT)
+            pil = (photo.image if hasattr(photo, "image") else photo).convert("RGB") if photo is not None else None
+            decision = None
+            if pil is not None:
+                from pipeline.scene_plan.scene_plan import photo_sha256
+                place = plan.get("place") or {}
+                words = str(place.get("name") or place.get("kind") or "")[:160] if isinstance(place, dict) else ""
+                director = rc.RecreateDirector(cfg.recreate_model, max_usd_per_run=cfg.recreate_max_usd,
+                                               log=self.log_info, warn=self.log_warning)
+                decision = director.decide(pil, photo_sha256(pil), elements, words,
+                                           built=["quays, promenades, street trees and a street wall along the banks outside the frame",
+                                                  "the bridge the camera stands on"], out_dir=self.output)
+        else:
+            decision = rc.forced(cfg.recreate, elements)
+        if decision is None:
+            return None, [], treeline
+        for e in elements:
+            d = decision["elements"].get(e["id"], {})
+            if d.get("action") == "recreate" and e["id"] not in rc.BUILDABLE:
+                d["built"] = False
+                d["kept_because"] = "no builder for this element yet; the photograph's pixels stay"
+            self.log_info(f"  recreate {e['id']}: {d.get('action')} -- {d.get('why')}"
+                          + (" [not buildable yet: kept]" if d.get("built") is False else ""))
+        self.log_info(f"Recreation: mode {decision['mode']} ({decision.get('source', cfg.recreate)}); {decision.get('summary', '')}")
+        record["recreate"] = {"mode": decision["mode"], "summary": decision.get("summary"), "source": decision.get("source"),
+                              "elements": decision["elements"], "inventory": elements}
+        return decision, bins, treeline
 
     def _camera_building(self, context: PipelineContext, scene, terrain, plan: dict, record: dict) -> bool:
         """No river to dress, but the plan puts the camera at a window or on a balcony of a

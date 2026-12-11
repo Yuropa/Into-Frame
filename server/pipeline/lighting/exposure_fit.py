@@ -637,6 +637,18 @@ class ExposureFitStage(PipelineStage):
                             if key:
                                 count[key] = count.get(key, 0) + 1
                     eligible = {k for k, n in count.items() if n == 1 and not str(k).endswith("_card")}
+                    # A model a stage invented where the photograph shows something else (the deck
+                    # and parapet of the bridge under the camera, seen at the frame's foot over
+                    # photographed water) has no pixels of its own in the photograph: fitted to
+                    # them, the bridge's stone came out the river's teal (x1.2 x2.1 x2.5).
+                    try:
+                        invented = set((context.input_object("urban_riverbank") or {}).get("invented_meshes") or [])
+                    except Exception:  # noqa: BLE001
+                        invented = set()
+                    if eligible & invented:
+                        self.log_info(f"  no colour gain for {len(eligible & invented)} invented model(s) in the photo view "
+                                      f"({', '.join(sorted(eligible & invented)[:6])}): the photograph shows something else there")
+                    eligible -= invented
                     gains = fit_object_colour_gains(
                         photo, passes["sun"], passes["amb"], passes["unlit"], lit, ids, keys, eligible,
                         float(fit["sun_scale"]), float(fit["ambient_scale"]), fit.get("ambient_tint"),

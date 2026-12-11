@@ -72,6 +72,8 @@ class RiverbankConfig:
     cone_margin_deg: float = 2.5
     max_land_range_m: float = 4.0       # land height range across the dressing band beyond which a station is not dressed
     grid_margin_m: float = 3.0
+    recreate_quay_m: float = 8.0         # promenade width of a quay rebuilt inside the photograph (recreate)
+    recreate_min_run_m: float = 24.0
     bridge_width_m: float = 7.0              # under 10 m: a footway, railings both sides, no roadway
     bridge_parapet_h_m: float = 1.05
     bridge_land_m: float = 24.0         # deck carried past each bank onto the upper quays
@@ -585,8 +587,13 @@ def _runs(mask: np.ndarray) -> list[tuple[int, int]]:
 
 def build_riverbank(R: Raster, banks: list[Bank], cone: PhotoCone, cfg: RiverbankConfig, bank_kinds: dict,
                     upper_y: Optional[float], tree_keys: list[str], rng: np.random.Generator,
-                    log: Callable[[str], None] = print) -> Dressing:
-    """Quays, upper quays, tree rows, street walls and props for each quay bank."""
+                    log: Callable[[str], None] = print, recreate: bool = False) -> Dressing:
+    """Quays, upper quays, tree rows, street walls and props for each quay bank.
+
+    recreate: the stretches the photograph shows are rebuilt too (pipeline/urban/recreate.py),
+    as what a quay is at its water's edge and no more: the wall's face, its coping and a
+    promenade, under keys of their own (recreated_*), where the bank was tracked. What stands
+    behind it there (trees, a street) is the photograph's and is not invented."""
     out = Dressing()
     mbs: dict[str, MeshBuilder] = {}
 
@@ -619,6 +626,7 @@ def build_riverbank(R: Raster, banks: list[Bank], cone: PhotoCone, cfg: Riverban
         seen = np.zeros(n, dtype=bool)
         for pr in probe:
             seen |= cone.contains(pr)
+        in_frame = ok & seen
         ok &= ~seen
         # Land, not water, across the band, and no cliff in it.
         dd = np.arange(1.0, band_end, 2.0)
@@ -633,6 +641,29 @@ def build_riverbank(R: Raster, banks: list[Bank], cone: PhotoCone, cfg: Riverban
         ok = binary_erosion(ok, np.ones(5, dtype=bool), border_value=0)
         runs = [(a, b) for a, b in _runs(ok) if bank.s[b] - bank.s[a] >= cfg.min_run_m]
         out.bank_lines.append({"side": bank.side, "points": P.round(2).tolist(), "dressed": [[int(a), int(b)] for a, b in runs]})
+        if recreate:
+            # Inside the photograph: land along a narrow band is enough (the street band behind it is not built).
+            Wr = cfg.recreate_quay_m
+            dr = np.arange(1.0, Wr + 1.0, 1.0)
+            Hr = R.at(P[:, None, 0] + N[:, None, 0] * dr[None], P[:, None, 1] + N[:, None, 1] * dr[None])
+            dry = (np.isfinite(Hr) & (Hr >= bank.water_y + 0.3)).mean(axis=1) > 0.8
+            fr = seen & dry & R.inside(P[:, 0], P[:, 1], cfg.grid_margin_m) & \
+                R.inside(P[:, 0] + N[:, 0] * Wr, P[:, 1] + N[:, 1] * Wr, cfg.grid_margin_m)
+            fr_runs = [(a, b) for a, b in _runs(fr) if bank.s[b] - bank.s[a] >= cfg.recreate_min_run_m]
+            out.bank_lines[-1]["recreated"] = [[int(a), int(b)] for a, b in fr_runs]
+            for a, b in fr_runs:
+                sl = slice(a, b + 1)
+                Ps, Ns, Bs, Ss = P[sl], N[sl], base[sl], bank.s[sl] - bank.s[a]
+                co, ct = cfg.coping_overhang_m, cfg.coping_t_m
+                sweep(M("recreated_quaywall"), Ps, Ns, Bs, Ss, [(0.0, 0.0), (0.0, 0.0)], 3.2, 3.2,
+                      y_of=np.stack([np.full(len(Bs), bank.water_y - 0.8), Bs - ct + 0.02], 1), facing=("river",))
+                sweep(M("recreated_coping"), Ps, Ns, Bs, Ss, [(-co, -ct), (-co, 0.12), (cfg.coping_w_m, 0.12)], 1.5, 1.5,
+                      facing=("river", "up"))
+                sweep(M("recreated_cobbles"), Ps, Ns, Bs, Ss, [(cfg.coping_w_m, 0.1), (Wr, 0.1), (Wr, -0.4)], 1.5, 1.5,
+                      facing=("up", "inland"))
+                d = np.hypot(Ps[:, 0], Ps[:, 1])
+                out.notes.append(f"{bank.side} bank: {Ss[-1]:.0f} m inside the photograph rebuilt as quay wall, coping and "
+                                 f"promenade ({d.min():.0f}-{d.max():.0f} m away)")
         if not runs:
             out.notes.append(f"{bank.side} bank: no stretch outside the photograph long enough to dress")
             continue

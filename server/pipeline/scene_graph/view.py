@@ -491,6 +491,17 @@ def build_view(run_dir: Path, config_path: Path = DEFAULT_CONFIG, title: Optiona
                 for sid, e in (mats.get("surfaces") or {}).items()}}
     except Exception:  # noqa: BLE001
         pass
+    # How the photographed elements are represented (the recreation decision, pipeline/urban/recreate.py).
+    try:
+        ur = Path(run_dir) / "Urban Riverbank" / "urban_riverbank.json"
+        if ur.is_file():
+            urd = json.loads(ur.read_text())
+            if isinstance(urd.get("recreate"), dict):
+                g.meta["recreation"] = {"mode": urd["recreate"].get("mode"), "summary": urd["recreate"].get("summary"),
+                                        "source": urd["recreate"].get("source"), "elements": urd["recreate"].get("elements"),
+                                        "built": urd.get("recreated") or {}}
+    except Exception:  # noqa: BLE001
+        pass
     g.meta["warnings"] = list(run.warnings)
     globals_ = _trim({k: v for k, v in scene.items() if k != "objects"})
     return _relative({"view_version": VIEW_VERSION, "title": name, "run_id": run_dir.name,

@@ -637,6 +637,24 @@ class GraphBuildStage(PipelineStage):
                            if isinstance(r, dict) and r.get("status") == "placed" and r.get("photo_box")]
         builds = []
         modelled: list[tuple[dict, dict]] = []
+        # Recreation (pipeline/urban/recreate.py): the Urban Riverbank's record of the decision.
+        try:
+            urb = context.input_object("urban_riverbank") or {}
+        except Exception:  # noqa: BLE001
+            urb = {}
+        from pipeline.urban.recreate import wants as _wants
+        recreate_stand_ins = _wants(urb.get("recreate"), "stand_ins")
+        recreated_banks = bool((urb.get("recreated") or {}).get("banks"))
+        model_of: dict = {}
+        if recreate_stand_ins:
+            counts: dict = {}
+            for o in ed.objects:
+                m = re.match(r"(category_mesh_([a-z_]+?)_\d+)", str(o.get("mesh") or ""))
+                if m and m.group(2) in WATER_CLASSES:
+                    counts.setdefault(m.group(2), {}).setdefault(m.group(1), 0)
+                    counts[m.group(2)][m.group(1)] += 1
+            model_of = {c: max(v, key=v.get) for c, v in counts.items()}
+        as_models: list = []
         for it in led["items"]:
             if it.get("kind") != "build":
                 continue
@@ -661,7 +679,35 @@ class GraphBuildStage(PipelineStage):
                 modelled.append((it, placed_objs[int(np.argmax([_iou(e["photo_box"], b) for b in placed_boxes]))]))
             elif cfg.min_salience == "major" and str(e.get("salience")) == "minor":
                 skipped.append({"key": it["key"], "why": "minor; the stage is set to build major things only"})
+            elif recreate_stand_ins and cls in ("wall", "quay") and recreated_banks:
+                skipped.append({"key": it["key"], "why": "the banks are rebuilt as geometry (recreation): no cut-out of a wall stands in front of them"})
+            elif recreate_stand_ins and cls in WATER_CLASSES and model_of.get(cls):
+                as_models.append(it)
             else:
+                builds.append(it)
+        # Recreation: a thing the photograph already gave a model of stands as instances of that
+        # model, at the feet its box gives along the water, not as a cut-out of its pixels.
+        for it in as_models:
+            e = it["entry"]
+            cls = _slug(e.get("class"))
+            x0, y0, x1, y1 = [float(v) for v in e["photo_box"]]
+            n = int(np.clip(int(e.get("count") or 1), 1, 6))
+            placed_n = 0
+            for k in range(n):
+                cx0 = x0 + (x1 - x0) * k / n
+                sub = [cx0, y0, (x1 - x0) / n, y1 - y0]
+                try:
+                    p, how = ed.resolve_at({"photo_box": sub}, "water")
+                except EditError:
+                    continue
+                d = np.asarray(p, dtype=float) - ed.t
+                r = do({"action": "place", "mesh": model_of[cls], "class": cls, "name": str(e.get("name") or cls), "on": "water",
+                        "at": {"world": [float(p[0]), float(p[1]), float(p[2])]},
+                        "yaw_deg": round(math.degrees(math.atan2(d[0], d[2])) + 90.0, 2)},
+                       f"{it['key']}:{k}" if n > 1 else it["key"],
+                       f"recreation: the scene graph lists it as seen and not built; stood as the photographed {cls}'s own model, {how}")
+                placed_n += 1 if r is not None else 0
+            if not placed_n:
                 builds.append(it)
         builds = builds[:cfg.max_cards]
         self._new_bounds: dict = {}

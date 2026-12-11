@@ -1,0 +1,65 @@
+"""Clips for probes: image-to-video with a named backend (`ltx2` | `wan22_5b`), one generator
+kept open across clips, each clip cached by what was asked and by which model made it."""
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+import time
+from pathlib import Path
+from typing import Callable
+
+import numpy as np
+
+NEGATIVE = ("camera movement, panning, zooming, handheld shake, new objects, scenery, landscape, people, animals, text, "
+            "watermark, morphing, changing shape, growing, shrinking, flickering light, time-lapse, blurry, low quality")
+
+
+class ClipMaker:
+    def __init__(self, cache_dir: Path, temp_dir: Path, frames: int = 97, fps: float = 24.0, steps: int = 30, device=None,
+                 video_model: str = "ltx2", log: Callable[[str], None] = print):
+        self.cache_dir, self.temp_dir = Path(cache_dir), Path(temp_dir)
+        self.frames, self.fps, self.steps, self.device, self.log = frames, fps, steps, device, log
+        self.video_model = video_model or "ltx2"
+        self._gen = None
+        self.seconds = 0.0
+        self.made = 0
+        self.stats: list[dict] = []          # per generated clip: seconds, peak VRAM where the backend reports it
+
+    def make(self, image: np.ndarray, prompt: str, seed: int = 0, negative: str = NEGATIVE) -> Path:
+        from PIL import Image
+        key = [prompt, negative, seed, self.frames, self.steps, hashlib.sha256(image.tobytes()).hexdigest(), image.shape]
+        if self.video_model != "ltx2":       # ltx2 keeps the key it always had, so its cached clips still hit
+            key.append(self.video_model)
+        h = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:20]
+        out = self.cache_dir / "clips" / f"{h}.mp4"
+        if out.is_file():
+            return out
+        if self._gen is None:
+            from pipeline.video_generation.wan22_client import make_generator
+            if self.device is None:
+                from util.device_utils import DeviceStrategy, preferred_device
+                self.device, _ = preferred_device(DeviceStrategy.MEMORY)
+            kw = {}
+            if self.video_model == "ltx2":
+                from pipeline.video_generation.video_generation import DEFAULT_QUANTIZATION
+                kw = dict(quantization=DEFAULT_QUANTIZATION, camera_lora_strength=1.0)
+            self._gen = make_generator(self.video_model, self.device, **kw)
+        t0 = time.time()
+        self.temp_dir.mkdir(parents=True, exist_ok=True)
+        path = self._gen.generate(image=Image.fromarray(image), prompt=prompt, negative_prompt=negative, temp_path=self.temp_dir,
+                                  seed=seed, width=image.shape[1], height=image.shape[0], num_frames=self.frames,
+                                  frame_rate=self.fps, num_inference_steps=self.steps)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, out)
+        dt = time.time() - t0
+        self.seconds += dt; self.made += 1
+        st = dict(clip=h, seconds=round(dt, 1), **{k: v for k, v in (getattr(self._gen, "last", None) or {}).items() if k != "seconds"})
+        self.stats.append(st)
+        self.log(f"  clip {h} ({self.video_model}): {dt:.0f} s" + (f", peak {st['peak_vram_gb']} GB" if st.get("peak_vram_gb") else ""))
+        return out
+
+    def close(self):
+        if self._gen is not None:
+            self._gen.close()
+            self._gen = None

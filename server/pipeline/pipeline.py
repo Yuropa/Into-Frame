@@ -506,9 +506,21 @@ class Pipeline:
         """One entry of a stage's model_names(): a repository, or "repo::pattern,pattern" for
         the named files of one only (a repository that holds many variants of a model)."""
         repo, _, patterns = model.partition("::")
-        if patterns:
-            return snapshot_download(repo_id=repo, allow_patterns=[p for p in patterns.split(",") if p])
-        return snapshot_download(repo_id=repo)
+        try:
+            if patterns:
+                return snapshot_download(repo_id=repo, allow_patterns=[p for p in patterns.split(",") if p])
+            return snapshot_download(repo_id=repo)
+        except Exception as exc:  # noqa: BLE001
+            # Offline, a repository some of whose files were removed from the cache (a single-file
+            # checkpoint beside the component folders the pipeline loads) is not a reason to stop
+            # every run: the stage that needs a missing file says so when it loads it.
+            import os
+            if os.environ.get("HF_HUB_OFFLINE") and type(exc).__name__ == "IncompleteSnapshotError":
+                import logging
+                logging.getLogger("frame").warning(f"model {repo}: the cached snapshot is incomplete and the hub is offline; "
+                                                   f"continuing ({str(exc)[:160]})")
+                return None
+            raise
 
     def download_models(self):
         all_models = sorted(set(

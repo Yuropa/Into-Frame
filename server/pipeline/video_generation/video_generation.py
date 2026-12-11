@@ -89,8 +89,10 @@ class VideoGenerationConfiguration(PipelineStageConfiguration):
         negative_prompt: str = DEFAULT_NEGATIVE_PROMPT,
         quantization: Optional[str] = DEFAULT_QUANTIZATION,
         camera_lora_strength: float = 1.0,
+        video_model: str = "ltx2",
     ):
         super().__init__(name, device, torch_dtype, log, keys, seed=seed)
+        self.video_model = video_model or "ltx2"     # ltx2 | wan22_5b (pipeline/video_generation/wan22_client.py)
         self.target_pixels = target_pixels
         self.min_side = min_side
         self.max_side = max_side
@@ -189,11 +191,16 @@ class VideoGenerationStage(PipelineStage):
         gen_task = self.create_progress(1, "Generating video…")
         super().clean_up()
         if self._generator is None:
-            self._generator = LTX2VideoGenerator(
-                self.preferred_device,
-                quantization=self.config.quantization,
-                camera_lora_strength=self.config.camera_lora_strength,
-            )
+            if self.config.video_model == "wan22_5b":
+                from pipeline.video_generation.wan22_client import Wan22VideoGenerator
+                self._generator = Wan22VideoGenerator(self.preferred_device)
+                width, height = max(width // 32, 1) * 32, max(height // 32, 1) * 32
+            else:
+                self._generator = LTX2VideoGenerator(
+                    self.preferred_device,
+                    quantization=self.config.quantization,
+                    camera_lora_strength=self.config.camera_lora_strength,
+                )
 
         video_path = self._generator.generate(
             image=input_image.rgb(),
@@ -219,7 +226,8 @@ class VideoGenerationStage(PipelineStage):
         return context.video(output_key) is not None
 
     def model_names(self) -> list[str]:
-        return LTX2VideoGenerator.model_names()
+        from pipeline.video_generation.wan22_client import model_names_for
+        return model_names_for(getattr(self.config, "video_model", "ltx2"))
 
     def contribute_report(self, context: PipelineContext):
         from pipeline.report.report_section import ReportSection

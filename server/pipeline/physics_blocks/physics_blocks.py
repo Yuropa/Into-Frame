@@ -34,7 +34,7 @@ class PhysicsBlocksConfiguration(PipelineStageConfiguration):
     def __init__(self, name: str, device, torch_dtype: Any, log: Logger, keys=None, seed: int = 0,
                  use_api: bool = True, model: str = "anthropic:claude-sonnet-5-5", probes: bool = False, max_objects: int = 3,
                  only: Any = None, probe_names: Any = None, num_frames: int = 97, num_inference_steps: int = 30,
-                 time_scale: Any = None):
+                 time_scale: Any = None, video_model: str = "ltx2"):
         super().__init__(name, device, torch_dtype, log, keys, seed=seed)
         self.use_api = bool(use_api)                 # False: priors and scaling alone
         self.model = str(model)
@@ -44,6 +44,7 @@ class PhysicsBlocksConfiguration(PipelineStageConfiguration):
         self.probe_names = list(probe_names) if probe_names else None
         self.num_frames = int(num_frames)            # 8k+1; 97 = 4 s at 24 fps
         self.num_inference_steps = int(num_inference_steps)
+        self.video_model = video_model or "ltx2"     # the probes' clips: ltx2 | wan22_5b
         self.time_scale = float(time_scale) if time_scale else None   # clip seconds per real second, only if a calibration found one
 
 
@@ -66,9 +67,9 @@ class PhysicsBlocksStage(PipelineStage):
             super().clean_up()
             if cfg.probes:
                 from physics.probes import base
-                from pipeline.dynamics.fit import ClipMaker
+                from physics.probes.clips import ClipMaker
                 clips = ClipMaker(cache.parent / "physics_probes", cache.parent / "physics_probes" / "tmp", frames=cfg.num_frames,
-                                  steps=cfg.num_inference_steps, device=self.config.device, log=self.log_info)
+                                  steps=cfg.num_inference_steps, device=self.config.device, video_model=cfg.video_model, log=self.log_info)
                 doc = base.probe_run(run_dir, self.output, cache, clips, only=cfg.only, probes=cfg.probe_names, max_objects=cfg.max_objects,
                                      use_api=cfg.use_api, seeds=(self.seed,), time_scale=cfg.time_scale, log=self.log_info)
             else:
@@ -84,6 +85,14 @@ class PhysicsBlocksStage(PipelineStage):
                 clips.close()
             self.finish_progress(task)
         return context
+
+    def model_names(self) -> list[str]:
+        # `main.py download` fetches the probes' video model when probes are on and it is not LTX-2
+        # (LTX-2 comes from setup.sh)
+        if self.config.probes and self.config.video_model != "ltx2":
+            from pipeline.video_generation.wan22_client import model_names_for
+            return model_names_for(self.config.video_model)
+        return []
 
     def has_expected_output(self, context: PipelineContext) -> bool:
         return self.output is not None and (self.output / BLOCKS_FILE).is_file()

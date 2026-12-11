@@ -23,8 +23,9 @@ sys.path.insert(0, str(ROOT / "server"))
 
 
 def clip_maker(a):
-    from pipeline.dynamics.fit import ClipMaker
-    return ClipMaker(ROOT / "cache" / "physics_probes", ROOT / "cache" / "physics_probes" / "tmp", frames=a.frames, steps=a.steps)
+    from physics.probes.clips import ClipMaker
+    return ClipMaker(ROOT / "cache" / "physics_probes", ROOT / "cache" / "physics_probes" / "tmp", frames=a.frames, steps=a.steps,
+                     video_model=a.video_model)
 
 
 def main():
@@ -37,9 +38,18 @@ def main():
     r.add_argument("--probes", nargs="*"); r.add_argument("--max-objects", type=int, default=3); r.add_argument("--no-api", action="store_true")
     r.add_argument("--seeds", nargs="*", type=int, default=[0]); r.add_argument("--no-video", action="store_true")
     sub.add_parser("list")
+    dl = sub.add_parser("download", help="fetch a video backend's weights with the pipeline's own mechanism"); dl.add_argument("--video-model", default="wan22_5b")
     for p in (c, r):
         p.add_argument("--frames", type=int, default=97); p.add_argument("--steps", type=int, default=30)
+        p.add_argument("--video-model", default="ltx2", choices=["ltx2", "wan22_5b"])
     a = ap.parse_args()
+    if a.cmd == "download":
+        from pipeline.pipeline import Pipeline
+        from pipeline.video_generation.wan22_client import model_names_for
+        for m in model_names_for(a.video_model):
+            print("fetching", m, flush=True)
+            print(" ->", Pipeline.fetch_model(m), flush=True)
+        return 0
     if a.cmd == "list":
         from physics.probes import library
         for name, p in library.PROBES.items():
@@ -53,6 +63,7 @@ def main():
             doc = calibrate.run(Path(a.out), clips, seeds=tuple(a.seeds), cases=cases)
         finally:
             clips.close()
+            (Path(a.out) / "clip_stats.json").write_text(json.dumps(dict(video_model=a.video_model, clips=clips.stats), indent=1))
         print(json.dumps(doc["summary"], indent=1))
         return 0
     from physics import blocks
@@ -68,6 +79,8 @@ def main():
     finally:
         if clips is not None:
             clips.close()
+            Path(a.out).mkdir(parents=True, exist_ok=True)
+            (Path(a.out) / "clip_stats.json").write_text(json.dumps(dict(video_model=a.video_model, clips=clips.stats), indent=1))
     print(json.dumps(doc["summary"], indent=1))
     return 0
 

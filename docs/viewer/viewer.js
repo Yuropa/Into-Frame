@@ -394,6 +394,10 @@ async function loadScene(slug) {
     const w = params.get('walk');     // test: hold these keys for 3 s (e.g. walk=KeyW)
     if (w) { for (const k of w.split(',')) keys.add(k); for (let i = 0; i < 180; i++) walk(1 / 60); keys.clear();
              console.log(`walked to ${camera.position.toArray().map((v) => v.toFixed(2))}, ${Math.hypot(camera.position.x - state.start.pos.x, camera.position.z - state.start.pos.z).toFixed(2)} m out`); }
+    const fly = params.get('fly');    // test: forward,right,up metres from the photo view, past the walk radius
+    if (fly) { const [f = 0, r = 0, u = 0] = fly.split(',').map(Number);
+               const fw = state.start.fwd.clone().setY(0).normalize(), rt = new THREE.Vector3().crossVectors(fw, new THREE.Vector3(0, 1, 0));
+               camera.position.addScaledVector(fw, f).addScaledVector(rt, r); camera.position.y += u; }
     const hide = new Set((params.get('hide') || '').split(',').filter(Boolean));   // test: hide roles (or 'models')
     if (hide.size) scene.traverse((o) => { if (o.isMesh && o !== state.sky && hide.has(roleOf(o).role || 'models')) o.visible = false; });
     const lk = params.get('look');    // test: turn by yaw,pitch degrees from the photo view
