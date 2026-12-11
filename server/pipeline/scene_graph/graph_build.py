@@ -423,12 +423,222 @@ class GraphBuildStage(PipelineStage):
             out_cards[it["key"]] = (key, [bx0 / W, by0 / H, (bx1 - bx0) / W, (by1 - by0) / H])
         return out_cards
 
+    def _recreate_boats(self, context: PipelineContext, ed, do, items: list, model_of: dict, placed_objs: list,
+                        placed_boxes: list, skipped: list, urb: dict) -> list:
+        """Places the boats of the review items `items` (see the call); returns the items nothing
+        could be placed for (they fall back to cut-outs)."""
+        from agent.editor import EditError, WATER_CLASSES, _v
+        from pipeline.urban import recreate as rc
+        cfg: GraphBuildConfiguration = self.config
+        photo = context.input_image(ContextKey.INPUT)
+        intr = context.input_intrinsics(ContextKey.INTRINSICS)
+        if photo is None or intr is None:
+            return items
+        rgb = np.asarray(photo.image.convert("RGB"))
+        PH, PW = rgb.shape[:2]
+        rng = np.random.default_rng(int(cfg.seed) + 53)
+        # The photographed boats: every detection of a water class in the photograph.
+        dets = []
+        for i in range(int(context.input_object(ContextKey.OBJECT_COUNT) or 0)):
+            m = context.input_object(f"metadata_{i}") or {}
+            pb = m.get("photo_box")
+            if isinstance(m, dict) and str(m.get("class")) in WATER_CLASSES and pb and len(pb) == 4 and m.get("in_captured_fov") is not False:
+                dets.append([pb[0] / PW, pb[1] / PH, (pb[0] + pb[2]) / PW, (pb[1] + pb[3]) / PH])
+        boat_placed = [(o, b) for o, b in zip(placed_objs, placed_boxes)
+                       if str(o.get("mesh") or "").replace("category_mesh_", "").split("_")[0] in WATER_CLASSES]
+        # The light the photograph put on things there, divided out of the colours taken from it.
+        lit = dl = cone = None
+        try:
+            pano = context.input_panorama(ContextKey.PANORAMA_TERRAIN)
+            dpano = context.input_panorama(ContextKey.PANORAMA_TERRAIN_DELIT)
+            if pano is not None and dpano is not None and (pano.width, pano.height) == (dpano.width, dpano.height):
+                from util.captured_cone import captured_cone_from_context
+                lit, dl = np.asarray(pano.rgb(), dtype=np.uint8), np.asarray(dpano.rgb(), dtype=np.uint8)
+                cone = captured_cone_from_context(context, pano.width, pano.height)
+        except Exception:  # noqa: BLE001
+            lit = dl = cone = None
+
+        def colours(box):
+            """{hull, cabin, roof} of the boat in photo box (x0, y0, x1, y1), delit, and the ratio used."""
+            x0, y0, x1, y1 = int(box[0] * PW), int(box[1] * PH), int(math.ceil(box[2] * PW)), int(math.ceil(box[3] * PH))
+            crop = rgb[max(0, y0):max(y0 + 1, y1), max(0, x0):max(x0 + 1, x1)]
+            hh = max(2, y1 - y0)
+            below = rgb[min(PH - 1, y1):min(PH, y1 + hh // 2 + 2), max(0, x0):max(x0 + 1, x1)].reshape(-1, 3)
+            water = np.median(below, axis=0) if len(below) else None
+            c = rc.photo_colours(crop, water)
+            ratio = None
+            if lit is not None and cone is not None:
+                (u0, u1), (v0, v1) = cone.u_range, cone.v_range
+                pb = (u0 + box[0] * (u1 - u0), v0 + box[1] * (v1 - v0), u0 + box[2] * (u1 - u0), v0 + box[3] * (v1 - v0))
+                ratio = rc.light_ratio(lit, dl, pb)
+            if ratio is not None:
+                c = {k: rc.delit(v, ratio) for k, v in c.items()}
+            return c, ratio
+
+        def bank_dir(x: float, z: float) -> Optional[np.ndarray]:
+            """The river's direction (world x, z) along the nearest bank line Urban Riverbank traced."""
+            yaw = math.radians(float(ed.scene.get("skyboxRotation") or 0.0))
+            c_, s_ = math.cos(yaw), math.sin(yaw)
+            best = None
+            for bl in (urb.get("bank_lines") or []):
+                P = np.asarray(bl.get("points") or [], dtype=float)
+                if len(P) < 3:
+                    continue
+                W = np.stack([ed.t[0] + P[:, 0] * c_ + P[:, 1] * s_, ed.t[2] - P[:, 0] * s_ + P[:, 1] * c_], axis=1)
+                k = int(np.argmin(np.hypot(W[:, 0] - x, W[:, 1] - z)))
+                d = float(np.hypot(W[k, 0] - x, W[k, 1] - z))
+                a, b = W[max(0, k - 2)], W[min(len(W) - 1, k + 2)]
+                v = b - a
+                if np.linalg.norm(v) > 1e-6 and (best is None or d < best[0]):
+                    best = (d, v / np.linalg.norm(v))
+            return best[1] if best is not None else None
+
+        def size_of(box, p):
+            """(width across the view, height) in metres of photo box (x0, y0, x1, y1) standing at p."""
+            dist = float(np.linalg.norm(np.asarray(p, dtype=float) - ed.t))
+            w = (box[2] - box[0]) * intr.width / intr.fx * dist
+            h = ed.box_height([box[0], box[1], box[2] - box[0], box[3] - box[1]], p)
+            if h is None:
+                h = (box[3] - box[1]) * intr.height / intr.fy * dist
+            return float(w), float(h)
+
+        def heading(p, e, slot) -> tuple[float, float]:
+            """(yaw of the keel, its angle to the line of sight in degrees): along the bank for a moored
+            boat, else broadside to the camera as the cut-out was."""
+            d = np.asarray(p, dtype=float) - ed.t
+            ray = np.array([d[0], d[2]]) / max(float(np.hypot(d[0], d[2])), 1e-6)
+            v = bank_dir(float(p[0]), float(p[2]))
+            moored = v is not None and ("moored" in " ".join(str(e.get(k) or "") for k in ("name", "note")).lower()
+                                        or rc.is_barge(e) or slot.get("near_bank"))
+            if not moored:
+                v = np.array([ray[1], -ray[0]])
+            ang = math.degrees(math.acos(float(np.clip(abs(ray @ v), 0.0, 1.0))))
+            yaw = math.degrees(math.atan2(-v[1], v[0]))
+            return yaw, ang
+
+        boat_models = sorted({str(o.get("mesh")) for o, _b in boat_placed if re.match(r"category_mesh_[a-z_]+?_\d+$", str(o.get("mesh") or ""))})
+        boat_models = boat_models or [m for m in model_of.values()]
+
+        def pick_model(ratio_lh: float) -> Optional[str]:
+            best = None
+            for m in boat_models:
+                b = ed.mesh_bounds(m)
+                if b is None:
+                    continue
+                ext = b[1] - b[0]
+                r = float(max(ext[0], ext[2]) / max(ext[1], 1e-6))
+                sc = abs(math.log(max(ratio_lh, 0.5) / r))
+                if best is None or sc < best[0]:
+                    best = (sc, m)
+            return best[1] if best else None
+
+        def barge(e, slot_box, p, key, copy: bool, length: Optional[float] = None) -> Optional[dict]:
+            yaw, ang = heading(p, e, {"near_bank": True})
+            w, h = size_of(slot_box, p)
+            h = float(np.clip(h, 1.8, 6.0))
+            L = float(np.clip(length, 6.0, 45.0)) if length else rc.length_from_box(w, ang, 5.0, float(e.get("length_m") or 25.0))
+            if copy:
+                L *= float(rng.uniform(0.8, 1.2))
+                yaw += float(rng.uniform(-4.0, 4.0))
+            B = float(np.clip(0.15 * L, 3.5, 7.0))
+            col, ratio = colours(slot_box)
+            house = any(w_ in " ".join(str(e.get(k) or "") for k in ("name", "note")).lower() for w_ in ("house", "roof terrace"))
+            mesh = rc.barge_mesh(L, B, h, col, houseboat=house, rng=rng)
+            context.add_mesh(key, mesh)
+            bb = mesh.mesh.bounds
+            ed._mesh_bounds[key] = (np.asarray(bb[0], dtype=float), np.asarray(bb[1], dtype=float))
+            return {"mesh": key, "yaw": yaw, "length": L, "beam": B, "height": h, "colours": col, "light_ratio": ratio,
+                    "house": house, "view_deg": round(ang, 1)}
+
+        leftover = []
+        report = []
+        made = 0
+        taken = [b for _o, b in boat_placed]       # boxes a boat stands in: placed before, or here
+        swapped: set = set()
+        for it in items:
+            e = it["entry"]
+            cls = _slug(e.get("class"))
+            x0, y0, x1, y1 = [float(v) for v in e["photo_box"]]
+            # Two review items for one row of boats (Paris: "moored barges right bank" and "moored barges
+            # along right quay") must not stand it twice: a box a boat stands in is taken.
+            slots = rc.boat_slots([x0, y0, x1, y1], int(e.get("count") or 1), dets, taken, aspect=PW / PH)
+            placed_n = 0
+            for k, sl in enumerate(slots):
+                bx = sl["box"]
+                sub = [bx[0], bx[1], bx[2] - bx[0], bx[3] - bx[1]]
+                key = f"{it['key']}:{k}" if len(slots) > 1 else it["key"]
+                try:
+                    p, how = ed.resolve_at({"photo_box": sub}, "water")
+                except EditError:
+                    continue
+                w_m, h_m = size_of(bx, p)
+                copy = sl["source"] == "copy"
+                if rc.is_barge(e, w_m, h_m):
+                    made += 1
+                    b = barge(e, bx, p, f"recreated_barge_{made}", copy)
+                    r = do({"action": "place", "mesh": b["mesh"], "class": "barge", "name": str(e.get("name") or cls), "on": "water",
+                            "at": {"world": [float(p[0]), float(p[1]), float(p[2])]}, "height_m": round(b["height"], 3),
+                            "yaw_deg": round(b["yaw"], 2)}, key,
+                           f"recreation: a {'copy beside the ' if copy else ''}photographed barge, built {b['length']:.0f} x "
+                           f"{b['beam']:.1f} x {b['height']:.1f} m from its box ({b['view_deg']:.0f} deg to the line of sight), "
+                           f"hull {b['colours']['hull']} from the photograph, light divided out x{b['light_ratio']}; {how}")
+                    report.append({"key": key, "kind": "barge", "source": sl["source"], **{k_: b[k_] for k_ in ("mesh", "length", "height", "colours")}})
+                else:
+                    yaw, ang = heading(p, e, {})
+                    L = rc.length_from_box(w_m, ang, 0.2 * max(w_m, 5.0), float(e.get("length_m") or 3.0 * h_m), lo=4.0, hi=40.0)
+                    model = pick_model(L / max(h_m, 0.5))
+                    if model is None:
+                        continue
+                    if copy:
+                        L *= float(rng.uniform(0.85, 1.15))
+                        yaw += float(rng.uniform(-6.0, 6.0))
+                        hues = [f"{model}_hue{j}" for j in range(4) if ed.mesh_bounds(f"{model}_hue{j}") is not None]
+                        model = hues[k % len(hues)] if hues else model
+                    r = do({"action": "place", "mesh": model, "class": cls, "name": str(e.get("name") or cls), "on": "water",
+                            "at": {"world": [float(p[0]), float(p[1]), float(p[2])]}, "length_m": round(L, 2), "yaw_deg": round(yaw, 2)},
+                           key, f"recreation: {'a copy beside ' if copy else ''}the photographed {cls}, its own model {model} "
+                                f"{L:.0f} m long by its box; {how}")
+                    report.append({"key": key, "kind": "boat", "source": sl["source"], "mesh": model, "length": round(L, 1)})
+                if r is not None:
+                    placed_n += 1
+                    taken.append(list(bx))
+            # Boats already standing inside a barge item's box are barges too.
+            if rc.is_barge(e):
+                for o, ob in boat_placed:
+                    if o.get("id") in swapped or not rc._centre_in(ob, [x0, y0, x1, y1]):
+                        continue
+                    ext = ed.object_extent(o)
+                    if ext is None:
+                        continue
+                    foot = np.array([ext[2][0], float(_v(o.get("position"))[1]), ext[2][2]])
+                    made += 1
+                    # As long as it stands (its picture in the photograph is the placed boat's), as tall
+                    # as its box, in the colours of its box.
+                    b = barge(e, ob, foot, f"recreated_barge_{made}", False, length=float(ext[0]))
+                    tag = f"{it['key']}:swap:{o.get('id')}"
+                    if do({"action": "swap_mesh", "target": o["id"], "mesh": b["mesh"], "keep": "length"}, tag,
+                          f"recreation: a photographed barge stood as the scene's cruiser model; built {b['length']:.0f} x "
+                          f"{b['height']:.1f} m, hull {b['colours']['hull']} from its box, light divided out x{b['light_ratio']}") is None:
+                        continue
+                    swapped.add(o.get("id"))
+                    do({"action": "rotate", "target": o["id"], "yaw_deg": round(b["yaw"], 2)}, tag + ":heading",
+                       "recreation: moored along the bank")
+                    report.append({"key": tag, "kind": "barge", "source": "placed", **{k_: b[k_] for k_ in ("mesh", "length", "height", "colours")}})
+            if not placed_n:
+                leftover.append(it)
+        self._boats = report
+        from collections import Counter
+        self.log_info(f"  recreated boats: {len(report)} ({dict(Counter((r['kind'], r['source']) for r in report))}); "
+                      f"{len(dets)} photographed boats in the photograph")
+        return leftover
+
     # ── the run ──────────────────────────────────────────────────────────────
     def run(self, context: PipelineContext) -> PipelineContext:
         from agent.editor import EditError, Editor, WATER_CLASSES, _v
         cfg: GraphBuildConfiguration = self.config
         task = self.create_progress(1)
         run_dir = self._run_dir(context)
+        self._boats = []
         scene = context.input_scene(ContextKey.SCENE)
         led = merged_ledger(run_dir)
         sha = ledger_sha(led)
@@ -685,30 +895,11 @@ class GraphBuildStage(PipelineStage):
                 as_models.append(it)
             else:
                 builds.append(it)
-        # Recreation: a thing the photograph already gave a model of stands as instances of that
-        # model, at the feet its box gives along the water, not as a cut-out of its pixels.
-        for it in as_models:
-            e = it["entry"]
-            cls = _slug(e.get("class"))
-            x0, y0, x1, y1 = [float(v) for v in e["photo_box"]]
-            n = int(np.clip(int(e.get("count") or 1), 1, 6))
-            placed_n = 0
-            for k in range(n):
-                cx0 = x0 + (x1 - x0) * k / n
-                sub = [cx0, y0, (x1 - x0) / n, y1 - y0]
-                try:
-                    p, how = ed.resolve_at({"photo_box": sub}, "water")
-                except EditError:
-                    continue
-                d = np.asarray(p, dtype=float) - ed.t
-                r = do({"action": "place", "mesh": model_of[cls], "class": cls, "name": str(e.get("name") or cls), "on": "water",
-                        "at": {"world": [float(p[0]), float(p[1]), float(p[2])]},
-                        "yaw_deg": round(math.degrees(math.atan2(d[0], d[2])) + 90.0, 2)},
-                       f"{it['key']}:{k}" if n > 1 else it["key"],
-                       f"recreation: the scene graph lists it as seen and not built; stood as the photographed {cls}'s own model, {how}")
-                placed_n += 1 if r is not None else 0
-            if not placed_n:
-                builds.append(it)
+        # Recreation: the boats the review lists as unbuilt stand as the photograph's own boats, one
+        # per photographed boat in its box (recreate.boat_slots), each sized by its own box; copies
+        # only where the review counts more than were photographed; barges built as barges.
+        if as_models:
+            builds += self._recreate_boats(context, ed, do, as_models, model_of, placed_objs, placed_boxes, skipped, urb)
         builds = builds[:cfg.max_cards]
         self._new_bounds: dict = {}
         cards = self._cards(context, builds, skipped) if cfg.build_cards else {}
@@ -898,7 +1089,8 @@ class GraphBuildStage(PipelineStage):
             self.log_info(f"  not done {s['key']}: {s['why']}")
         self.log_info(f"Graph Build: {len(applied)} action(s) from {len(led['items'])} ledger item(s); {len(skipped)} left undone")
         context.add_scene(ContextKey.SCENE, Scene.decode(ed.scene))
-        context.add_object(MARKER, {"ledger_sha": sha, "applied": applied, "skipped": skipped})
+        context.add_object(MARKER, {"ledger_sha": sha, "applied": applied, "skipped": skipped,
+                                    **({"recreated_boats": self._boats} if getattr(self, "_boats", None) else {})})
         if run_dir is not None:
             try:
                 (run_dir / LEDGER_FILE).write_text(json.dumps({**led, "applied": applied, "skipped": skipped,

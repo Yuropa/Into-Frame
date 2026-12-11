@@ -560,6 +560,7 @@ class Instance:
     heading_deg: float          # local +Z of the prop points along (sin, cos) of this, terrain frame
     scale: float = 1.0
     kind: str = "prop"          # "prop" | "tree"
+    width: Optional[float] = None   # a tree's crown width (m) when it is not the mesh's own
 
 
 @dataclass

@@ -58,7 +58,7 @@ class UrbanRiverbankConfiguration(PipelineStageConfiguration):
                  atlas_repeats: int = 4, match_seams: bool = True, seam_delta_e: float = 8.0, seam_max_dl: float = 15.0,
                  retone_trees: bool = False, recreate: str = "off", recreate_model: str = "anthropic:claude-sonnet-5-5",
                  recreate_reach_m: float = 250.0, recreate_rows: int = 2, recreate_spacing: float = 0.5,
-                 recreate_max_usd: float = 0.5,
+                 recreate_max_usd: float = 0.5, recreate_retone: bool = True,
                  **geometry):
         super().__init__(name, device, torch_dtype, log, keys, seed=seed)
         self.generate_textures = bool(generate_textures)
@@ -103,6 +103,8 @@ class UrbanRiverbankConfiguration(PipelineStageConfiguration):
         self.recreate_rows = int(recreate_rows)
         self.recreate_spacing = float(recreate_spacing)
         self.recreate_max_usd = float(recreate_max_usd)
+        # The recreated line of trees in the curtain's own leaf colour (delit, so lit once).
+        self.recreate_retone = bool(recreate_retone)
         self.texture_steps = int(texture_steps)
         self.texture_guidance = float(texture_guidance)
         self.lora_scale = float(lora_scale)
@@ -240,9 +242,13 @@ def scene_edit(scene, dressing: rb.Dressing, env_template, yaw: float, cam_xz: t
         obj.name = inst.key
         obj.rotation = vec3(0.0, float(yaw + inst.heading_deg), 0.0)
         if inst.kind == "tree":
-            base_h, lods = tree_lods.get(inst.key, (None, None))
+            base_h, lods, *rest = tree_lods.get(inst.key, (None, None))
             sc = inst.scale / base_h if base_h else 1.0
-            obj.scale = vec3(sc, sc, sc)
+            # A crown as wide as the photographed one (recreate.plant_canopy), within a
+            # stretch that keeps the species' habit.
+            base_w = rest[0] if rest else None
+            sw = float(np.clip(inst.width / base_w, 0.6 * sc, 1.7 * sc)) if inst.width and base_w else sc
+            obj.scale = vec3(sw, sc, sw)
             if lods:
                 obj.lods = json.loads(json.dumps(lods))
             n_tree += 1
@@ -731,36 +737,19 @@ class UrbanRiverbankStage(PipelineStage):
             h = float(m.mesh.extents[1]) if m is not None else None
             lods = next((o.lods for o in scene.objects if o.mesh == k and o.lods), None)
             tree_lods[k] = (h, lods)
-        # The photographed line of trees as trees (recreate): planted along the curtain, each as tall
-        # as the curtain stands there; the strips they replace leave the curtain.
-        if rc.wants(rec_plan, "treeline") and treeline is not None and rec_bins and tree_keys:
+        # The photographed line of trees as trees (recreate): a canopy read from the curtain itself
+        # (recreate.strip_profiles): a crown at each top of its silhouette, as tall and as wide as
+        # the silhouette has it, crowns meeting where the canopy is continuous, a looser row behind,
+        # low shrubs where no trunk shows under the leaves; species in the plan's mix, each in its
+        # variants; leaves in the curtain's own delit colour. Every strip within reach leaves the
+        # curtain: planted, or (not canopy, or nowhere to stand) moved out to the far backdrop.
+        if rc.wants(rec_plan, "treeline") and treeline is not None and rec_bins:
             try:
-                def ground_y(x, z):
-                    v = R.at(np.asarray([x]), np.asarray([z]))[0]
-                    return float(v) if np.isfinite(v) else None
-                def blocked(x, z):
-                    return any(_in_band(fp, x, z, dressing) for fp in dressing.footprints)
-                if far_ground is not None:
-                    ground_y = far_ground
-                planted, replaced = rc.plant_treeline(rec_bins, ground_y, water_y, tree_keys, np.random.default_rng(cfg.seed + 29),
-                                                      cfg.recreate_spacing, cfg.recreate_rows, blocked=blocked)
-                for key, x, y, z, hdg, hgt in planted:
-                    dressing.instances.append(rb.Instance(key, x, y, z, hdg, hgt, "tree"))
-                if replaced:
-                    kept = rc.prune_treeline(treeline.mesh, replaced)
-                    tl_obj = next((o for o in scene.objects if o.mesh == ContextKey.TREELINE_BACKDROP), None)
-                    if tl_obj is not None:
-                        if kept is None:
-                            scene.objects = [o for o in scene.objects if o is not tl_obj]
-                        else:
-                            context.add_mesh("treeline_backdrop_kept", Mesh(kept))
-                            tl_obj.mesh = "treeline_backdrop_kept"
-                record.setdefault("recreated", {})["treeline"] = {"trees": len(planted), "strips": len(replaced), "of": len(rec_bins),
-                                                                  "heights_m": [round(float(np.percentile([p[5] for p in planted], q)), 1) for q in (10, 50, 90)] if planted else None}
-                self.log_info(f"  recreated: the photographed line of trees as {len(planted)} trees along {len(replaced)} of {len(rec_bins)} "
-                              f"strips in frame (the curtain keeps the rest)")
+                planted_n = self._plant_canopy(context, scene, plan, treeline, R, water_y, far_ground, dressing, cam_y,
+                                               tree_lods, record)
             except Exception as exc:  # noqa: BLE001
-                self.log_warning(f"treeline not recreated ({type(exc).__name__}: {exc})")
+                import traceback
+                self.log_warning(f"treeline not recreated ({type(exc).__name__}: {exc})\n{traceback.format_exc()}")
         # Street trees in the photographed trees' colour (the Material Director's tree_foliage and
         # tree_bark): a retoned copy of each species mesh the dressing plants, under a key of its own.
         try:
@@ -817,6 +806,114 @@ class UrbanRiverbankStage(PipelineStage):
         context.add_object(RECORD, record)
         context.add_object(MARKER, True)
         return context
+
+    def _plant_canopy(self, context: PipelineContext, scene, plan: dict, treeline, R, water_y: float, far_ground,
+                      dressing, cam_y: float, tree_lods: dict, record: dict) -> int:
+        """The curtain's canopy as trees (see the call). Adds the instances to `dressing`, their LODs
+        to `tree_lods`, the retoned meshes to the context, and the curtain left over in place of
+        the treeline; returns the number of trees."""
+        cfg: UrbanRiverbankConfiguration = self.config
+        from pipeline.urban import recreate as rc
+        from pipeline.urban import photo_match as pm
+
+        def ground_y(x, z):
+            v = R.at(np.asarray([x]), np.asarray([z]))[0]
+            return float(v) if np.isfinite(v) else None
+        if far_ground is not None:
+            ground_y = far_ground
+
+        def blocked(x, z):
+            return any(_in_band(fp, x, z, dressing) for fp in dressing.footprints)
+        tm = treeline.mesh
+        reach = [b for b in rc.treeline_bins(tm) if b["depth"] <= cfg.recreate_reach_m]
+        rc.strip_profiles(tm, reach)
+        species = context.input_object(ContextKey.SPECIES_MESHES) or {}
+        meshes: dict = {}
+
+        def mesh_ok(k):
+            if k not in meshes:
+                meshes[k] = context.input_mesh(k)
+            return meshes[k] is not None
+        mix = rc.species_mix(species, plan.get("species") or [], mesh_ok)
+        if not mix:
+            self.log_info("  recreated treeline: no species mesh to plant; the curtain stays")
+            return 0
+        out = rc.plant_canopy(reach, ground_y, water_y, mix, np.random.default_rng(cfg.seed + 29),
+                              side_of=lambda b: "left" if b["x"] < 0 else "right", blocked=blocked)
+        trees = out["trees"]
+        if not trees:
+            return 0
+        # Leaf colour: the curtain's own canopy pixels (delit: Treeline Backdrop textures it from
+        # PANORAMA_TERRAIN_DELIT), those inside the photograph first. A leaf pixel taken from the
+        # photograph as it is would be lit twice (yellow-green on Paris).
+        from util.captured_cone import captured_cone_from_context
+        by = {b["i"]: b for b in reach}
+        cc = captured_cone_from_context(context, 4096, 2048)
+        half = (cc.hfov_deg / 2.0) if cc is not None else 30.0
+        in_frame = [i for i in out["planted"] if abs(by[i]["lon_deg"]) <= half]
+        fol = rc.canopy_pixels(reach, in_frame) if in_frame else None
+        if fol is None or len(fol) < 50:
+            fol = rc.canopy_pixels(reach, out["planted"])
+        renamed: dict = {}
+        cards: dict = {}
+        base_of = {k: base for base, v in mix.items() for k in v["keys"]}
+        used = sorted({t[0] for t in trees})
+        for k in used:
+            m = meshes.get(k) or context.input_mesh(k)
+            card = (species.get(base_of[k]) or {}).get("card")
+            nk, ncard = k, card
+            if cfg.recreate_retone and fol is not None and len(fol) >= 50 and m is not None:
+                copy = pm.tree_copy(m, fol, None)
+                if copy is not None:
+                    nk = f"{k}_canopy"
+                    context.add_mesh(nk, copy)
+                    if card:
+                        if card not in cards:
+                            cm = context.input_mesh(card)
+                            cc_copy = pm.tree_copy(cm, fol, None) if cm is not None else None
+                            if cc_copy is not None:
+                                context.add_mesh(f"{card}_canopy", cc_copy)
+                                cards[card] = f"{card}_canopy"
+                            else:
+                                cards[card] = None
+                        ncard = cards[card]
+            renamed[k] = nk
+            h = float(m.mesh.extents[1]) if m is not None else None
+            w = float(0.5 * (m.mesh.extents[0] + m.mesh.extents[2])) if m is not None else None
+            template = next((o.lods for o in scene.objects if o.mesh == k and o.lods), None)
+            tree_lods[nk] = (h, rc.tree_lods(nk, ncard, h, template), w)
+        for key, x, y, z, hdg, hgt, wid, role in trees:
+            dressing.instances.append(rb.Instance(renamed[key], x, y, z, hdg, hgt, "tree", width=wid))
+        # The curtain: planted strips out, the rest within reach out to the far backdrop.
+        ff = context.input_object("far_field_backdrop_summary") or {}
+        radius = float(ff.get("start_radius_m") or 0.0) * 0.97 or 1.6 * cfg.recreate_reach_m
+        radius = max(radius, cfg.recreate_reach_m + 10.0)
+        kept = rc.reshape_treeline(tm, out["planted"], out["pushed"], radius, centre=(0.0, cam_y, 0.0))
+        tl_obj = next((o for o in scene.objects if o.mesh == ContextKey.TREELINE_BACKDROP), None)
+        if tl_obj is not None:
+            if kept is None:
+                scene.objects = [o for o in scene.objects if o is not tl_obj]
+            else:
+                context.add_mesh("treeline_backdrop_kept", Mesh(kept))
+                tl_obj.mesh = "treeline_backdrop_kept"
+        from collections import Counter
+        roles = Counter(t[7] for t in trees)
+        crown = [t for t in trees if t[7] == "crown"]
+        pct = lambda v: [round(float(np.percentile(v, q)), 1) for q in (10, 50, 90)]
+        record.setdefault("recreated", {})["treeline"] = {
+            "trees": len(trees), "roles": dict(roles), "strips": len(out["planted"]), "of": len(reach), "in_frame": len(in_frame),
+            "pushed_to_backdrop": len(out["pushed"]), "backdrop_radius_m": round(radius, 1), "runs": out["runs"],
+            "heights_m": pct([t[5] for t in crown]), "widths_m": pct([t[6] for t in crown]),
+            "species": dict(Counter(base_of[t[0]] for t in trees)), "meshes": len(used),
+            "foliage_rgb": [int(v) for v in np.median(fol, axis=0)] if fol is not None else None,
+            "retoned": cfg.recreate_retone and fol is not None}
+        self.log_info(f"  recreated: the line of trees as {len(trees)} trees ({dict(roles)}) along {len(out['planted'])} of "
+                      f"{len(reach)} strips within {cfg.recreate_reach_m:.0f} m ({len(in_frame)} in the photograph); "
+                      f"{len(out['pushed'])} strips that are not canopy or have nowhere to stand moved out to {radius:.0f} m; "
+                      f"crowns {pct([t[5] for t in crown])} m tall, {pct([t[6] for t in crown])} m wide; "
+                      f"{len(used)} meshes of {len(mix)} species; leaves "
+                      f"{record['recreated']['treeline']['foliage_rgb']} (delit curtain)")
+        return len(trees)
 
     def _recreation(self, context: PipelineContext, scene, plan: dict, banks, cone, R, record: dict):
         """(decision or None, the treeline's strips inside the frame and within reach, the treeline
