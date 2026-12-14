@@ -9,8 +9,12 @@ under "If it does not compile" says where they are most likely.
 
 ## Turn it on
 
-1. Use a bundle that has a physics section. The published bundles do not yet; these local
-   copies do (one per scene): `scratch/phys/bundles/<slug>/` (paris, mount-rainier, shark-fin,
+**Quickest:** open `Assets/Scenes/BundleTest.unity` and press Play: a desktop camera, the
+physics and its controls, a scene picker (Tab) and a help page (F1). See
+`../Desktop/README.md`. The steps below are for a loader in a scene of your own.
+
+1. Use a bundle that has a physics section. The published bundles carry version 1 (wind and
+   water, no per-object blocks); version 2 adds the blocks. Local copies (one per scene): `scratch/phys/bundles/<slug>/` (paris, mount-rainier, shark-fin,
    iceland, irises, san-francisco, impressionist-paris). To add one to any bundle:
    `cd server && python -m physics.bundle <bundle dir> --run ../output/<run id>`.
    New exports get one automatically (`scripts/export-web-scene.py`, `--no-physics` to skip).

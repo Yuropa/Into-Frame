@@ -70,6 +70,11 @@ public class BundleSceneLoader : MonoBehaviour
     public bool Loaded => _root != null;
     /// <summary>The loaded bundle's physics (null without one, or with `physics` off).</summary>
     public BundlePhysics Physics => _physics;
+    /// <summary>The loaded (or loading) bundle's parsed manifest.json, or null. Set as soon as the
+    /// manifest is read, before the rest of the bundle arrives (a camera can take its pose from it).</summary>
+    public object Manifest { get; private set; }
+    /// <summary>The bundle's root (the capture point sits at Root.position + the GL camera position, x negated), or null.</summary>
+    public Transform Root => _root != null ? _root.transform : null;
     public event Action<string> OnLoaded;
     public event Action<string> OnFailed;
 
@@ -140,6 +145,7 @@ public class BundleSceneLoader : MonoBehaviour
         _loadToken++;
         if (_root != null) Destroy(_root);
         _root = null;
+        Manifest = null;
         foreach (var o in _owned) if (o != null) Destroy(o);
         _owned.Clear();
         _batches.Clear();
@@ -235,6 +241,7 @@ public class BundleSceneLoader : MonoBehaviour
         Unload();
         _loadToken = token;   // Unload bumped it; this load is still the current one
         _root = new GameObject($"Bundle {BundleJson.S(manifest, "name", "scene")}");
+        Manifest = manifest;
         _time = 0f;
         if (hideWhileLoaded != null) foreach (var g in hideWhileLoaded) if (g != null) g.SetActive(false);
         _hidden = true;

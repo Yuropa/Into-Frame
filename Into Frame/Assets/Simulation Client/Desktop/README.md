@@ -1,0 +1,50 @@
+# Bundle test bed (desktop)
+
+Walk or fly round a scene bundle with its physics, and switch bundles, without a headset.
+Uncompiled when written (no Unity on the machine it was written on).
+
+## Run it
+
+1. Open `Assets/Scenes/BundleTest.unity` and press Play. It holds one object, `Bundle Test`
+   (`BundleTestBootstrap`), which creates the `BundleSceneLoader` (physics on), a camera with
+   `DesktopFlyController`, and the overlay (`BundleTestOverlay`), then loads **Start Bundle**
+   (the published Paris by default). The bundle brings its own sun; the scene needs no light.
+2. The camera starts at the bundle's capture camera (position, heading, field of view), as
+   the web viewer does, in walk mode: it keeps the capture camera's height above the terrain.
+
+## Controls (F1 shows them in the game)
+
+| | keyboard / mouse | gamepad |
+|---|---|---|
+| move | WASD / arrows | left stick |
+| look | hold middle mouse, or C to capture the mouse (Esc frees it) | right stick |
+| up / down (walking: eye height) | E or Space / Q or Ctrl | A / B |
+| fast | Shift; mouse wheel scales the speed | left stick press |
+| walk / fly | F | right stick press |
+| reset to capture camera; photo / walk FOV | R; V | |
+| push, poke the water | left click (at the crosshair when captured) | right trigger |
+| grab and carry | hold right click | left trigger |
+| throw a stone | T | Y |
+| wind slower / faster, turn | `[` `]`, `,` `.` | D-pad |
+| gust, calm / restore | G, H | right / left shoulder |
+| scene picker | Tab | Start: next scene |
+| help | F1 | Select |
+
+The status box (top right) shows the bundle, walk / fly, the physics version and counts, and
+the wind's speed and turn; the wind controller's own line is at the bottom left.
+
+## A local bundle
+
+Tab opens the picker. Type a folder path (the directory holding `manifest.json`, e.g.
+`C:\...\Into-Frame\docs\viewer\scenes\paris` or a `scratch/phys/bundles/<slug>` folder) or a
+URL, and press Load. When the repo's `docs/viewer/scenes` is next to the Unity project, a tick
+box loads the seven scenes from there instead of GitHub Pages. To start on a local bundle, set
+**Start Bundle** on `Bundle Test`. **Dynamic Below Kg** (e.g. 500) makes benches and bollards
+pushable; **Physics Debug** shows the wind and water maps.
+
+## Builds
+
+The bundle shaders are found by name, so a player build needs them in Always Included
+Shaders. `Desktop/Editor/BundleShaderIncluder.cs` adds them before every build (or now:
+menu **Into Frame > Include Bundle Shaders In Builds**). `BundleTest` is in the build's scene
+list after `SampleScene`; untick SampleScene (or move BundleTest to the top) for a desktop build.
