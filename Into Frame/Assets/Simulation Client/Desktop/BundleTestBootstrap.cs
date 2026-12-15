@@ -16,8 +16,8 @@ public class BundleTestBootstrap : MonoBehaviour
 
     [Header("Loader settings (applied to the loader on Play)")]
     public bool physics = true;
-    [Tooltip("Statics lighter than this many kg become rigid bodies you can push (0: only what the bundle marks dynamic). Try 500.")]
-    public float dynamicBelowKg = 0f;
+    [Tooltip("Statics lighter than this many kg (benches, bins, small rocks) become rigid bodies you can push; 0: only what the bundle marks rigid.")]
+    public float dynamicBelowKg = 500f;
     public bool physicsDebug = false;
 
     [Header("Shaders (optional: found by name when empty)")]

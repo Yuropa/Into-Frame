@@ -126,9 +126,9 @@
   ],
   "exposure": 1.0
  },
- "bytes": 42162852,
+ "bytes": 42201950,
  "physics": {
   "file": "physics.json",
-  "version": 1
+  "version": 2
  }
 }

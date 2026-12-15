@@ -151,7 +151,7 @@ MonoBehaviour:
   startBundle: https://yuropa.github.io/Into-Frame/viewer/scenes/paris/
   loadOnPlay: 1
   physics: 1
-  dynamicBelowKg: 0
+  dynamicBelowKg: 500
   physicsDebug: 0
   surfaceShader: {fileID: 0}
   waterShader: {fileID: 0}
