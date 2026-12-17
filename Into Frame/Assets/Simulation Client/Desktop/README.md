@@ -16,15 +16,15 @@ Uncompiled when written (no Unity on the machine it was written on).
 
 | | keyboard / mouse | gamepad |
 |---|---|---|
-| move | WASD / arrows | left stick |
-| look | hold middle mouse, or C to capture the mouse (Esc frees it) | right stick |
+| move (within 2.5 m of the start: **Roam Radius M** on the camera, 0 for no limit) | WASD | left stick |
+| look | arrow keys, right-drag or middle-drag, or C to capture the mouse (Esc frees it) | right stick |
 | up / down (walking: eye height) | E or Space / Q or Ctrl | A / B |
 | fast | Shift; mouse wheel scales the speed | left stick press |
 | walk / fly | F | right stick press |
 | reset to capture camera; photo / walk FOV | R; V | |
 | push, poke the water | left click (at the crosshair when captured) | right trigger |
-| grab and carry | hold right click | left trigger |
-| throw a stone | T | Y |
+| grab and carry | hold right click on it | left trigger |
+| drop a stone 1 m ahead / throw it | T / Shift+T | Y / left stick pressed + Y |
 | wind slower / faster, turn | `[` `]`, `,` `.` | D-pad |
 | gust, calm / restore | G, H | right / left shoulder |
 | scene picker | Tab | Start: next scene |

@@ -152,7 +152,7 @@ the wind grid's sway slices. Floating movers take their mass and damping from th
 | Calm / restore | `H` | left shoulder |
 | Push a body, or poke the water | left click | right trigger (screen centre) |
 | Grab and carry (under 150 kg) | hold right click | hold left trigger |
-| Throw a stone | `T` | Y / triangle |
+| Drop a stone 1 m ahead / throw it | `T` / `Shift+T` | Y / left stick pressed + Y |
 
 **A bundle to test with:** `scratch/phys2/bundle/paris-scratch/` (the from-scratch Paris build
 with blocks from the agent; `physics.json` version 2). To add blocks to any bundle:
@@ -170,7 +170,7 @@ else class priors.
    nearest upwind first and travel down the quay, not hit everything at once. `,` `.` turn it;
    the wind shadows behind buildings should swing round.
 3. **Water.** Click the river: a ring spreads from the click and the nearest boat rocks as it
-   passes. Hold and drag: a wake. `T` at the water: a splash, a ring, and the stone sinks.
+   passes. Hold and drag: a wake. `Shift+T` at the water: a splash, a ring, and the stone sinks.
 4. **Bodies.** `T` at the paving: the stone bounces (restitution 0.25 of its own material) and
    rolls. Push a freed bench with a click; carry a bollard with right click; drop it in the
    river.

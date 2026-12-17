@@ -7,14 +7,15 @@ using UnityEngine.InputSystem;
 /// field of view the web viewer (docs/viewer/viewer.js setupCamera / resetView) starts at --
 /// and, walking, keeps the capture camera's height above the ground under it, as the viewer does.
 ///
-///   move        WASD / arrows                    pad: left stick
-///   look        hold middle mouse, or C to capture the mouse (Esc frees it)   pad: right stick
+///   move        WASD, within roamRadiusM of the capture point      pad: left stick
+///   look        arrow keys, right-drag (when it grabs nothing) or middle-drag,
+///               or C to capture the mouse (Esc frees it)           pad: right stick
 ///   up / down   E or Space / Q or Ctrl           pad: A / B
 ///   fast        Shift (hold); mouse wheel scales the speed        pad: left stick press
 ///   walk / fly  F                                pad: right stick press
 ///   reset view  R (back to the capture camera)   photo / walk field of view  V
 ///
-/// The mouse buttons stay free for IFInteractor (left: push / poke the water, right: grab); with
+/// The mouse buttons belong to IFInteractor first (left: push / poke the water, right: grab); with
 /// the mouse captured they act at the screen's centre.
 /// </summary>
 public class DesktopFlyController : MonoBehaviour
@@ -30,6 +31,14 @@ public class DesktopFlyController : MonoBehaviour
     public float mouseSensitivity = 0.12f;
     [Tooltip("Degrees per second at full right-stick deflection.")]
     public float padLookDegPerS = 120f;
+    [Tooltip("Degrees per second with an arrow key held.")]
+    public float keyLookDegPerS = 75f;
+
+    [Header("Limits")]
+    [Tooltip("The viewer stays within this many metres of the capture point, walking or flying (0: no limit).")]
+    public float roamRadiusM = 2.5f;
+    [Tooltip("With a roam limit: how far the eye may go above or below where it started, m.")]
+    public float roamHeightM = 1.5f;
 
     [Header("Walk")]
     public bool walk = true;
@@ -52,6 +61,8 @@ public class DesktopFlyController : MonoBehaviour
     Vector3 _startPos;
     float _photoFov = 60f, _walkFov = 60f;
     float _eyeAbove = -1f;       // the capture camera's height above the ground (-1: not known yet)
+    float _startEyeAbove = -1f;
+    bool _raised;                // the capture point stands on something over the terrain (a bridge): hold its height
     bool _needGround;
     float _groundSearchLeft;
 
@@ -103,7 +114,8 @@ public class DesktopFlyController : MonoBehaviour
         if (_cam != null) _cam.fieldOfView = _walkFov;
 
         // The ground is measured once the terrain's collider exists (it is built after the manifest).
-        _eyeAbove = -1f;
+        _eyeAbove = _startEyeAbove = -1f;
+        _raised = false;
         _needGround = true;
         _groundSearchLeft = 30f;
     }
@@ -127,10 +139,15 @@ public class DesktopFlyController : MonoBehaviour
 
         if (kb != null && !blocked)
         {
-            if (kb.wKey.isPressed || kb.upArrowKey.isPressed) move.z += 1f;
-            if (kb.sKey.isPressed || kb.downArrowKey.isPressed) move.z -= 1f;
-            if (kb.dKey.isPressed || kb.rightArrowKey.isPressed) move.x += 1f;
-            if (kb.aKey.isPressed || kb.leftArrowKey.isPressed) move.x -= 1f;
+            if (kb.wKey.isPressed) move.z += 1f;
+            if (kb.sKey.isPressed) move.z -= 1f;
+            if (kb.dKey.isPressed) move.x += 1f;
+            if (kb.aKey.isPressed) move.x -= 1f;
+            float look = keyLookDegPerS * dt;
+            if (kb.rightArrowKey.isPressed) _yaw += look;
+            if (kb.leftArrowKey.isPressed) _yaw -= look;
+            if (kb.upArrowKey.isPressed) _pitch -= look;
+            if (kb.downArrowKey.isPressed) _pitch += look;
             if (kb.eKey.isPressed || kb.spaceKey.isPressed) up += 1f;
             if (kb.qKey.isPressed || kb.leftCtrlKey.isPressed || kb.rightCtrlKey.isPressed) up -= 1f;
             fast = kb.leftShiftKey.isPressed || kb.rightShiftKey.isPressed;
@@ -157,7 +174,9 @@ public class DesktopFlyController : MonoBehaviour
         // Look.
         if (mouse != null && !blocked)
         {
-            if (_captured || mouse.middleButton.isPressed)
+            var hand = loader != null && loader.Root != null ? loader.Root.GetComponent<IFInteractor>() : null;
+            bool rightLook = mouse.rightButton.isPressed && (hand == null || !hand.Holding);
+            if (_captured || mouse.middleButton.isPressed || rightLook)
             {
                 Vector2 d = mouse.delta.ReadValue();
                 _yaw += d.x * mouseSensitivity;
@@ -180,11 +199,13 @@ public class DesktopFlyController : MonoBehaviour
         if (walk)
         {
             var yawOnly = Quaternion.Euler(0f, _yaw, 0f);
-            pos += yawOnly * move * (speed * dt);
-            if (_eyeAbove >= 0f)
+            pos += StopAtWalls(pos, yawOnly * move * (speed * dt));
+            if (_eyeAbove >= 0f && !_raised)
             {
                 // Up / down raise or lower the eye; the ground under it carries it.
                 _eyeAbove = Mathf.Max(minEyeAboveM, _eyeAbove + up * verticalSpeed * (fast ? fastMultiplier : 1f) * dt);
+                if (roamRadiusM > 0f && _startEyeAbove >= 0f)
+                    _eyeAbove = Mathf.Clamp(_eyeAbove, Mathf.Max(minEyeAboveM, _startEyeAbove - roamHeightM), _startEyeAbove + roamHeightM);
                 if (TryGround(pos, out float g))
                 {
                     float target = g + _eyeAbove;
@@ -198,7 +219,34 @@ public class DesktopFlyController : MonoBehaviour
             pos += rot * move * (speed * dt);
             pos.y += up * verticalSpeed * _speedScale * (fast ? fastMultiplier : 1f) * dt;
         }
+        // People look round from where the photograph was taken; they do not cross the scene.
+        if (roamRadiusM > 0f && _manifest != null)
+        {
+            var off = Vector2.ClampMagnitude(new Vector2(pos.x - _startPos.x, pos.z - _startPos.z), roamRadiusM);
+            pos.x = _startPos.x + off.x; pos.z = _startPos.z + off.y;
+            if (!walk || _raised || _eyeAbove < 0f) pos.y = Mathf.Clamp(pos.y, _startPos.y - roamHeightM, _startPos.y + roamHeightM);
+        }
         transform.position = pos;
+    }
+
+    /// <summary>A walking step cut short at a railing or wall at waist height, sliding along it.</summary>
+    static Vector3 StopAtWalls(Vector3 eye, Vector3 step)
+    {
+        const float radius = 0.2f, skin = 0.05f;
+        Vector3 waist = eye + Vector3.down * 0.9f;
+        for (int i = 0; i < 2; i++)
+        {
+            float len = step.magnitude;
+            if (len < 1e-5f) return Vector3.zero;
+            if (!Physics.SphereCast(waist, radius, step / len, out var hit, len + skin, ~0, QueryTriggerInteraction.Ignore)
+                || hit.rigidbody != null) return step;
+            Vector3 n = hit.normal; n.y = 0f;
+            if (n.sqrMagnitude < 0.25f) return step;         // the ground rising, not a wall
+            n.Normalize();
+            step -= n * Mathf.Min(Vector3.Dot(step, n), 0f);  // keep only what runs along it
+            if (i == 1) return Vector3.zero;                  // a corner
+        }
+        return step;
     }
 
     public void ToggleWalk()
@@ -213,7 +261,8 @@ public class DesktopFlyController : MonoBehaviour
         _groundSearchLeft -= dt;
         if (TryGround(_startPos, out float g))
         {
-            _eyeAbove = Mathf.Max(minEyeAboveM, _startPos.y - g);
+            _eyeAbove = _startEyeAbove = Mathf.Max(minEyeAboveM, _startPos.y - g);
+            _raised = _startEyeAbove > 3f;
             _needGround = false;
         }
         else if (_groundSearchLeft <= 0f || (loader != null && loader.Manifest == null))

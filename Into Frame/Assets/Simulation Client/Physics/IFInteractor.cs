@@ -12,8 +12,9 @@ using UnityEngine.InputSystem;
 ///   water    a click on the water presses the surface down for a moment (WaterGrid takes it as
 ///            a short-lived load), which leaves a ring that spreads, reflects off the banks
 ///            and rocks whatever floats; holding and moving draws a wake
-///   throw    T (pad: Y / triangle) throws a stone from the camera: it bounces off the ground
-///            by its restitution, or lands in the water with a splash and sinks
+///   stone    T (pad: Y / triangle) lets a stone fall a metre in front of the viewer; with Shift
+///            (pad: left stick pressed) it is thrown along the view ray. It bounces off the
+///            ground by its restitution, or lands in the water with a splash and sinks
 ///
 /// The ray is the camera's through the pointer (mouse) or the screen's centre (gamepad).
 /// UNCOMPILED: written without Unity (new Input System).
@@ -29,6 +30,11 @@ public class IFInteractor : MonoBehaviour
     public float pokeSeconds = 0.18f;
     public float grabSpring = 400f, grabDamper = 40f, grabMaxKg = 150f;
     public float stoneKg = 1.5f, stoneSpeed = 14f, stoneRadius = 0.06f;
+    [Tooltip("A stone starts this far in front of the viewer, m.")]
+    public float stoneAheadM = 1f;
+
+    /// <summary>True while a body is being carried (the right button is then not the camera's).</summary>
+    public bool Holding => _held != null;
 
     WaterGrid.Body _poke;
     float _pokeLeft;
@@ -78,7 +84,11 @@ public class IFInteractor : MonoBehaviour
         }
         if (!grabHeld) _held = null;
 
-        if ((kb != null && kb.tKey.wasPressedThisFrame) || (pad != null && pad.buttonNorth.wasPressedThisFrame)) ThrowStone(ray);
+        if ((kb != null && kb.tKey.wasPressedThisFrame) || (pad != null && pad.buttonNorth.wasPressedThisFrame))
+        {
+            bool thrown = (kb != null && (kb.leftShiftKey.isPressed || kb.rightShiftKey.isPressed)) || (pad != null && pad.leftStickButton.isPressed);
+            ReleaseStone(ray, thrown);
+        }
 
         if (_poke != null)
         {
@@ -132,11 +142,26 @@ public class IFInteractor : MonoBehaviour
         _poke = null;
     }
 
-    void ThrowStone(Ray ray)
+    /// <summary>A stone a metre ahead: let go at chest height (level with the view's heading,
+    /// however far down it looks), or thrown along the ray.</summary>
+    void ReleaseStone(Ray ray, bool thrown)
     {
+        Vector3 from = view.transform.position, dir = ray.direction;
+        if (!thrown)
+        {
+            from += Vector3.down * 0.3f;
+            dir = Vector3.ProjectOnPlane(view.transform.forward, Vector3.up);
+            if (dir.sqrMagnitude < 1e-4f) dir = Vector3.ProjectOnPlane(view.transform.up, Vector3.up);
+            dir.Normalize();
+        }
+        // short of a wall or a railing nearer than that, never inside it
+        float ahead = stoneAheadM;
+        if (Physics.SphereCast(from, stoneRadius, dir, out var wall, stoneAheadM, ~0, QueryTriggerInteraction.Ignore))
+            ahead = Mathf.Max(wall.distance - 0.02f, 0f);
+
         var go = GameObject.CreatePrimitive(PrimitiveType.Sphere);
         go.name = "thrown stone";
-        go.transform.position = ray.origin + ray.direction * 0.6f;
+        go.transform.position = from + dir * ahead;
         go.transform.localScale = Vector3.one * stoneRadius * 2f;
         go.GetComponent<Collider>().sharedMaterial = new PhysicsMaterial("stone") { staticFriction = 0.8f, dynamicFriction = 0.6f, bounciness = 0.25f };
         var rb = go.AddComponent<Rigidbody>();
@@ -144,7 +169,7 @@ public class IFInteractor : MonoBehaviour
         rb.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic;
         rb.interpolation = RigidbodyInterpolation.Interpolate;    // smooth between physics steps
         rb.maxDepenetrationVelocity = 2f;
-        rb.linearVelocity = ray.direction * stoneSpeed;
+        rb.linearVelocity = thrown ? dir * stoneSpeed : Vector3.zero;
         var wf = go.AddComponent<IFWindForce>(); wf.dragCoefficient = 0.47f; wf.verticalDrag = true;
         if (WaterGrid.Active != null) { go.AddComponent<IFBuoyancy>(); go.AddComponent<IFWaterSplash>(); }
         Destroy(go, 30f);

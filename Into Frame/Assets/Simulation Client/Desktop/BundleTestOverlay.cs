@@ -207,8 +207,8 @@ public class BundleTestOverlay : MonoBehaviour
 
     const string HelpText =
         "MOVE (DesktopFlyController)\n" +
-        "  WASD / arrows ............ move             pad: left stick\n" +
-        "  hold middle mouse ........ look             pad: right stick\n" +
+        "  WASD ..................... move, within 2.5 m of the start   pad: left stick\n" +
+        "  arrow keys / right-drag .. look (middle-drag too)            pad: right stick\n" +
         "  C ........................ capture mouse to look (Esc frees it)\n" +
         "  E or Space / Q or Ctrl ... up / down (walking: eye height)   pad: A / B\n" +
         "  Shift .................... fast; mouse wheel scales speed   pad: left stick press\n" +
@@ -217,8 +217,8 @@ public class BundleTestOverlay : MonoBehaviour
         "\n" +
         "HAND (IFInteractor; with the mouse captured it acts at the crosshair)\n" +
         "  left click ............... push a body / poke the water   pad: right trigger\n" +
-        "  hold right click ......... grab and carry a loose body    pad: left trigger\n" +
-        "  T ........................ throw a stone                   pad: Y\n" +
+        "  hold right click on it ... grab and carry a loose body    pad: left trigger\n" +
+        "  T / Shift+T .............. drop a stone 1 m ahead / throw it   pad: Y / left stick pressed + Y\n" +
         "\n" +
         "WIND (IFWindController)\n" +
         "  [ / ] .................... slower / faster                pad: D-pad down / up\n" +
