@@ -136,6 +136,7 @@ Unity's own engine runs them; only the wind field and the water surface are ours
 | `IFBody.cs` | What every loose thing gets, whatever it is: air, water, plants. PhysX does gravity, contacts, friction and bounce. Also material densities and bounce. |
 | `IFFloatingBody.cs` | The solid side of a boat: PhysX collides with it, and each contact's impulse goes back to the water grid's body at true size. |
 | `IFPlantTouch.cs` | A passing body's momentum, handed to the plants it goes through; each answers in the shader by its own mass, frequency and damping. |
+| `IFPlantBreak.cs` | Plants failing in a strong wind, one by one by chance: some snap (the top becomes a loose body), some go over. Numbers from each block's `failure`, else usual ones for soft stems and wood. |
 | `IFRock.cs` | The shape and surface of a thrown rock; nothing about how it behaves. |
 | `IFInteractor.cs` | Push, grab and throw; a click on the water presses the surface and leaves a ring. |
 | `IFWaterSplash.cs` | Spray (Unity particles) and a hard press on the water grid when a body goes in. |

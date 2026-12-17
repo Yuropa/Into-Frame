@@ -11,7 +11,7 @@ using UnityEngine.InputSystem;
 ///            the distance it was picked up; release to drop or throw it
 ///   water    a click on the water pushes it down with the hand's impulse; held, the hand draws a wake
 ///            (WaterRipples)
-///   throw    T (pad: Y / triangle) throws a rock where the viewer aims, harder with Shift (pad:
+///   throw    T (pad: Y / triangle) throws a rock where the viewer looks (the mark at the screen's centre), harder with Shift (pad:
 ///            left stick pressed). It bounces off the ground and off boats, bends the plants
 ///            it goes through, or lands in the water with a splash and sinks
 ///
@@ -52,7 +52,8 @@ public class IFInteractor : MonoBehaviour
 
     Ray PointerRay(bool pad)
     {
-        Vector2 at = pad || Mouse.current == null ? new Vector2(Screen.width * 0.5f, Screen.height * 0.5f) : Mouse.current.position.ReadValue();
+        // a captured mouse has no place on the screen: the crosshair is the pointer then
+        Vector2 at = pad || Mouse.current == null || Cursor.lockState == CursorLockMode.Locked ? new Vector2(Screen.width * 0.5f, Screen.height * 0.5f) : Mouse.current.position.ReadValue();
         return view.ScreenPointToRay(at);
     }
 
@@ -100,7 +101,7 @@ public class IFInteractor : MonoBehaviour
         if ((kb != null && kb.tKey.wasPressedThisFrame) || (pad != null && pad.buttonNorth.wasPressedThisFrame))
         {
             bool hard = (kb != null && (kb.leftShiftKey.isPressed || kb.rightShiftKey.isPressed)) || (pad != null && pad.leftStickButton.isPressed);
-            ThrowRock(ray, hard);
+            ThrowRock(view.ViewportPointToRay(new Vector3(0.5f, 0.5f, 0f)), hard);      // where the viewer looks, wherever the pointer is
         }
     }
 

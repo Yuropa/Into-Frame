@@ -174,15 +174,15 @@ public class BundleTestOverlay : MonoBehaviour
         }
         if (_picker) DrawPicker();
         if (_help && !_picker) DrawHelp();
-        if (rig != null && rig.Captured && !_picker && _cover <= 0f)
+        if (!_picker && _cover <= 0f)
         {
-            // a crosshair: the interactor's ray goes through the screen's centre with the mouse captured
+            // where a throw goes; with the mouse captured, where the hand is too
             float cx = Screen.width * 0.5f, cy = Screen.height * 0.5f;
             GUI.Label(new Rect(cx - 6f, cy - 11f, 20f, 20f), "+");
         }
     }
 
-    static readonly Rect BarRect = new Rect(10f, 10f, 264f, 28f), WindRect = new Rect(10f, 44f, 264f, 156f);
+    static readonly Rect BarRect = new Rect(10f, 10f, 264f, 28f), WindRect = new Rect(10f, 44f, 264f, 190f);
 
     void DrawBar()
     {
@@ -208,6 +208,8 @@ public class BundleTestOverlay : MonoBehaviour
             if (GUILayout.Button(wind.Gusting ? "Gusting..." : "Gust", GUILayout.Height(26f))) wind.Gust();
             if (GUILayout.Button(wind.Calmed ? "Restore" : "Calm", GUILayout.Height(26f))) wind.ToggleCalm();
             GUILayout.EndHorizontal();
+            var breaks = loader.Physics != null ? loader.Physics.Breaks : null;
+            if (breaks != null && GUILayout.Button(breaks.BrokenCount > 0 ? $"Regrow {breaks.BrokenCount} broken plants" : "No broken plants", GUILayout.Height(26f))) breaks.Regrow();
         }
         GUILayout.EndArea();
     }

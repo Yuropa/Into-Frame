@@ -737,6 +737,10 @@ public class BundleSceneLoader : MonoBehaviour
                 _physics.AddStaticColliders(kv.Key, lb, solid, world, _root.transform.position);
                 _physics.NoteSwayInstances(kv.Key, swaySlice, world, _root.transform.position);
             }
+            Bounds plant = glb.pieces.Count > 0 ? glb.pieces[0].mesh.bounds : new Bounds();
+            foreach (var p in glb.pieces) plant.Encapsulate(p.mesh.bounds);
+            bool breaks = _physics != null && sway != null;       // a plant the wind can break (IFPlantBreak)
+            int firstBatch = _batches.Count;
             foreach (var p in glb.pieces)
             {
                 var m = ObjectMaterial(shader, glb, p.material, $"{kv.Key} {p.name}");
@@ -753,8 +757,16 @@ public class BundleSceneLoader : MonoBehaviour
                     if (BundleJson.B(kv.Value, "lightMapped", shade > 0f)) m.EnableKeyword("_IF_LIGHT_MAP");    // a small plant: the ground's light where it stands (a large model takes the cast shade alone)
                 }
                 _owned.Add(p.mesh);
-                AddBatch(p.mesh, m, world, BundleJson.F(sway, "amplitudeRad", 0f) * Mathf.Max(BundleJson.F(sway, "heightM", 1f), 1f),
+                AddBatch(p.mesh, m, world, BundleJson.F(sway, "amplitudeRad", 0f) * Mathf.Max(BundleJson.F(sway, "heightM", 1f), 1f)
+                         + (breaks ? plant.size.y * Mathf.Abs(world[0].lossyScale.y) : 0f),        // room to fall over in
                          cast, shade > 0f);
+            }
+            if (breaks)
+            {
+                var parts = new List<IFPlantBreak.Part>();
+                for (int bi = firstBatch; bi < _batches.Count; bi++)
+                    parts.Add(new IFPlantBreak.Part { mesh = _batches[bi].mesh, material = _batches[bi].material, chunks = _batches[bi].chunks, cast = _batches[bi].cast, receive = _batches[bi].receive });
+                _physics.Breaks.Register(kv.Key, plant, world, parts);
             }
         }
     }

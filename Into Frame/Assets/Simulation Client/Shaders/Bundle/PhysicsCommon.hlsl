@@ -63,6 +63,14 @@ float2 IF_Touch(float3 b, float f, float tall, float slice)
     return lean * (min(l, 1.0) / max(l, 1e-5)) * f * f * tall;
 }
 
+// A plant snapped in two (IFPlantBreak) is drawn as the part of its mesh between two heights:
+// what lies beyond is drawn in to the stem's axis there, which leaves a ragged end.
+float3 IF_Cut(float3 p, float2 keep)
+{
+    float y = clamp(p.y, keep.x, keep.y);
+    return y == p.y ? p : float3(0.0, y, 0.0);
+}
+
 // The sway of FORMAT "instances.json" with the analytic gust and oscillator replaced by the
 // response field, as three levels (server/physics/plant.py vertex_offset is this function):
 //   trunk    the lean (radians, along GL x and z) of this kind in the instance's cell;

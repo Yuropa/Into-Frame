@@ -35,6 +35,7 @@ public class BundlePhysics : MonoBehaviour
 
     public WindGrid Wind { get; private set; }
     public WaterGrid Water { get; private set; }
+    public IFPlantBreak Breaks { get; private set; }
     public int DynamicCount { get; private set; }
     public int ColliderCount { get; private set; }
 
@@ -107,6 +108,8 @@ public class BundlePhysics : MonoBehaviour
             }
             else Destroy(go);
         }
+        bp.Breaks = root.AddComponent<IFPlantBreak>();
+        bp.Breaks.Begin(bp);
         IFPlantTouch.Begin(root.transform, bp._slices, k => IFPhysicsBlock.F(bp.Block(k), 0f, "mass_kg"));
         // small fast things (a thrown rock) need finer steps than Unity's 50 a second, and its
         // default drops every bounce slower than 2 m/s; both go back when the bundle does
@@ -215,6 +218,15 @@ public class BundlePhysics : MonoBehaviour
         };
         _materials[key] = pm;
         return pm;
+    }
+
+    /// <summary>The trunk AddStaticColliders gave the plant of this model rooted here, or null.</summary>
+    public CapsuleCollider TrunkAt(string key, Vector3 root)
+    {
+        if (_colliders == null) return null;
+        foreach (Transform t in _colliders)
+            if (t.name == key && (t.position - root).sqrMagnitude < 0.01f) return t.GetComponent<CapsuleCollider>();
+        return null;
     }
 
     /// <summary>True for a collider AddStaticColliders made (not the terrain's own).</summary>
