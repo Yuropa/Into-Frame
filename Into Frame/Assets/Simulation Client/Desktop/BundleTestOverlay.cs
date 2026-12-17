@@ -6,7 +6,8 @@ using UnityEngine.InputSystem;
 /// The test bed's on-screen overlay (IMGUI): a scene picker (Tab) with the published bundles
 /// and a field for a local folder or URL, a controls help page (F1), and a status line (top
 /// right) with the bundle, the walk / fly mode, the wind and the physics version.
-/// Buttons (top left) open the picker, the help and a wind panel (speed, direction, gust, calm).
+/// Buttons (top left) open the picker, the help and a wind panel (speed, direction, gust, calm),
+/// and lay the original picture over the scene (PhotoOverlay; also P).
 /// While a bundle loads, a cover with a spinner and how much has arrived hides the half-built
 /// scene, and the controls wait; it fades once everything is in place.
 /// Gamepad: Start loads the next published bundle, Select shows the help.
@@ -29,6 +30,7 @@ public class BundleTestOverlay : MonoBehaviour
     Vector2 _scroll;
     GUIStyle _box, _helpStyle;
 
+    PhotoOverlay _photo;
     float _cover;              // 1: the scene is hidden, 0: shown
     int _settle;               // frames still to wait once loaded (the first ones compile shaders)
     bool _blocked;
@@ -52,6 +54,9 @@ public class BundleTestOverlay : MonoBehaviour
 
     void Start()
     {
+        _photo = GetComponent<PhotoOverlay>();
+        if (_photo == null) _photo = gameObject.AddComponent<PhotoOverlay>();
+        _photo.loader = loader; _photo.rig = rig;
         // The bootstrap sets `loader` after AddComponent (OnEnable ran before that).
         if (loader != null) { loader.OnLoaded -= Loaded; loader.OnFailed -= Failed; loader.OnLoaded += Loaded; loader.OnFailed += Failed; }
     }
@@ -119,6 +124,7 @@ public class BundleTestOverlay : MonoBehaviour
         {
             if (kb.tabKey.wasPressedThisFrame) SetPicker(!_picker);
             if (kb.f1Key.wasPressedThisFrame) _help = !_help;
+            if (kb.pKey.wasPressedThisFrame && !_picker && _cover < 1f) _photo.Show(!_photo.Shown);
         }
         if (pad != null)
         {
@@ -140,7 +146,7 @@ public class BundleTestOverlay : MonoBehaviour
             Vector2 at = mouse.position.ReadValue();
             at.y = Screen.height - at.y;                       // IMGUI counts down from the top
             bool free = rig == null || !rig.Captured;
-            _onUi = free && _cover < 1f && (BarRect.Contains(at) || (_windPanel && WindRect.Contains(at)));
+            _onUi = free && _cover < 1f && (BarRect.Contains(at) || (_photo.Shown && PhotoRect.Contains(at)) || (_windPanel && WindRect.Contains(at)));
         }
         var hand = loader != null && loader.Root != null ? loader.Root.GetComponent<IFInteractor>() : null;
         if (hand != null) hand.pointerOnUi = _onUi;
@@ -182,13 +188,19 @@ public class BundleTestOverlay : MonoBehaviour
         }
     }
 
-    static readonly Rect BarRect = new Rect(10f, 10f, 264f, 28f), WindRect = new Rect(10f, 44f, 264f, 190f);
+    static readonly Rect BarRect = new Rect(10f, 10f, 354f, 28f), PhotoRect = new Rect(370f, 10f, 190f, 28f), WindRect = new Rect(10f, 44f, 264f, 190f);
 
     void DrawBar()
     {
         if (GUI.Button(new Rect(BarRect.x, BarRect.y, 84f, BarRect.height), "Scenes")) SetPicker(!_picker);
         _windPanel = GUI.Toggle(new Rect(BarRect.x + 90f, BarRect.y, 84f, BarRect.height), _windPanel, "Wind", GUI.skin.button);
         _help = GUI.Toggle(new Rect(BarRect.x + 180f, BarRect.y, 84f, BarRect.height), _help, "Controls", GUI.skin.button);
+        bool photo = GUI.Toggle(new Rect(BarRect.x + 270f, BarRect.y, 84f, BarRect.height), _photo.Shown, "Original", GUI.skin.button);
+        if (photo != _photo.Shown) _photo.Show(photo);
+        if (!_photo.Shown) return;
+        GUI.Box(PhotoRect, GUIContent.none);
+        if (_photo.Note != "") GUI.Label(new Rect(PhotoRect.x + 8f, PhotoRect.y + 4f, PhotoRect.width - 12f, 22f), _photo.Note);
+        else _photo.opacity = GUI.HorizontalSlider(new Rect(PhotoRect.x + 10f, PhotoRect.y + 9f, PhotoRect.width - 20f, 14f), _photo.opacity, 0f, 1f);
     }
 
     void DrawWind()
@@ -341,13 +353,14 @@ public class BundleTestOverlay : MonoBehaviour
         "  H ........................ calm / restore                 pad: left shoulder\n" +
         "\n" +
         "SCENES\n" +
-        "  Buttons (top left): Scenes, Wind, Controls\n" +
+        "  Buttons (top left): Scenes, Wind, Controls, Original\n" +
+        "  P ........................ lay the original picture over the scene (slider: fade it)\n" +
         "  Tab ...................... scene picker (published bundles, or a folder / URL)\n" +
         "  F1 ....................... this help                      pad: Select;  Start: next scene";
 
     void DrawHelp()
     {
-        float w = 640f, h = 440f;
+        float w = 640f, h = 480f;
         var r = new Rect((Screen.width - w) * 0.5f, (Screen.height - h) * 0.5f, w, h);
         GUI.Box(r, HelpText, _helpStyle);
     }

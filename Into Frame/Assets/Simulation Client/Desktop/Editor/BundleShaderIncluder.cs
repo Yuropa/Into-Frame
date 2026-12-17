@@ -16,6 +16,7 @@ public class BundleShaderIncluder : IPreprocessBuildWithReport
     {
         "IntoFrame/Bundle/Surface", "IntoFrame/Bundle/Water", "IntoFrame/Bundle/Sky",
         "IntoFrame/Bundle/Grass", "IntoFrame/Physics/DebugField",
+        "Universal Render Pipeline/Unlit",        // PhotoOverlay
     };
 
     public int callbackOrder => 0;

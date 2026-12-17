@@ -28,10 +28,13 @@ Uncompiled when written (no Unity on the machine it was written on).
 | wind slower / faster, turn | `[` `]`, `,` `.` | D-pad |
 | gust, calm / restore | G, H | right / left shoulder |
 | scene picker | Tab | Start: next scene |
+| the original picture over the scene | P | |
 | help | F1 | Select |
 
 Buttons at the top left do the same with the mouse: **Scenes** (the picker), **Wind** (sliders for
-speed and direction, a gust, calm) and **Controls** (the help). They hide while the mouse is captured.
+speed and direction, a gust, calm), **Controls** (the help)
+and **Original** (the photograph the scene was made from, laid over it from where it was taken,
+with a slider to fade it). They hide while the mouse is captured.
 
 The status box (top right) shows the bundle, walk / fly, the physics version and counts, and
 the wind's speed and turn; the wind controller's own line is at the bottom left.
