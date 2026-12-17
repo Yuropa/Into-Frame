@@ -509,7 +509,8 @@ A bundle without it is silent; the web viewer does not play it, Unity's `IFSound
 - *emitter*. It sits on `movers` (indices in instances.json; the sound goes with them) and at
   `points`. `each`: one source a point. `nearest`: the points are samples of one wide thing (a
   river, a line of trees), heard from its nearest part. Falls off as 1 / distance, gone at
-  `audible_m`. `occasional` plays one of its files every `every_s` on average.
+  `audible_m` (for a `wind` sound, three times the photographed day's: a gale carries further).
+  `occasional` plays one of its files every `every_s` on average.
 - *driven_by*. `level_db` is for the scene as photographed. `wind`: follows the wind where the
   sound is, against the scene's own (a doubling is about +12 dB). `water`: the waves. `speed`:
   silent while its mover is still.
