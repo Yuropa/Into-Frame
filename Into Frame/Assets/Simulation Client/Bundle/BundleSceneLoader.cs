@@ -451,6 +451,7 @@ public class BundleSceneLoader : MonoBehaviour
         float gust = BundleJson.F(BundleJson.Obj(BundleJson.Obj(manifest, "motion"), "wind"), "gustiness", 0.4f);
         PlaceStatic(models, statics, veg, gust, surface);
         PlaceMovers(models, movers, surface);
+        IFSound.Attach(_root, manifest, baseUrl, i => _movers.Find(m => m.index == i)?.holder);
 
         // The grass field (FORMAT "grass.bin"). A failure leaves the scene without grass.
         var grassInfo = BundleJson.Obj(manifest, "grass");

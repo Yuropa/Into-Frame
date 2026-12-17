@@ -35,6 +35,7 @@ float4 _WindParams;                 // wind_gain * wind_drag * rho_air / rho_w, 
 float4 _WindRect;                   // wind grid x0, z0, 1 / dx, n
 float4 _Swell;                      // amplitude m, period s, dir x, dir z
 float4 _Swell2;                     // swell tau s, sea (1/0)
+float4 _Sea[5];                     // what comes in at a sea's open edge: amplitude m, phase, wave number (x, z)
 int    _BodyCount;
 float4 _BodyA[MAX_BODIES];          // x, z, sin yaw, cos yaw   (forward = (sin yaw, cos yaw))
 float4 _BodyB[MAX_BODIES];          // half length, half beam, head (m of water), 0
@@ -96,7 +97,13 @@ void Flux(uint3 id : SV_DispatchThreadID)
     float h = _HIn[p].r;
     float H = _Static[p].r + h + Load(p);
     float hc = min(h, _Params.y);
+    // What crosses a face is one flow, and each side keeps the part that leaves it: kept as two flows
+    // that both stop at zero, a wave slows twice as fast as it gathers, and dies.
     float4 f = _FluxIn[p];
+    if (p.x > 0) f.x -= _FluxIn[p + int2(-1, 0)].y;
+    if (p.x < _N - 1) f.y -= _FluxIn[p + int2(1, 0)].x;
+    if (p.y > 0) f.z -= _FluxIn[p + int2(0, -1)].w;
+    if (p.y < _N - 1) f.w -= _FluxIn[p + int2(0, 1)].z;
     f.x = Pipe(f.x, H, hc, p + int2(-1, 0), p);
     f.y = Pipe(f.y, H, hc, p + int2(1, 0), p);
     f.z = Pipe(f.z, H, hc, p + int2(0, -1), p);
@@ -135,12 +142,12 @@ void Depth(uint3 id : SV_DispatchThreadID)
     {
         float target = rest;
         float tau = _Params.w;
-        if (_Swell2.y > 0.5 && _Swell.x > 0.0)
+        if (_Swell2.y > 0.5)
         {
-            float c = sqrt(G * min(max(rest, 0.3), _Params.y));
-            float k = 6.2831853 / (max(c, 0.5) * _Swell.y);
             float2 xz = _Origin.xy + (p + 0.5) * _Dx;
-            target = rest + _Swell.x * sin(6.2831853 * _Time / _Swell.y - k * dot(xz, _Swell.zw)) * (rest > 0.2 ? 1.0 : 0.0);
+            float come = 0.0;
+            for (int i = 0; i < 5; i++) come += _Sea[i].x * sin(_Sea[i].y - dot(xz, _Sea[i].zw));
+            target = rest + come * (rest > 0.2 ? 1.0 : 0.0);
             tau = _Swell2.x;
         }
         h += (max(target, 0.0) - h) * (1.0 - exp(-_Dt / tau)) * sponge;

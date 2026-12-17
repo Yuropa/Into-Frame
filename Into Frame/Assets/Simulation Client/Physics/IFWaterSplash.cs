@@ -45,6 +45,7 @@ public class IFWaterSplash : MonoBehaviour
         var emit = new ParticleSystem.EmitParams();
         // each particle stands for a clump of drops; their number goes with the energy of the entry
         float energy = 0.5f * _rb.mass * speed * speed;
+        if (IFSound.Active != null) IFSound.Active.Splash(at, energy);
         int n = Mathf.Clamp(Mathf.RoundToInt(0.25f * energy * sprayGain), 0, 160);
         for (int i = 0; i < n; i++)
         {
@@ -59,6 +60,14 @@ public class IFWaterSplash : MonoBehaviour
             emit.startColor = new Color(0.92f, 0.96f, 1f, Random.Range(0.3f, 0.6f));
             ps.Emit(emit, 1);
         }
+    }
+
+    /// <summary>One clump of drops thrown from a world point.</summary>
+    public static void Drop(Vector3 at, Vector3 velocity, float size, float lastsS, float alpha)
+    {
+        var e = new ParticleSystem.EmitParams { position = at, velocity = velocity, startSize = size, startLifetime = Mathf.Max(lastsS, 0.05f),
+                                                startColor = new Color(0.92f, 0.96f, 1f, alpha) };
+        Spray().Emit(e, 1);
     }
 
     /// <summary>One shared spray system: droplets under gravity that die at the end of their arc.</summary>

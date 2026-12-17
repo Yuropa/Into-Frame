@@ -71,6 +71,7 @@ vec2 wa_current(vec2 p, vec2 vel, float t) {
 
 // The slope of the wind's waves at p: six trains about the wind, 0.35 to 3 m long.
 vec2 wa_wind(vec2 p, vec2 vel, vec2 wdir, float wspeed, float t) {
+    vec2 px = dFdx(p), py = dFdy(p);
     vec2 s = vec2(0.0);
     float steep = 0.035 + 0.06 * clamp(wspeed / 6.0, 0.0, 1.0) + 0.09 * clamp((wspeed - 6.0) / 22.0, 0.0, 1.0);
     for (int i = 0; i < 6; i++) {
@@ -81,7 +82,9 @@ vec2 wa_wind(vec2 p, vec2 vel, vec2 wdir, float wspeed, float t) {
         float k = 6.2831853 / lam;
         float om = sqrt(9.81 * k);
         float ph = k * dot(d, p) - (om + k * dot(d, vel)) * t + 6.2831853 * wa_hash(vec2(fi, 9.1));
-        s += d * steep * cos(ph) * (0.6 + 0.4 * wa_noise(p * 0.15 + fi));
+        // a train finer than the pixel can show is left out: sampled, it would only glitter
+        float seen = 1.0 - smoothstep(0.25, 0.5, (abs(dot(d, px)) + abs(dot(d, py))) / lam);
+        s += d * steep * cos(ph) * seen * (0.6 + 0.4 * wa_noise(p * 0.15 + fi));
     }
     return s;
 }
@@ -143,9 +146,17 @@ vec3 water_colour(vec2 uv, vec3 wpos, vec3 campos, vec2 vel, float shore, vec2 s
 
     // A river's surface moves with its current, the wind's ripples riding on it smaller; on
     // still water (a lake) the wind's ripples are all there is.
+#ifdef WA_WAVES
+    // A host with the wind's waves as a filtered field (Unity's WindWaves).
+    vec2 raised = WA_WAVES(p, wind.xy, wind.z, t, vel);
+#else
+    vec2 raised = wa_wind(p, vel, wind.xy, wind.z, t);
+#endif
+    // metres of water across one pixel: what is finer than that is not drawn
+    float pix = max(length(dFdx(p)), length(dFdy(p)));
     float river = sea > 0.5 ? 0.0 : smoothstep(0.05, 0.3, speed);
-    vec2 slope = sea > 0.5 ? wa_current(p, vel, t) * 0.6 + wa_wind(p, vel, wind.xy, wind.z, t)
-                           : wa_current(p, vel, t) * mix(0.3, 1.5, river) + wa_wind(p, vel, wind.xy, wind.z, t) * mix(1.0, mix(0.4, 1.0, smoothstep(6.0, 16.0, wind.z)), river);
+    vec2 slope = sea > 0.5 ? wa_current(p, vel, t) * 0.6 * (1.0 - smoothstep(0.3, 1.2, pix)) + raised
+                           : wa_current(p, vel, t) * mix(0.3, 1.5, river) * (1.0 - smoothstep(0.3, 1.2, pix)) + raised * mix(1.0, mix(0.4, 1.0, smoothstep(6.0, 16.0, wind.z)), river);
     float foam = 0.0;
     float hp_keep = sea > 0.5 ? 0.7 : 1.0;          // the photograph's fine ripples
     float retime = 1.0;
@@ -186,7 +197,8 @@ vec3 water_colour(vec2 uv, vec3 wpos, vec3 campos, vec2 vel, float shore, vec2 s
         float crest = wa_noise(vec2(along * 1.9, across * 0.7)) * 0.65 + wa_noise(vec2(along * 0.23, across * 0.17) + 5.0 + t * 0.1) * 0.35;
         float fleck = wa_noise(vec2(along * 9.0, across * 6.0)) * 0.6 + wa_noise(p * 21.0 + t) * 0.4;
         float need = mix(0.92, 0.74, clamp((wind.z - 7.0) / 21.0, 0.0, 1.0));
-        foam = max(foam, 0.85 * smoothstep(need, need + 0.12, crest) * smoothstep(0.35, 0.65, fleck));
+        fleck = mix(smoothstep(0.35, 0.65, fleck), 0.5, smoothstep(0.03, 0.15, pix));
+        foam = max(foam, 0.85 * smoothstep(need, need + 0.12, crest) * fleck * (1.0 - smoothstep(0.3, 1.0, pix)));
     }
 #ifdef WA_RIPPLE
     // A host with a simulated surface (Unity's WaterRipples): its slope (x, z) and broken water.

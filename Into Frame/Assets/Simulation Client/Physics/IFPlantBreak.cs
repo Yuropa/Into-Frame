@@ -65,7 +65,7 @@ public class IFPlantBreak : MonoBehaviour
     class Fall
     {
         public Kind kind; public int index; public Vector3 axis; public float angle, rate, rest, height, push;
-        public Transform solid; public Vector3 solidPos; public Quaternion solidRot;
+        public bool landed; public Transform solid; public Vector3 solidPos; public Quaternion solidRot;
     }
     struct Trunk { public CapsuleCollider collider; public Vector3 position, centre; public Quaternion rotation; public float height; }
 
@@ -162,7 +162,10 @@ public class IFPlantBreak : MonoBehaviour
         var trunk = _physics.TrunkAt(k.key, k.home[i].GetPosition());
         if (trunk != null)
             _trunks.Add(new Trunk { collider = trunk, position = trunk.transform.position, rotation = trunk.transform.rotation, centre = trunk.center, height = trunk.height });
-        if (Random.value < k.snapShare) Snap(k, i, wind, trunk);
+        // a stem that folds makes no sound; wood cracks either way
+        bool snaps = Random.value < k.snapShare;
+        if (IFSound.Active != null && (snaps || k.woody)) IFSound.Active.Break(k.home[i].GetPosition() + Vector3.up * (k.snapAt * tall), k.woody, "snap", tall);
+        if (snaps) Snap(k, i, wind, trunk);
         else GoOver(k, i, wind, tall, trunk);
     }
 
@@ -277,6 +280,8 @@ public class IFPlantBreak : MonoBehaviour
         if (f.angle >= f.rest)
         {
             f.angle = f.rest;
+            if (!f.landed && IFSound.Active != null) IFSound.Active.Break(f.kind.home[f.index].GetPosition(), f.kind.woody, "fall", f.height);
+            f.landed = true;
             still = f.rate < 0.4f;
             f.rate *= -0.2f;
         }

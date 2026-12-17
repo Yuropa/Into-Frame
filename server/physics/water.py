@@ -49,6 +49,7 @@ class WaterParams:
     swell_amp_m: float = 0.0         # sea: the incoming swell at the open edge
     swell_period_s: float = 10.0
     swell_dir: tuple = (0.0, 1.0)    # the way its fronts travel (x, z)
+    waves: tuple = ()                # further trains at that edge (physics/waves.py): amplitude, period, degrees off swell_dir, phase
     swell_tau_s: float = 0.25        # how hard the open edge is held to the swell
     cfl: float = 0.35
 
@@ -126,6 +127,8 @@ class WaterField:
         self.sponge = band * (self.h_rest > 0)
         if sponge is not None:                 # a map made for the scene (server/physics/bundle.py)
             self.sponge = np.asarray(sponge, np.float64).reshape(n, n) * (self.h_rest > 0)
+        edge = self.h_rest[(self.sponge > 0.05) & (self.h_rest > 0.2)]
+        self.edge_speed = float(np.sqrt(G * min(max(float(edge.mean()) if edge.size else 1.0, 0.3), p.depth_cap_m)))
         self.has_current = bool(np.abs(self.cur).max() > 1e-4)
 
     # ── the surface ───────────────────────────────────────────────────────────
@@ -221,7 +224,12 @@ class WaterField:
         self._bodies_step(dt)
         H = self.bed + h + self.load
         hc = np.minimum(h, p.depth_cap_m)
+        # What crosses a face is one flow, and each side keeps the part that leaves it: kept as two
+        # flows that both stop at zero, a wave slows twice as fast as it gathers, and dies.
         fl, fr, ft, fb = self.f
+        qx = fr[:, :-1] - fl[:, 1:]; qz = fb[:-1, :] - ft[1:, :]
+        fr = np.pad(qx, ((0, 0), (0, 1))); fl = -np.pad(qx, ((0, 0), (1, 0)))
+        fb = np.pad(qz, ((0, 1), (0, 0))); ft = -np.pad(qz, ((1, 0), (0, 0)))
         # 1. Flux. Pipe to +x joins (iz, ix) and (iz, ix + 1); the edge has no pipe.
         def pipe(Hn, hn, f):
             area = dx * 0.5 * (hc + hn)
@@ -250,13 +258,18 @@ class WaterField:
         # 3. Edge
         if self.sponge.any():
             target = self.h_rest
-            if p.kind == "sea" and p.swell_amp_m > 0.0:
+            waves = [(p.swell_amp_m, p.swell_period_s, 0.0, 0.0), *p.waves] if p.kind == "sea" else []
+            if waves and (p.swell_amp_m > 0.0 or p.waves):
                 d = np.asarray(p.swell_dir, np.float64); d = d / max(np.linalg.norm(d), 1e-9)
-                c = np.sqrt(G * np.minimum(np.maximum(self.h_rest, 0.3), p.depth_cap_m))
-                kx = 2 * np.pi / (np.maximum(c, 0.5) * p.swell_period_s)
-                target = self.h_rest + p.swell_amp_m * np.sin(2 * np.pi * self.t / p.swell_period_s
-                                                               - kx * (self.X * d[0] + self.Z * d[1])) * (self.h_rest > 0.2)
-            tau = p.swell_tau_s if (p.kind == "sea" and p.swell_amp_m > 0.0) else p.sponge_tau_s
+                # one wavelength for the whole edge: by each cell's own depth, neighbours fall out of
+                # step and the waves cancel where they are made
+                c = self.edge_speed
+                target = self.h_rest
+                for amp, period, off, phase in waves:
+                    a = np.radians(off); e = (d[0] * np.cos(a) - d[1] * np.sin(a), d[0] * np.sin(a) + d[1] * np.cos(a))
+                    k = 2 * np.pi / (c * period)
+                    target = target + amp * np.sin(2 * np.pi * self.t / period - k * (self.X * e[0] + self.Z * e[1]) + phase) * (self.h_rest > 0.2)
+            tau = p.swell_tau_s if waves else p.sponge_tau_s
             a = (1.0 - np.exp(-dt / tau)) * self.sponge
             h = h + (np.maximum(target, 0.0) - h) * a
         if self.has_current:

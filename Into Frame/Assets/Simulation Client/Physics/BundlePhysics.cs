@@ -82,6 +82,8 @@ public class BundlePhysics : MonoBehaviour
             {
                 bp.Water = wg;
                 go.AddComponent<WaterRipples>().Init(wg);
+                go.AddComponent<WindWaves>().Init(wg, wg.WetAreaM2);
+                go.AddComponent<IFSurf>().Init(wg);
                 var list = BundleJson.Arr(water, "bodies") ?? new List<object>();
                 foreach (var b in list)
                 {

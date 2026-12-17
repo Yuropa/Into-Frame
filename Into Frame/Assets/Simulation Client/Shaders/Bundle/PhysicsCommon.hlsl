@@ -26,6 +26,10 @@ TEXTURE2D(_IF_RippleWide);     SAMPLER(sampler_IF_RippleWide);
 float4 _IF_RippleFineRect;     // x0, z0 (GL), 1 / size, on
 float4 _IF_RippleWideRect;
 float  _IF_RippleGain;
+TEXTURE2D(_IF_WavesA);         SAMPLER(sampler_IF_WavesA);      // WindWaves' tiles: x height, yz slope, w crest
+TEXTURE2D(_IF_WavesB);         SAMPLER(sampler_IF_WavesB);
+TEXTURE2D(_IF_FoamTex);        SAMPLER(sampler_IF_FoamTex);     // x foam 0..1, on the water grid
+float4 _IF_WavesP;             // 1 / size of each tile (1/m), on
 float  _IF_WaterGain;          // how much of the simulated height moves the mesh
 
 float IF_Hash2(float2 p, float2 k, float m) { return frac(sin(dot(p, k)) * m); }
@@ -205,6 +209,13 @@ float2 IF_WaterSlope(float3 worldPos, float cellM)
     float ex = IF_WaterEta(worldPos - dx) - IF_WaterEta(worldPos + dx);
     float ez = IF_WaterEta(worldPos + dz) - IF_WaterEta(worldPos - dz);
     return float2(ex, ez) / (2.0 * cellM);
+}
+
+// The height of the wind's waves that the water's mesh can carry (its vertices are about a metre apart).
+float IF_WavesEta(float3 worldPos)
+{
+    if (_IF_WavesP.z < 0.5) return 0.0;
+    return SAMPLE_TEXTURE2D_LOD(_IF_WavesA, sampler_IF_WavesA, IF_ToGL(worldPos).xz * _IF_WavesP.x, 3.5).x;
 }
 
 float3 IF_RipplePatch(TEXTURE2D_PARAM(tex, smp), float4 rect, float2 p)

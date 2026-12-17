@@ -63,8 +63,46 @@ Shader "IntoFrame/Bundle/Water"
                 return c;
             }
 
-            #define WA_RIPPLE IF_Ripples
+            float2 IF_WavesSlope(float2 p, float2 wdir, float wspeed, float t, float2 vel);
+            float3 IF_WaterAdds(float2 p);
+            #define WA_RIPPLE IF_WaterAdds
+            #define WA_WAVES IF_WavesSlope
             #include "WaterCommon.hlsl"
+
+            // Their slope at a GL point, filtered to the pixel: water.glsl's WA_WAVES in place of its own trains.
+            float2 IF_WavesSlope(float2 p, float2 wdir, float wspeed, float t, float2 vel)
+            {
+                if (_IF_WavesP.z < 0.5) return wa_wind(p, vel, wdir, wspeed, t);
+                return SAMPLE_TEXTURE2D(_IF_WavesA, sampler_IF_WavesA, p * _IF_WavesP.x).yz + SAMPLE_TEXTURE2D(_IF_WavesB, sampler_IF_WavesB, p * _IF_WavesP.y).yz;
+            }
+
+            float IF_FoamAt(float2 p)
+            {
+                if (_IF_WavesP.z < 0.5 || _IF_WaterRect.w < 0.5) return 0.0;
+                float2 uv = (p - _IF_WaterRect.xy) * _IF_WaterRect.z;
+                if (any(uv < 0.0) || any(uv > 1.0)) return 0.0;
+                float f = SAMPLE_TEXTURE2D_LOD(_IF_FoamTex, sampler_IF_FoamTex, uv, 0).x;
+                // torn: thick where it was just made, lace as it goes
+                float n = wa_noise(p * 2.3) * 0.6 + wa_noise(p * 6.1 + 3.0) * 0.4;
+                float lace = smoothstep(1.0 - f, 1.35 - f, n);
+                // a pixel wider than the lace sees its average, not one thread of it
+                float px = max(length(ddx(p)), length(ddy(p)));
+                return lerp(lace, smoothstep(0.25, 1.0, f), smoothstep(0.08, 0.4, px)) * smoothstep(0.02, 0.15, f);
+            }
+
+            // What the host adds to the surface: the fine waves of a blow, the grid's waves -- their faces reflect
+            // like the rest, taken over no less than the pixel -- and the foam of breaking water.
+            float3 IF_WaterAdds(float2 p)
+            {
+                float3 r = IF_Ripples(p);
+                if (_IF_WaterRect.w > 0.5)
+                {
+                    float px = 0.5 * max(length(ddx(p)), length(ddy(p)));
+                    r.xy += clamp(IF_WaterSlope(IF_FromGL(float3(p.x, 0.0, p.y)), max(0.5 / max(_IF_WaterRect.z * 256.0, 1e-4), px)) * _IF_WaterGain, -0.5, 0.5);
+                }
+                r.z = max(r.z, 0.9 * IF_FoamAt(p));
+                return r;
+            }
 
             struct Attributes
             {
@@ -92,7 +130,7 @@ Shader "IntoFrame/Bundle/Water"
                 UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o);
                 o.positionWS = TransformObjectToWorld(i.positionOS.xyz);
                 // The simulated height field (WaterGrid, FORMAT "physics") moves the sheet; off, eta = 0.
-                o.positionWS.y += IF_WaterEta(o.positionWS) * _IF_WaterGain + IF_RippleEta(o.positionWS);
+                o.positionWS.y += IF_WaterEta(o.positionWS) * _IF_WaterGain + IF_RippleEta(o.positionWS) + IF_WavesEta(o.positionWS);
                 o.positionCS = TransformWorldToHClip(o.positionWS);
                 o.uv = float2(i.uv.x, 1.0 - i.uv.y);
                 o.current = i.current;
@@ -132,7 +170,8 @@ Shader "IntoFrame/Bundle/Water"
                 if (_IF_WaterRect.w > 0.5)
                 {
                     float2 slope = IF_WaterSlope(i.positionWS, 0.5 / max(_IF_WaterRect.z * 256.0, 1e-4)) * _IF_WaterGain;
-                    rgb *= 1.0 + clamp(-dot(slope, _IF_SunDirGL.xz) * 2.5, -0.3, 0.3);
+                    rgb *= 1.0 + clamp(-dot(slope, _IF_SunDirGL.xz) * 2.5, -0.45, 0.45);
+                    rgb *= 1.0 + clamp(IF_WaterEta(i.positionWS) * _IF_WaterGain * 0.45, -0.35, 0.35);   // light through a crest, none in a trough
                 }
                 float2 ripple = IF_Ripples(w.wpos.xz).xy;
                 rgb *= 1.0 + clamp(-dot(ripple, _IF_SunDirGL.xz) * 2.5, -0.45, 0.45);

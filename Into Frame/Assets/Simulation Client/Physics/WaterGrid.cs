@@ -67,11 +67,19 @@ public class WaterGrid : MonoBehaviour
     float _sizeM, _dx, _dt, _level, _depthCap, _damp, _spongeTau, _windDrag, _windGain, _swellAmp, _swellPeriod, _swellTau;
     Vector2 _origin, _swellDir;
     bool _sea;
+    // the sea's edge: the bundle's swell and the live wind's waves (server/physics/waves.py TRAINS)
+    const float OpenFetchM = 20000f, EdgeTauS = 0.05f;
+    static readonly Vector4[] Trains = { new Vector4(0.45f, 1f, 0f, 0f), new Vector4(0.25f, 1.17f, 11f, 1.9f), new Vector4(0.18f, 0.87f, -14f, 4.1f), new Vector4(0.12f, 0.76f, 21f, 2.7f) };
+    readonly Vector4[] _seaIn = new Vector4[5];
+    readonly float[] _seaPhase = { 0f, 0f, 1.9f, 4.1f, 2.7f };
+    float _edgeSpeed = 3f, _seaWind = -1f;
+    /// <summary>Counts the surfaces read back from the GPU.</summary>
+    public int SurfaceFrame { get; private set; }
     ComputeShader _cs;
     int _kFlux, _kDepth, _kDrift, _kInit;
     RenderTexture _hA, _hB, _fluxA, _fluxB, _surface;
     Texture2D _static, _black;
-    float[] _bed, _currentX, _currentZ, _cpuSurf;
+    float[] _sponge, _bed, _currentX, _currentZ, _cpuSurf;
     bool _readbackPending;
     float _time, _acc;
     Transform _root;
@@ -96,6 +104,7 @@ public class WaterGrid : MonoBehaviour
         _windDrag = BundleJson.F(water, "wind_drag", 0.0013f);
         _windGain = BundleJson.F(water, "wind_gain", 30f);
         _sea = BundleJson.S(water, "kind", "river") == "sea";
+        if (_sea) _damp = Mathf.Min(_damp, 0.005f);       // a sea's waves cross a cove without fading
         _swellAmp = BundleJson.F(water, "swell_amp_m", 0f);
         _swellPeriod = Mathf.Max(BundleJson.F(water, "swell_period_s", 10f), 0.5f);
         _swellTau = Mathf.Max(BundleJson.F(water, "swell_tau_s", 0.25f), 1e-3f);
@@ -118,6 +127,17 @@ public class WaterGrid : MonoBehaviour
         Buffer.BlockCopy(bin, cells * 8, cz, 0, cells * 4);
         Buffer.BlockCopy(bin, cells * 12, sp, 0, cells * 4);
         _currentX = cx; _currentZ = cz;
+        // one wavelength along the whole edge: by each cell's own depth the waves would cancel as they are made
+        float edgeDepth = 0f, edgeCells = 0f, wet = 0f;
+        for (int i = 0; i < cells; i++)
+        {
+            float deep = _level - _bed[i];
+            if (deep > 0f) wet++;
+            if (deep > 0.2f && sp[i] > 0.05f) { edgeDepth += deep; edgeCells++; }
+        }
+        _edgeSpeed = Mathf.Sqrt(G * Mathf.Clamp(edgeCells > 0f ? edgeDepth / edgeCells : 1f, 0.3f, _depthCap));
+        _sponge = sp;
+        WetAreaM2 = wet * _dx * _dx;
         var px = new float[cells * 4];
         for (int i = 0; i < cells; i++) { px[i * 4] = _bed[i]; px[i * 4 + 1] = cx[i]; px[i * 4 + 2] = cz[i]; px[i * 4 + 3] = sp[i]; }
         _static = new Texture2D(_n, _n, TextureFormat.RGBAFloat, false, true) { name = "water static", filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp };
@@ -147,6 +167,46 @@ public class WaterGrid : MonoBehaviour
         return true;
     }
 
+    public float WetAreaM2 { get; private set; }
+
+    /// <summary>The surface over its rest level at a cell, from the last readback (m).</summary>
+    public float EtaAt(int cell) => _cpuSurf != null ? _cpuSurf[cell * 4] : 0f;
+
+    /// <summary>Every wet cell beside ground that stands more than `out` metres out of the water: the
+    /// cell, its place and the way off the face (GL x, z).</summary>
+    public void RockFaces(float standsOut, System.Action<int, Vector2, Vector2> found)
+    {
+        for (int z = 1; z < _n - 1; z++)
+            for (int x = 1; x < _n - 1; x++)
+            {
+                int i = z * _n + x;
+                if (_bed[i] >= _level - 0.1f || _sponge[i] > 0.05f) continue;
+                var away = Vector2.zero;
+                if (_bed[i - 1] > _level + standsOut) away.x += 1f;
+                if (_bed[i + 1] > _level + standsOut) away.x -= 1f;
+                if (_bed[i - _n] > _level + standsOut) away.y += 1f;
+                if (_bed[i + _n] > _level + standsOut) away.y -= 1f;
+                if (away != Vector2.zero) found(i, _origin + new Vector2(x + 0.5f, z + 0.5f) * _dx, away.normalized);
+            }
+    }
+
+    // What the open sea sends in: the swell the bundle carries and the waves the wind has raised out
+    // there, whichever way the cove faces; every train on its own clock, so no change of wind jumps.
+    void Sea(float h)
+    {
+        float u = WindGrid.Active != null ? WindGrid.Active.BaseSpeed : 0f;
+        _seaWind = _seaWind < 0f ? u : Mathf.Lerp(_seaWind, u, 1f - Mathf.Exp(-h / 6f));
+        WindWaves.SeaState(_seaWind, OpenFetchM, out float hs, out float tp);
+        for (int i = 0; i < 5; i++)
+        {
+            float amp = i == 0 ? _swellAmp : Mathf.Sqrt(2f * Trains[i - 1].x) * hs / 4f;
+            float period = i == 0 ? _swellPeriod : Mathf.Max(tp * Trains[i - 1].y, 2.5f), a = i == 0 ? 0f : Trains[i - 1].z * Mathf.Deg2Rad;
+            _seaPhase[i] = Mathf.Repeat(_seaPhase[i] + 2f * Mathf.PI * h / period, 2f * Mathf.PI);
+            float k = 2f * Mathf.PI / (_edgeSpeed * period), c = Mathf.Cos(a), s = Mathf.Sin(a);
+            _seaIn[i] = new Vector4(amp * swellScale, _seaPhase[i], k * (_swellDir.x * c - _swellDir.y * s), k * (_swellDir.x * s + _swellDir.y * c));
+        }
+    }
+
     public Body AddBody(Body b)
     {
         b.y = _level - b.Draft;
@@ -166,7 +226,7 @@ public class WaterGrid : MonoBehaviour
         _cs.SetVector("_Origin", new Vector4(_origin.x, _origin.y, 0f, 0f));
         _cs.SetVector("_Params", new Vector4(_level, _depthCap, _damp, _spongeTau));
         _cs.SetVector("_Swell", new Vector4(_swellAmp * swellScale, _swellPeriod, _swellDir.x, _swellDir.y));
-        _cs.SetVector("_Swell2", new Vector4(_swellTau, _sea ? 1f : 0f, 0f, 0f));
+        _cs.SetVector("_Swell2", new Vector4(EdgeTauS, _sea ? 1f : 0f, 0f, 0f));
         var wind = WindGrid.Active;
         bool windOn = wind != null && wind.Ready && wind.simulate;
         _cs.SetVector("_WindParams", new Vector4(_windGain * windScale * _windDrag * RhoAir / RhoW, windOn ? 1f : 0f, 0f, 0f));
@@ -198,6 +258,7 @@ public class WaterGrid : MonoBehaviour
         NativeArray<float> data = req.GetData<float>();
         if (_cpuSurf == null || _cpuSurf.Length != data.Length) _cpuSurf = new float[data.Length];
         data.CopyTo(_cpuSurf);
+        SurfaceFrame++;
     }
 
     void StepFrame()
@@ -207,7 +268,9 @@ public class WaterGrid : MonoBehaviour
         for (int s = 0; s < _substeps; s++)
         {
             StepBodies(h);
+            if (_sea) Sea(h);
             SetCommon(h);
+            _cs.SetVectorArray("_Sea", _seaIn);
             int count = Mathf.Min(bodies.Count, MaxBodies);
             for (int i = 0; i < MaxBodies; i++)
             {

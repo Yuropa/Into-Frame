@@ -1,0 +1,56 @@
+// The short waves the wind raises, summed into tiles that repeat, and the foam that breaking
+// water leaves. WindWaves.cs dispatches: Tile once a frame per tile, Foam once a frame.
+//   Tile   _Wave[] -> _Out     x height (m), yz slope (GL x, z), w how sharp the crest is here.
+//          Mip levels are made from it, so far water is averaged and not sampled at random.
+//   Foam   _Water, _Bed, _FoamIn -> _Out   x foam 0..1, y the surface a frame ago (m)
+#pragma kernel Tile
+#pragma kernel Foam
+#define MAX_WAVES 48
+
+RWTexture2D<float4> _Out;
+Texture2D<float4>   _Water;         // WaterSim's _Surface: r eta, g depth, a wet
+Texture2D<float4>   _Bed;           // WaterSim's _Static: r bed
+Texture2D<float4>   _FoamIn;
+float4 _Wave[MAX_WAVES];            // wave number (GL x, z), amplitude m, phase
+float  _Cell;                       // m
+float4 _FoamP;                      // dt, still level, cells - 1, seconds foam lasts
+
+[numthreads(8, 8, 1)]
+void Tile(uint3 id : SV_DispatchThreadID)
+{
+    float2 x = (float2(id.xy) + 0.5) * _Cell;
+    float3 s = 0.0;
+    float bend = 0.0;
+    [loop] for (int i = 0; i < MAX_WAVES; i++)
+    {
+        float4 w = _Wave[i];
+        float a = dot(w.xy, x) - w.w, sn = sin(a), cs = cos(a);
+        s += w.z * float3(cs, -w.x * sn, -w.y * sn);
+        bend += w.z * dot(w.xy, w.xy) * cs;
+    }
+    _Out[id.xy] = float4(s, bend);
+}
+
+[numthreads(8, 8, 1)]
+void Foam(uint3 id : SV_DispatchThreadID)
+{
+    int2 p = id.xy, e = int2(1, 0);
+    int m = int(_FoamP.z);
+    float4 w = _Water[p];
+    float2 was = _FoamIn[p].xy;
+    float around = 0.25 * (_FoamIn[clamp(p + e.xy, 0, m)].x + _FoamIn[clamp(p - e.xy, 0, m)].x + _FoamIn[clamp(p + e.yx, 0, m)].x + _FoamIn[clamp(p - e.yx, 0, m)].x);
+    float foam = lerp(was.x, around, min(1.5 * _FoamP.x, 0.2)) * exp(-_FoamP.x / _FoamP.w);
+    float rest = max(_FoamP.y - _Bed[p].r, 0.0);
+    if (w.a > 0.5 && rest > 0.0)
+    {
+        float rise = (w.r - was.y) / max(_FoamP.x, 1e-3);
+        // a wave breaks where it stands over some half of the depth
+        float made = smoothstep(0.35, 0.7, w.r / max(rest, 0.4)) * smoothstep(0.05, 0.2, w.r);
+        // and against a rock face, as hard as it comes up it
+        float wall = max(max(_Bed[clamp(p + e.xy, 0, m)].r, _Bed[clamp(p - e.xy, 0, m)].r), max(_Bed[clamp(p + e.yx, 0, m)].r, _Bed[clamp(p - e.yx, 0, m)].r));
+        made = max(made, smoothstep(0.3, 1.2, rise) * smoothstep(0.2, 0.8, wall - _FoamP.y));
+        foam = max(foam, made);
+    }
+    else foam = 0.0;
+    _Out[p] = float4(foam, w.r, 0.0, 0.0);
+}
