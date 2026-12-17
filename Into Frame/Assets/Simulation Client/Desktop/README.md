@@ -24,7 +24,7 @@ Uncompiled when written (no Unity on the machine it was written on).
 | reset to capture camera; photo / walk FOV | R; V | |
 | push, poke the water | left click (at the crosshair when captured) | right trigger |
 | grab and carry | hold right click on it | left trigger |
-| drop a rock 2.5 m ahead (off a bridge: tossed out to where you can see it land) / throw it | T / Shift+T | Y / left stick pressed + Y |
+| throw a rock / harder | T / Shift+T | Y / left stick pressed + Y |
 | wind slower / faster, turn | `[` `]`, `,` `.` | D-pad |
 | gust, calm / restore | G, H | right / left shoulder |
 | scene picker | Tab | Start: next scene |
@@ -39,8 +39,8 @@ Tab opens the picker. Type a folder path (the directory holding `manifest.json`,
 `C:\...\Into-Frame\docs\viewer\scenes\paris` or a `scratch/phys/bundles/<slug>` folder) or a
 URL, and press Load. When the repo's `docs/viewer/scenes` is next to the Unity project, a tick
 box loads the seven scenes from there instead of GitHub Pages. To start on a local bundle, set
-**Start Bundle** on `Bundle Test`. **Dynamic Below Kg** (e.g. 500) makes benches and bollards
-pushable; **Physics Debug** shows the wind and water maps.
+**Start Bundle** on `Bundle Test`. **Dynamic Below Kg** (e.g. 500) loosens light objects
+the scene's physics says nothing about (what it calls fixed stays fixed); **Physics Debug** shows the wind and water maps.
 
 ## Builds
 

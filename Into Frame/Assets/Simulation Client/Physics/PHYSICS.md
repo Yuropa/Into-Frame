@@ -132,6 +132,10 @@ Unity's own engine runs them; only the wind field and the water surface are ours
 | `IFPhysicsObject.cs` | `kind: rigid` -> `Rigidbody` (mass, centre of mass), collider by the block's word (box, sphere, capsule, convex hull), `PhysicsMaterial` (static and dynamic friction, bounciness). `IFWindForce` takes the block's `cd` and `area_m2` and now resists falls too, so there is a terminal speed. In water: `IFBuoyancy` + `IFWaterSplash`. |
 | `IFJointSkeleton.cs` | `kind: skeleton` -> a `Rigidbody` per bone and a `ConfigurableJoint` per joint (slerp drive = the block's spring and damper, swing limit), pins to the world, gravity where the block says so, wind drag per bone. `Bind()` skins the mesh to the bones at run time. A `moored` floater gets a `SpringJoint` tether. |
 | `IFWindController.cs` | The user's wind: speed, direction, a gust. Drives `WindGrid.speedScale` and `directionOffsetDeg`, so plants, water, skeletons and rigid bodies all follow. |
+| `IFBody.cs` | What every loose thing gets, whatever it is: air, water, plants. PhysX does gravity, contacts, friction and bounce. Also material densities and bounce. |
+| `IFFloatingBody.cs` | The solid side of a boat: PhysX collides with it, and each contact's impulse goes back to the water grid's body at true size. |
+| `IFPlantTouch.cs` | A passing body's momentum, handed to the plants it goes through; each answers in the shader by its own mass, frequency and damping. |
+| `IFRock.cs` | The shape and surface of a thrown rock; nothing about how it behaves. |
 | `IFInteractor.cs` | Push, grab and throw; a click on the water presses the surface and leaves a ring. |
 | `IFWaterSplash.cs` | Spray (Unity particles) and a hard press on the water grid when a body goes in. |
 
@@ -152,7 +156,7 @@ the wind grid's sway slices. Floating movers take their mass and damping from th
 | Calm / restore | `H` | left shoulder |
 | Push a body, or poke the water | left click | right trigger (screen centre) |
 | Grab and carry (under 150 kg) | hold right click | hold left trigger |
-| Drop a rock 2.5 m ahead / throw it | `T` / `Shift+T` | Y / left stick pressed + Y |
+| throw a rock / harder | `T` / `Shift+T` | Y / left stick pressed + Y |
 
 **A bundle to test with:** `scratch/phys2/bundle/paris-scratch/` (the from-scratch Paris build
 with blocks from the agent; `physics.json` version 2). To add blocks to any bundle:

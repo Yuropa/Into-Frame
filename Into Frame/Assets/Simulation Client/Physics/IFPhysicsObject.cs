@@ -87,15 +87,10 @@ public class IFPhysicsObject : MonoBehaviour
         rb.maxDepenetrationVelocity = 1f;      // placed a little into the ground: ease out, do not jump
         rb.Sleep();
 
-        var wf = go.AddComponent<IFWindForce>();
+        float volume = IFBody.Material(po.material, out float density, out _) ? po.massKg / density : 0f;
+        var wf = IFBody.Attach(go, volume, hasWater);
         wf.dragCoefficient = po.dragCoefficient;
         wf.areaM2 = po.windAreaM2;
-        wf.verticalDrag = true;
-        if (hasWater)
-        {
-            go.AddComponent<IFBuoyancy>();
-            go.AddComponent<IFWaterSplash>();
-        }
         return po;
     }
 }

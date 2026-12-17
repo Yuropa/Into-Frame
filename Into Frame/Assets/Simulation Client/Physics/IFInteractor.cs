@@ -12,10 +12,9 @@ using UnityEngine.InputSystem;
 ///   water    a click on the water presses the surface down for a moment (WaterGrid takes it as
 ///            a short-lived load), which leaves a ring that spreads, reflects off the banks
 ///            and rocks whatever floats; holding and moving draws a wake
-///   stone    T (pad: Y / triangle) lets a rock fall stoneAheadM in front of the viewer (from a height,
-///            tossed out just far enough that its landing can be seen); with Shift
-///            (pad: left stick pressed) it is thrown along the view ray. It bounces off the
-///            ground by its restitution, or lands in the water with a splash and sinks
+///   throw    T (pad: Y / triangle) throws a rock where the viewer aims, harder with Shift (pad:
+///            left stick pressed). It bounces off the ground and off boats, bends the plants
+///            it goes through, or lands in the water with a splash and sinks
 ///
 /// The ray is the camera's through the pointer (mouse) or the screen's centre (gamepad).
 /// UNCOMPILED: written without Unity (new Input System).
@@ -30,9 +29,11 @@ public class IFInteractor : MonoBehaviour
     public float pokeKg = 250f;
     public float pokeSeconds = 0.18f;
     public float grabSpring = 400f, grabDamper = 40f, grabMaxKg = 150f;
-    public float stoneKg = 10f, stoneSpeed = 14f, stoneRadius = 0.1f;
-    [Tooltip("A stone starts this far in front of the viewer, m.")]
-    public float stoneAheadM = 2.5f;
+    public float rockRadius = 0.08f, rockDensity = 2600f, throwSpeed = 9f, hardThrowSpeed = 14f;
+    [Tooltip("The rock leaves the hand this far in front of the viewer, m.")]
+    public float rockAheadM = 0.8f;
+    [Tooltip("How much a throw rises over the aim (0: straight along it).")]
+    public float throwLoft = 0.25f;
 
     /// <summary>True while a body is being carried (the right button is then not the camera's).</summary>
     public bool Holding => _held != null;
@@ -40,6 +41,7 @@ public class IFInteractor : MonoBehaviour
     WaterGrid.Body _poke;
     float _pokeLeft;
     Rigidbody _held;
+    PhysicsMaterial _rockMaterial;
     float _heldDist;
     Vector3 _heldLocal;
 
@@ -73,7 +75,16 @@ public class IFInteractor : MonoBehaviour
                 hit.rigidbody.WakeUp();
                 hit.rigidbody.AddForceAtPosition(ray.direction * pushImpulse, hit.point, ForceMode.Impulse);
             }
-            else Poke(ray, true);
+            else
+            {
+                var floating = hit.rigidbody != null ? hit.rigidbody.GetComponent<IFFloatingBody>() : null;
+                if (floating != null) floating.Push(hit.point, ray.direction * pushImpulse);
+                else
+                {
+                    if (hit.collider != null) IFPlantTouch.Strike(hit.point, ray.direction, 0.6f, pushImpulse);   // a hand through the plants there
+                    Poke(ray, true);
+                }
+            }
         }
         else if (pokeHeld && _poke != null) Poke(ray, false);
 
@@ -87,8 +98,8 @@ public class IFInteractor : MonoBehaviour
 
         if ((kb != null && kb.tKey.wasPressedThisFrame) || (pad != null && pad.buttonNorth.wasPressedThisFrame))
         {
-            bool thrown = (kb != null && (kb.leftShiftKey.isPressed || kb.rightShiftKey.isPressed)) || (pad != null && pad.leftStickButton.isPressed);
-            ReleaseStone(ray, thrown);
+            bool hard = (kb != null && (kb.leftShiftKey.isPressed || kb.rightShiftKey.isPressed)) || (pad != null && pad.leftStickButton.isPressed);
+            ThrowRock(ray, hard);
         }
 
         if (_poke != null)
@@ -143,69 +154,30 @@ public class IFInteractor : MonoBehaviour
         _poke = null;
     }
 
-    /// <summary>A stone stoneAheadM ahead: let go at chest height (level with the view's heading,
-    /// however far down it looks), or thrown along the ray.</summary>
-    void ReleaseStone(Ray ray, bool thrown)
+    /// <summary>A rock leaves the hand in front of the viewer, lobbed a little above the aim.</summary>
+    void ThrowRock(Ray ray, bool hard)
     {
         Vector3 from = view.transform.position, dir = ray.direction;
-        if (!thrown)
-        {
-            from += Vector3.down * 0.3f;
-            dir = Vector3.ProjectOnPlane(view.transform.forward, Vector3.up);
-            if (dir.sqrMagnitude < 1e-4f) dir = Vector3.ProjectOnPlane(view.transform.up, Vector3.up);
-            dir.Normalize();
-        }
-        // short of a wall or a railing nearer than that, never inside it
-        float ahead = stoneAheadM;
-        if (Physics.SphereCast(from, stoneRadius, dir, out var wall, stoneAheadM, ~0, QueryTriggerInteraction.Ignore))
+        // short of a wall nearer than the hand, never inside it
+        float ahead = rockAheadM;
+        if (Physics.SphereCast(from, rockRadius * 1.3f, dir, out var wall, rockAheadM, ~0, QueryTriggerInteraction.Ignore))
             ahead = Mathf.Max(wall.distance - 0.02f, 0f);
 
-        Vector3 velocity = thrown ? dir * stoneSpeed : TossToSee(from + dir * ahead, dir);
-
-        var go = GameObject.CreatePrimitive(PrimitiveType.Sphere);
-        go.name = "thrown stone";
+        // a shape, a mass and a material: what happens to it from here is the physics'
+        var go = IFRock.Make(rockRadius, out float volume);
         go.transform.position = from + dir * ahead;
-        go.transform.localScale = Vector3.one * stoneRadius * 2f;
-        go.GetComponent<Collider>().sharedMaterial = new PhysicsMaterial("stone") { staticFriction = 0.8f, dynamicFriction = 0.6f, bounciness = 0.25f };
+        go.GetComponent<Collider>().sharedMaterial = _rockMaterial != null ? _rockMaterial
+            : _rockMaterial = new PhysicsMaterial("rock") { staticFriction = 0.75f, dynamicFriction = 0.6f, bounciness = 0.4f };
         var rb = go.AddComponent<Rigidbody>();
-        rb.mass = stoneKg;
+        rb.mass = Mathf.Max(volume * rockDensity, 0.05f);
         rb.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic;
         rb.interpolation = RigidbodyInterpolation.Interpolate;    // smooth between physics steps
         rb.maxDepenetrationVelocity = 2f;
-        rb.linearVelocity = velocity;
-        var wf = go.AddComponent<IFWindForce>(); wf.dragCoefficient = 0.47f; wf.verticalDrag = true;
-        if (WaterGrid.Active != null) { go.AddComponent<IFBuoyancy>(); go.AddComponent<IFWaterSplash>(); }
+        rb.maxAngularVelocity = 50f;
+        rb.linearVelocity = (dir + Vector3.up * throwLoft).normalized * (hard ? hardThrowSpeed : throwSpeed);
+        rb.angularVelocity = Random.insideUnitSphere * 8f;
+        IFBody.Attach(go, volume, WaterGrid.Active != null).dragCoefficient = 0.8f;
         Destroy(go, 30f);
-    }
-
-    /// <summary>Zero for an ordinary drop. Off a bridge the edge hides what lands close in, so the
-    /// stone gets the level speed that brings it down at the nearest place in sight.</summary>
-    Vector3 TossToSee(Vector3 start, Vector3 dir)
-    {
-        const float highDropM = 3f, farthestM = 20f, marginM = 1.5f;
-        if (!Landing(start, out float y) || start.y - y < highDropM) return Vector3.zero;
-        Vector3 eye = view.transform.position;
-        for (float d = 0f; d <= farthestM; d += 0.5f)
-        {
-            Vector3 p = start + dir * d;
-            if (!Landing(p, out y) || start.y - y < highDropM) continue;
-            p.y = y;
-            Vector3 sight = p - eye;
-            if (Physics.Raycast(eye, sight.normalized, sight.magnitude - 0.3f, ~0, QueryTriggerInteraction.Ignore)) continue;
-            if (d <= 0f) return Vector3.zero;
-            float fall = Mathf.Sqrt(2f * (start.y - y) / Physics.gravity.magnitude);
-            return dir * ((d + marginM) / fall);
-        }
-        return Vector3.zero;
-    }
-
-    /// <summary>The height of what is under a point: the water's surface or the first solid thing.</summary>
-    static bool Landing(Vector3 from, out float y)
-    {
-        y = float.NegativeInfinity;
-        if (Physics.Raycast(from, Vector3.down, out var hit, 100f, ~0, QueryTriggerInteraction.Ignore)) y = hit.point.y;
-        if (WaterGrid.Active != null && WaterGrid.Active.TrySampleSurface(from, out float surface) && surface < from.y) y = Mathf.Max(y, surface);
-        return !float.IsNegativeInfinity(y);
     }
 
     void OnDisable() => ReleasePoke();

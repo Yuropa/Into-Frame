@@ -16,9 +16,47 @@ float4 _IF_PhysSway;           // lean gain, base wind speed (m/s), slices, crow
 float4 _IF_SliceCrown[16];     // per slice: crown base (share of height), crown radius (m), flutter m per (m/s)^1.5, flutter Hz
 float4 _IF_SliceCrownB[16];    // per slice: bough length (m), has a crown, has its own flutter, flutter gain
 float  _IF_WindTexel;         // 1 / the wind grid's cells across
+float4 _IF_TouchA[16];         // a touch on the plants (IFPlantTouch): GL x, y, z, radius (m)
+float4 _IF_TouchB[16];         // its direction (GL x, z), seconds since, momentum (N s)
+float4 _IF_SlicePlant[16];     // per slice: frequency (Hz), damping ratio, mass (kg, 0 unknown), height (m)
 float  _IF_WaterGain;          // how much of the simulated height moves the mesh
 
 float IF_Hash2(float2 p, float2 k, float m) { return frac(sin(dot(p, k)) * m); }
+
+// How a plant rooted at b (GL) answers the bodies that went through it: metres along GL x and z
+// at the share f of its height. Each is a damped spring struck once: the stem's first mode has a
+// quarter of its mass at the tip, so a momentum J at height z leans it J (z / tall) / (m w tall),
+// and no further than the body itself can push a stem over. It then swings at its own frequency
+// and dies away by its own damping. A kind's numbers are the scene's, scaled to this plant's
+// height; a plant of no kind takes the usual ones of its height.
+float2 IF_Touch(float3 b, float f, float tall, float slice)
+{
+    float4 k = float4(1.4 / sqrt(tall), 0.08, 2.5 * tall * tall * tall, tall);
+    if (slice > -0.5)
+    {
+        float4 s = _IF_SlicePlant[(int)clamp(slice + 0.5, 0.0, 15.0)];
+        float size = s.w > 0.0 ? tall / s.w : 1.0;
+        if (s.x > 0.0) k.xy = float2(s.x / sqrt(max(size, 0.05)), s.y);
+        if (s.z > 0.0) k.z = s.z * size * size * size;
+    }
+    float w = 6.2831853 * k.x;
+    float2 lean = 0.0;
+    [loop] for (int i = 0; i < 16; i++)
+    {
+        float4 a = _IF_TouchA[i];
+        float4 t = _IF_TouchB[i];
+        if (t.w <= 0.0) continue;
+        float reach = a.w + 0.3 * min(tall, 1.0);                          // the body's half width and the plant's
+        float hit = 1.0 - smoothstep(0.5 * reach, reach, distance(b.xz, a.xz));
+        float z = a.y - b.y;
+        hit *= 1.0 - smoothstep(tall, tall + a.w + 0.05, z);               // it passed over the top
+        float struck = t.w * clamp(z / tall, 0.2, 1.0) / max(0.25 * k.z * w * tall, 1e-4);
+        float swing = (1.0 - exp(-4.0 * w * t.z)) * exp(-k.y * w * t.z) * cos(w * t.z);
+        lean += t.xy * (hit * min(struck, 1.0) * swing);
+    }
+    float l = length(lean);
+    return lean * (min(l, 1.0) / max(l, 1e-5)) * f * f * tall;
+}
 
 // The sway of FORMAT "instances.json" with the analytic gust and oscillator replaced by the
 // response field, as three levels (server/physics/plant.py vertex_offset is this function):
@@ -35,9 +73,11 @@ float3 IF_SwayField(float3 worldPos, float3 originWS, float3 localPos, float4 sw
 {
     float3 b = IF_ToGL(originWS);
     float2 uv = (b.xz - _IF_WindRect.xy) * _IF_WindRect.z;
-    if (_IF_WindRect.w < 0.5 || slice < -0.5 || any(uv < 0.0) || any(uv > 1.0))
-        return IF_Sway(worldPos, originWS, localPos, sway);
     float3 w = IF_ToGL(worldPos);
+    float2 touched = IF_Touch(b, clamp((w.y - b.y) / max(sway.z, 0.05), 0.0, 1.5), max(sway.z, 0.05), slice);
+    float sink = 0.5 * dot(touched, touched) / max(w.y - b.y, 0.1);
+    if (_IF_WindRect.w < 0.5 || slice < -0.5 || any(uv < 0.0) || any(uv > 1.0))
+        return IF_Sway(worldPos, originWS, localPos, sway) + float3(-touched.x, -sink, touched.y);
     float3 lp3 = float3(-localPos.x, localPos.y, localPos.z);
     float t = _IF_Time;
     float h = max(w.y - b.y, 0.0);
@@ -91,8 +131,8 @@ float3 IF_SwayField(float3 worldPos, float3 originWS, float3 localPos, float4 sw
         float fl = sin(IF_TAU * sway.y * 3.1 * t + lp) * (0.6 + 0.4 * sin(IF_TAU * sway.y * 0.7 * t + lp * 1.7));
         off += float2(-wd.y, wd.x) * sway.x * 0.22 * fl * gust * f * f * tall;
     }
-    w.xz += off;
-    w.y += bob - drop - 0.5 * dot(trunk, trunk) / max(h, 0.1);
+    w.xz += off + touched;
+    w.y += bob - drop - sink - 0.5 * dot(trunk, trunk) / max(h, 0.1);
     return IF_FromGL(w);
 }
 

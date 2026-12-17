@@ -23,7 +23,7 @@ public class IFWindForce : MonoBehaviour
     void Awake()
     {
         _rb = GetComponent<Rigidbody>();
-        _col = GetComponent<Collider>();
+        _col = GetComponentInChildren<Collider>();
     }
 
     void FixedUpdate()

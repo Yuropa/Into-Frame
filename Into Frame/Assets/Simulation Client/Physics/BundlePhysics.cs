@@ -48,6 +48,7 @@ public class BundlePhysics : MonoBehaviour
     Transform _colliders, _dynamics;
     readonly Dictionary<int, WaterGrid.Body> _moverBodies = new Dictionary<int, WaterGrid.Body>();
     readonly Dictionary<string, PhysicsMaterial> _materials = new Dictionary<string, PhysicsMaterial>();
+    float _stepWas, _bounceWas;
 
     public static BundlePhysics Build(GameObject root, object phys, byte[] windBin, byte[] waterBin, float dynamicBelowKg, bool debugView)
     {
@@ -105,6 +106,12 @@ public class BundlePhysics : MonoBehaviour
             }
             else Destroy(go);
         }
+        IFPlantTouch.Begin(root.transform, bp._slices, k => IFPhysicsBlock.F(bp.Block(k), 0f, "mass_kg"));
+        // small fast things (a thrown rock) need finer steps than Unity's 50 a second, and its
+        // default drops every bounce slower than 2 m/s; both go back when the bundle does
+        bp._stepWas = Time.fixedDeltaTime; bp._bounceWas = Physics.bounceThreshold;
+        Time.fixedDeltaTime = Mathf.Min(Time.fixedDeltaTime, 0.01f);
+        Physics.bounceThreshold = 0.5f;
         if (debugView) root.AddComponent<PhysicsDebugView>();
         // the user's controls: the wind (speed, direction, a gust) and a hand on bodies and water
         if (bp.userControls)
@@ -178,6 +185,8 @@ public class BundlePhysics : MonoBehaviour
             // a skeleton the wind grid does not already bend (a flag, a hanging lamp, a rope; a lone mast)
             if (kind == "skeleton" && !sways && IFPhysicsBlock.Archetype(block) != "" && BundleJson.Obj(block, "skeleton") != null)
                 return count <= maxJointedInstances && IFPhysicsBlock.Archetype(block) != "moored";
+            // the agent looked at it and called it fixed (a lamp post, a bollard): it is, however light
+            if (kind == "static") return false;
         }
         if (sways || count > maxDynamicInstances) return false;
         var b = BundleJson.Obj(_bodies, key);
@@ -194,11 +203,14 @@ public class BundlePhysics : MonoBehaviour
         if (_materials.TryGetValue(key, out var pm)) return pm;
         var b = BundleJson.Obj(_bodies, key);
         var fr = BundleJson.Floats(b, "friction");
+        // the bundle's restitution is this object's own fall; what a rock knocks against is its material
+        float bounce = Mathf.Clamp01(BundleJson.F(b, "restitution", 0.1f));
+        if (IFBody.Material(IFPhysicsBlock.S(Block(key), "", "material"), out _, out float hard)) bounce = hard;
         pm = new PhysicsMaterial($"bundle {key}")
         {
             staticFriction = fr != null && fr.Length > 0 ? fr[0] : 0.6f,
             dynamicFriction = fr != null && fr.Length > 1 ? fr[1] : 0.45f,
-            bounciness = Mathf.Clamp01(BundleJson.F(b, "restitution", 0.1f)),
+            bounciness = bounce,
         };
         _materials[key] = pm;
         return pm;
@@ -242,8 +254,7 @@ public class BundlePhysics : MonoBehaviour
         rb.interpolation = RigidbodyInterpolation.Interpolate;
         rb.maxDepenetrationVelocity = 1f;      // placed a little into the ground: ease out, do not jump
         rb.Sleep();
-        go.AddComponent<IFWindForce>();
-        if (Water != null) go.AddComponent<IFBuoyancy>();
+        IFBody.Attach(go, 0f, Water != null);
         DynamicCount++;
     }
 
@@ -262,6 +273,8 @@ public class BundlePhysics : MonoBehaviour
         bool byMesh = shape == "mesh" || (shape == "box" && body != "rooted" && size.x > 4f && size.z > 4f);
         foreach (var m in world)
         {
+            // a flower is not a post: low plants stop nothing and bend instead (IFPlantTouch)
+            if (body == "rooted" && size.y * Mathf.Abs(m.lossyScale.y) < 1.5f) continue;
             if (ColliderCount >= maxStaticColliders) break;
             Vector3 pos = m.GetPosition();
             Vector3 scl = m.lossyScale;
@@ -323,8 +336,34 @@ public class BundlePhysics : MonoBehaviour
         return true;
     }
 
+    /// <summary>The solid side of a mover the water floats (IFFloatingBody).</summary>
+    public void MakeSolid(int moverIndex, string key, Transform shown)
+    {
+        if (_moverBodies.TryGetValue(moverIndex, out var b)) IFFloatingBody.Setup(shown, b, this, MaterialFor(key));
+    }
+
+    /// <summary>An impulse (world point, newton-seconds) on a body the water grid integrates: it
+    /// heaves, pitches and rolls by it, and the water takes it from there.</summary>
+    public void PushFloating(WaterGrid.Body b, Vector3 point, Vector3 impulse)
+    {
+        if (Water == null || b == null || !b.posed) return;
+        Vector2 at = Water.WorldToGL(point);
+        float dx = at.x - b.x, dz = at.y - b.z, jx = -impulse.x, jz = impulse.z;      // GL: x mirrored
+        float fx = Mathf.Sin(b.yaw), fz = Mathf.Cos(b.yaw);
+        float along = dx * fx + dz * fz, across = dx * fz - dz * fx;
+        float jAlong = jx * fx + jz * fz, jAcross = jx * fz - jz * fx;
+        float up = point.y - (transform.position.y + b.y + 0.5f * b.height);          // about its middle
+        float Ip = b.mass * (b.length * b.length + b.height * b.height) / 12f, Ir = b.mass * (b.beam * b.beam + b.height * b.height) / 12f;
+        b.wp += (impulse.y * along - jAlong * up) / Ip;
+        b.wr += (impulse.y * across - jAcross * up) / Ir;
+        b.vy += impulse.y / b.mass;
+    }
+
+    void Update() => IFPlantTouch.Upload();
+
     void OnDestroy()
     {
         foreach (var pm in _materials.Values) if (pm != null) Destroy(pm);
+        if (_stepWas > 0f) { Time.fixedDeltaTime = _stepWas; Physics.bounceThreshold = _bounceWas; }
     }
 }

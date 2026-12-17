@@ -216,9 +216,9 @@ public class BundleTestOverlay : MonoBehaviour
         "  R ........................ back to the capture camera;  V photo / walk field of view\n" +
         "\n" +
         "HAND (IFInteractor; with the mouse captured it acts at the crosshair)\n" +
-        "  left click ............... push a body / poke the water   pad: right trigger\n" +
+        "  left click ............... push a body, boat or plant / poke the water   pad: right trigger\n" +
         "  hold right click on it ... grab and carry a loose body    pad: left trigger\n" +
-        "  T / Shift+T .............. drop a rock 2.5 m ahead / throw it   pad: Y / left stick pressed + Y\n" +
+        "  T / Shift+T .............. throw a rock / throw it harder   pad: Y / left stick pressed + Y\n" +
         "\n" +
         "WIND (IFWindController)\n" +
         "  [ / ] .................... slower / faster                pad: D-pad down / up\n" +

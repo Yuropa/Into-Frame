@@ -949,6 +949,7 @@ public class BundleSceneLoader : MonoBehaviour
                 for (int i = 1; i < m.path.Count; i++) m.cum.Add(m.cum[i - 1] + Vector2.Distance(m.path[i], m.path[i - 1]));
             }
             _movers.Add(m);
+            if (_physics != null) _physics.MakeSolid(moverIndex, key, holder);
         }
         PoseMovers(0f);
     }
