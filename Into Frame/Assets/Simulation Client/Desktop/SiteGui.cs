@@ -4,7 +4,7 @@ using UnityEngine.InputSystem;
 
 /// <summary>
 /// The website's look (docs/viewer/viewer.css, its dark palette) for IMGUI: flat panels with a hair
-/// rule and 6 px corners, its font stack from the system, one accent colour. Sizes are in the
+/// rule and 6 px corners, one accent colour, and Inter (in Resources) for its Lato. Sizes are in the
 /// page's pixels; the whole is scaled to the screen. Call Begin, draw, End inside OnGUI.
 /// UNCOMPILED: written without Unity.
 /// </summary>
@@ -33,11 +33,16 @@ public static class SiteGui
         _answers = answers;
         _was = GUI.matrix;
         GUI.matrix = Matrix4x4.Scale(new Vector3(_scale, _scale, 1f));
-        if (_text == null || _font == null)
+        if (_text == null)
         {
-            _font = Font.CreateDynamicFontFromOSFont(new[] { "Lato", "Open Sans", "Segoe UI", "Roboto", "Helvetica Neue", "Arial" }, 14);
-            _text = new GUIStyle { font = _font, wordWrap = false, clipping = TextClipping.Overflow, richText = false };
-            _field = new GUIStyle { font = _font, fontSize = 13, alignment = TextAnchor.MiddleLeft, padding = new RectOffset(10, 10, 0, 0), clipping = TextClipping.Clip };
+            // a font file of the project's own: one asked of the system by name can draw nothing at all.
+            // Without the file, null is Unity's built-in font.
+            _font = Resources.Load<Font>("IntoFrameUI/Inter-Regular");
+            if (_font == null) Debug.LogWarning("[SiteGui] Resources/IntoFrameUI/Inter-Regular is missing: using Unity's own font");
+            _text = new GUIStyle(GUI.skin.label) { font = _font, wordWrap = false, clipping = TextClipping.Overflow, richText = false,
+                                                   padding = new RectOffset(0, 0, 0, 0), margin = new RectOffset(0, 0, 0, 0), contentOffset = Vector2.zero };
+            _field = new GUIStyle(GUI.skin.label) { font = _font, fontSize = 13, alignment = TextAnchor.MiddleLeft, wordWrap = false,
+                                                    padding = new RectOffset(10, 10, 0, 0), margin = new RectOffset(0, 0, 0, 0), clipping = TextClipping.Clip };
             _field.normal.textColor = _field.focused.textColor = _field.hover.textColor = _field.active.textColor = Ink;
         }
         if (Event.current.type == EventType.Repaint) _drawing.Clear();
