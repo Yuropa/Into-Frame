@@ -130,9 +130,10 @@ void wa_wakes(float2 p, float t, float4x4 A, float4x4 B, inout float2 slope, ino
         float w = max(hull * 0.75, bow);
         if (s > 0.0) {
             float spread = 0.5 * bm + 0.1 * s;
-            float trail = exp(-s / (1.4 * L)) * smoothstep(spread, 0.25 * spread, d);
+            float gone = 3.0 + 5.0 * B[i].z;        // white water lasts seconds, however long the hull
+            float trail = exp(-s / gone) * smoothstep(spread, 0.25 * spread, d);
             float arm = 0.5 * bm + 0.354 * s;       // the Kelvin angle, tan 19.47 deg
-            float arms = exp(-s / (2.5 * L)) * smoothstep(1.2 + 0.03 * s, 0.0, abs(d - arm));
+            float arms = exp(-s / (2.0 * gone)) * smoothstep(1.2 + 0.03 * s, 0.0, abs(d - arm));
             w = max(w, max(trail, 0.6 * arms));
             slope += sd * sign(side) * sin(6.2831853 * (d - arm) / 3.0) * arms * 0.12 * k;
             slope += ((float2)(wa_noised(p * 0.9 + f * t).yz)) * trail * 0.08 * k;

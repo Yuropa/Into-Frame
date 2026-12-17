@@ -241,6 +241,31 @@ def cutout_shader_dir() -> str:
 # (0.5, 0), the backdrops and everything unlit (0, 0).
 LIGHT = {"tone": (1.0, 1.0, 1.0), "haze": (0.8, 0.85, 0.9, 1.0e9), "fit": None,
          "sky": ((0.25, 0.35, 0.55), (0.6, 0.65, 0.7))}     # the sky's zenith and horizon colour (water.glsl)
+
+
+def carry_ripple(low: np.ndarray, high: np.ndarray, water: np.ndarray, u0: int, u1: int, v1: int, deg: float, side: tuple = (8.0, 14.0), below: tuple = (3.0, 5.0)):
+    """The photograph's fine ripple handed over to the outpainted water's without a line or an axis: a copy of it,
+    shifted outward, takes over from the photograph over the last degrees inside its edge and gives way to the
+    outpainting over some outside it, each over a smooth blend that keeps the ripple's strength: `side` (inside,
+    outside) at the left and right edges (columns u0, u1), `below` at the lower one (row v1), where the ripple's size
+    changes fast with the angle. deg: texels a degree. Returns (image, texels changed)."""
+    H, W = water.shape
+    ease = lambda t: np.clip(t, 0, 1) ** 2 * (3 - 2 * np.clip(t, 0, 1))  # noqa: E731
+    out, changed = high.copy(), np.zeros((H, W), bool)
+    for axis, edge, sign, (over, out_to) in ((1, u0, -1, side), (1, u1, 1, side), (0, v1, 1, below)):
+        shift = int(round((out_to + over) * deg))
+        at = np.arange(W if axis else H, dtype=np.float64)
+        d = sign * (at - edge) / deg                                   # degrees past the edge
+        w = np.where(d < 0, ease((d + over) / over), 1.0 - ease((d - 1.0) / (out_to - 1.0)))
+        src = np.clip(at - sign * shift, 0, len(at) - 1).astype(int)
+        w2 = np.broadcast_to(w[None, :] if axis else w[:, None], (H, W)) * (water[:, src] if axis else water[src]) * water
+        w2 = w2.astype(np.float32)[..., None]
+        copy = out[:, src] if axis else out[src]
+        out = (out * (1 - w2) + copy * w2) / np.sqrt(w2 ** 2 + (1 - w2) ** 2)
+        changed |= w2[..., 0] > 0.02
+    return low + out, int(changed.sum())
+
+
 SHADOW_FIT = {"centre": None, "radius": 60.0, "depth": 400.0}
 
 
@@ -1309,6 +1334,11 @@ class SceneBuilder:
         du = np.maximum(np.maximum(u0 - u, u - u1), 0.0)
         dv = np.maximum(np.maximum(v0 - v, v - v1), 0.0)
         d = np.hypot(dv[:, None], du[None, :])
+        if (((self.scene.get("motion") or {}).get("water") or {}).get("kind")) == "river":
+            # Nothing (surf, swell) covers the change on a river, and the mirror shows as an axis.
+            out, n = carry_ripple(low, high, alpha > 0.5, u0, u1, v1, W / 360.0)
+            self.log(f"  water: photographed ripple carried on past the cone's edge ({n} texels)")
+            return PILImage.fromarray(np.clip(out, 0, 255).astype(np.uint8), "RGB")
         fade = W / 180.0                              # ~2 degrees
         w = np.exp(-d / fade) * (d > 0)
         mirrored = high[mv[:, None], mu[None, :]]
@@ -2490,6 +2520,7 @@ class SceneBuilder:
                 self._sky_cols = LIGHT["sky"]
         LIGHT["sky"] = self._sky_cols
         SHADOW_FIT["centre"] = cam_gl
+        SHADOW_FIT["radius"] = float(((self.scene.get("lighting") or {}).get("fit") or {}).get("shadow_radius_m") or 60.0)
         kinds = {v: k for k, v in WIRE_COLOURS.items()}
         movers = {id(m[0]) for m in getattr(self, "mover_nodes", [])}
         cone_m = None

@@ -27,15 +27,15 @@ SYSTEM = ("You brief a 3D artist. A photograph was rebuilt as a walkable 3D scen
           "Describe each object for someone who will model it from your words and a crop. Be concrete and true to the place and its period. People are left out of the scene: never ask for them. Call the tool once, with every id.")
 
 
-def describe(cands, photo, pictures: dict, crops: dict, place: str, budget: Budget, cache: Path, model: str = MODEL, log=print) -> dict:
+def describe(cands, photo, pictures: dict, crops: dict, place: str, budget: Budget, cache: Path, model: str = MODEL, log=print, hints: dict | None = None) -> dict:
     """{id: entry} from the agent; kept in `cache` so that a second run does not pay again."""
     import anthropic
     from pipeline.scene_plan.client import resolve_anthropic_key
     from .modeller import _jpeg
     rows = [dict(id=c.id, called=c.cls, size_m=c.size_m, copies=c.copies, nearest_m=c.nearest_m, axes=c.axes,
-                 stands_in_photo_at=c.photo_box) for c in cands]
+                 stands_in_photo_at=c.photo_box, **({"known": h["text"]} if (h := (hints or {}).get(c.id) or {}).get("text") else {})) for c in cands]
     old = json.loads(cache.read_text()) if cache.is_file() else {}
-    rows = [r for r in rows if (old.get(r["id"]) or {}).get("size_for") != r["size_m"]]
+    rows = [r for r in rows if r["id"] not in old or (old[r["id"]].get("size_for") != r["size_m"] and not ((hints or {}).get(r["id"]) or {}).get("fixed_size"))]
     if not rows:
         return old
     content = [{"type": "text", "text": f"The photograph{' (' + place + ')' if place else ''}:"}, _jpeg(photo, 1568)]

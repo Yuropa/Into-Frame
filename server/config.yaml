@@ -2970,6 +2970,26 @@ stages:
     scene_triangles: 400000  # for all copies of one object together
     plan_only: false         # true: say what would be modelled, spend nothing
 
+  - name: Scene Continuity
+    stage: SceneContinuityStage
+    enabled: false
+    # What the photograph shows nearer than reach_m, built as the rest of the scene is and anchored to the
+    # picture, so that no quay ends and no photograph begins at the edge of the photographed cone
+    # (pipeline/scene_continuity/). An agent reads the banks, the moored boats and the trees off the
+    # photograph; the banks run through the cone at the photographed heights; wall lengths and house fronts are
+    # modules many copies share; modules, boats and trees are modelled by Object Modelling's agent under one
+    # style brief. Needs a river with two built banks (Urban Riverbank); any other scene is left as it is. Off by
+    # default because it costs money. scripts/model-scene-objects.py <run> --continuity runs it on a built scene.
+    reach_m: 250.0           # farther than this the photograph stays
+    max_usd: 12.0            # the most this stage may ever spend on a run (spend.jsonl)
+    model_parts: true        # false: plain stand-ins for the modules; only the reading of the photograph costs (about $0.15)
+    max_new_boats: 3         # distinct moored boats modelled; the others take the models there are
+    per_object_usd: 2.0
+    max_builds: 7
+    scene_triangles: 250000  # for all copies of one module together
+    shadow_radius_m: 150.0   # the sun's shadow map round the viewer reaches the built banks
+    grade: true              # the built parts' colours held to the photograph's, part by part
+
   - name: Scene Graph
     stage: SceneGraphStage
     # The run's whole representation as one self-contained page (Scene Graph/scene_graph.html:

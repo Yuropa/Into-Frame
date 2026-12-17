@@ -78,7 +78,7 @@ PRIORS["lamp"] = PRIORS["streetlight"]
 URBAN_WORDS = (("lamp", "streetlight"), ("bollard", "bollard"), ("bench", "bench"), ("railing", "railing"), ("rail", "railing"),
                ("bridge_walk", "pavement"), ("bridge", "bridge"), ("quaywall", "wall"), ("ashlar", "wall"), ("coping", "wall"),
                ("plain", "wall"), ("cobbles", "pavement"), ("flagstones", "pavement"), ("road", "pavement"), ("walk", "pavement"),
-               ("shopfront", "facade"), ("facade", "facade"), ("mansard", "roof"), ("zinc", "roof"))
+               ("shopfront", "facade"), ("facade", "facade"), ("mansard", "roof"), ("zinc", "roof"), ("house", "facade"), ("wall", "wall"), ("back", "wall"))
 
 # Models that are the ground, the water or a painted backdrop: no mass, and a collider
 # only where something can stand on or run into it.
@@ -114,8 +114,11 @@ def model_class(key: str) -> tuple[str, str]:
         return key[len("graph_card_"):].split("_", 1)[0] or "other", "card"
     if key.startswith("structure_"):
         return "structure", "structure"
-    if key.startswith("urban_") or "_urban_" in key:
-        piece = key.split("urban_", 1)[1]
+    m = re.match(r"module_(boat|tree)_", key)                        # Scene Continuity's boats and trees, and its built parts below
+    if m:
+        return m.group(1), "model"
+    if key.startswith(("urban_", "module_", "continuity_")) or "_urban_" in key:
+        piece = key.split("urban_", 1)[1] if "urban_" in key else key.split("_", 1)[1]
         for word, cls in URBAN_WORDS:
             if word in piece:
                 return cls, "urban"

@@ -392,6 +392,11 @@ class PipelineContext():
     def input_mesh(self, name: ContextKeyName) -> Optional[Mesh]:
         return self._value(name, self._previous_stage).mesh()
 
+    def mesh_of(self, name: ContextKeyName, stage: str) -> Optional[Mesh]:
+        """The mesh `name` as `stage` wrote it, whatever a later stage made of it; None when it wrote none."""
+        value = self._stage_state.get(stage, {}).get(name)
+        return value.mesh() if value is not None else None
+
     # Depth
     def add_depth(self, name: ContextKeyName, input: Any):
         value = ContextValue(name=name)

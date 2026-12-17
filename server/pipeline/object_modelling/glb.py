@@ -401,13 +401,17 @@ def old_model(mesh, M, dst):
     trimesh.Scene({"old": tm}).export(str(dst))
 
 
-def bundled(src, dst, gain) -> None:
-    """A placed GLB with the scene's gain on every base colour, as the bundle carries it."""
+def bundled(src, dst, gain, common: float = 1.0) -> None:
+    """A placed GLB with the scene's gain on every base colour, as the bundle carries it. A colour gain measured on a
+    plant's leaves is theirs alone: where a file has cut-out leaves, its solid parts (the bark) take the `common` one."""
     b = Path(src).read_bytes()
     n = struct.unpack("<I", b[12:16])[0]
     g, rest = json.loads(b[20:20 + n]), b[20 + n:]
     k = [float(v) for v in gain] if isinstance(gain, (list, tuple)) else [float(gain)] * 3
-    for m in g.get("materials", []):
+    leaves = [bool((m.get("extras") or {}).get("foliage")) for m in g.get("materials", [])]
+    tinted, k_leaf = any(leaves) and max(k) > 1.01 * min(k), k
+    for leaf, m in zip(leaves, g.get("materials", [])):
+        k = k_leaf if leaf or not tinted else [float(common)] * 3
         pbr = m.setdefault("pbrMetallicRoughness", {})
         f = pbr.get("baseColorFactor", [1, 1, 1, 1])
         pbr["baseColorFactor"] = [round(f[i] * k[i], 5) for i in range(3)] + [f[3]]

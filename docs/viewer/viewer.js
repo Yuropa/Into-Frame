@@ -138,8 +138,12 @@ function patchLightChunks() {
   if (at < 0) { console.warn('three changed: the scene shade is not drawn'); LIGHT.glsl = null; return; }
   const end = begin.indexOf(';', at) + 1;
   const line = begin.slice(at, end);
+  // The map covers a box round the camera: what it says is faded out over the box's outer 8 % (as
+  // render-scene does), or a shadow that runs past it would end in a straight line.
+  const uv = (line.match(/v\w*ShadowCoord\[ i \]/) || [])[0];
+  const fade = uv ? `\n{ vec2 ifE = ${uv}.xy / ${uv}.w; ifE = min(ifE, 1.0 - ifE); ifShadowLit = mix(1.0, ifShadowLit, clamp(min(ifE.x, ifE.y) / 0.04, 0.0, 1.0)); }` : '';
   C.lights_fragment_begin = 'float ifShadowLit = 1.0;\n' + begin.slice(0, at)
-    + '\n#ifdef IF_LIGHT\n' + line.replace('directLight.color *=', 'ifShadowLit *=') + '\n#else\n' + line + '\n#endif\n'
+    + '\n#ifdef IF_LIGHT\n' + line.replace('directLight.color *=', 'ifShadowLit *=') + fade + '\n#else\n' + line + '\n#endif\n'
     + begin.slice(end);
   C.lights_fragment_end = C.lights_fragment_end + `
 #ifdef IF_LIGHT
@@ -966,17 +970,18 @@ function addLights(s, manifest) {
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.shadowMap.autoUpdate = false;
     renderer.shadowMap.needsUpdate = true;
-    const R = Math.min(Number(L.shadowRadiusM) || 60, small ? 35 : 60), D = 400;
+    const R = Math.min(Number(L.shadowRadiusM) || 60, small ? 35 : 200), D = 400;
+    const size = small ? 1024 : R > 75 ? 4096 : 2048;
     const c = new THREE.Vector3().fromArray(manifest.camera?.position || [0, 0, 0]);
     sun.castShadow = true;
-    sun.shadow.mapSize.set(small ? 1024 : 2048, small ? 1024 : 2048);
+    sun.shadow.mapSize.set(size, size);
     sun.position.copy(c).addScaledVector(dir, 0.5 * D);
     sun.target.position.copy(c);
     const sc = sun.shadow.camera;
     sc.left = -R; sc.right = R; sc.top = R; sc.bottom = -R; sc.near = 0.1; sc.far = D;
     sc.updateProjectionMatrix();
     sun.shadow.bias = -0.0003;
-    sun.shadow.normalBias = 0.04 * R / 60;
+    sun.shadow.normalBias = 0.04 * (R / 60) * (2048 / Math.max(size, 2048));
     sun.shadow.radius = 2;
   }
   const amb = new THREE.Color().fromArray(L.ambient || [0.3, 0.32, 0.36]);   // linear

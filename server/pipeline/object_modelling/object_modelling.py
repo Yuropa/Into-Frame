@@ -44,6 +44,57 @@ class ObjectModellingConfiguration(PipelineStageConfiguration):
                             close_px=float(close_px), min_px=float(min_px), scene_triangles=int(scene_triangles), near_model=str(near_model), far_model=str(far_model))
 
 
+def apply(context, scene, rec, out: Path) -> None:
+    """The kept models of a record (build.model_scene, files in `out`) put in the scene and the context."""
+    from pipeline.object_modelling import glb
+    files = {k: f for o in rec["objects"] if o["kept"] for k, f in (o.get("files") or {}).items()}
+    if not files:
+        return
+    fit = (scene.lighting.fit if scene.lighting is not None else None)
+    n = {k: sum(1 for o in scene.objects if o.mesh == k) for k in files}
+    shapes = {}
+    for key in files:
+        old = context.mesh(key)
+        new = glb.single(out / "native" / f"{key}.glb")
+        if old is not None and old.skin_bone_heights:           # the plant's sway rig, at the same shares of its height
+            lo, hi = float(new.mesh.bounds[0][1]), float(new.mesh.bounds[1][1])
+            new.skin_bone_heights = [lo + (hi - lo) * i / 3 for i in range(len(old.skin_bone_heights))]
+            new.skin_bone_names = list(old.skin_bone_names)
+        context.add_mesh(key, new)
+        if fit is not None:                                     # a gain fitted to the old model's colours is not the new one's
+            fit["object_gains"] = dict(fit.get("object_gains") or {}, **{key: [float(fit.get("object_gain") or 1.0)] * 3})
+    objects = []
+    for o in scene.objects:
+        if o.mesh not in files:
+            objects.append(o)
+            continue
+        f = out / "collision" / f"{o.mesh}.glb"
+        if o.physics_mesh and o.physics_mesh not in shapes and f.is_file():
+            shapes[o.physics_mesh] = glb.single(f, 64)
+        if o.lods and n[o.mesh] * files[o.mesh]["triangles"] <= 600000:
+            o.lods = []                                         # the far picture is of the old model
+        if files[o.mesh].get("move"):                           # a hull made longer or shorter: its near end stays, its course goes with it
+            x, _, z = files[o.mesh]["move"]
+            o.position = dict(o.position, x=o.position["x"] - x, z=o.position["z"] + z)
+            if (o.motion or {}).get("path"):
+                o.motion = dict(o.motion, path=[[round(p[0] - x, 2), round(p[1] + z, 2)] for p in o.motion["path"]])
+        run = next((rec["runs"][r["id"]] for r in rec["objects"] if r["id"] in (rec.get("runs") or {}) and o.mesh in r["keys"]), None)
+        if run is None:
+            objects.append(o)
+            continue
+        for p in run:
+            q = copy.deepcopy(o)
+            q.id = uuid.uuid4()
+            q.position = dict(zip("xyz", map(float, p["position"])))
+            q.rotation = {"x": 0.0, "y": float(p["yaw_deg"]), "z": 0.0}
+            q.scale = {"x": float(p["scale_x"]), "y": 1.0, "z": 1.0}
+            objects.append(q)
+    for k, m in shapes.items():
+        context.add_mesh(k, m)
+    scene.objects = objects
+    context.add_scene(ContextKey.SCENE, scene)
+
+
 class ObjectModellingStage(PipelineStage):
     @classmethod
     def config_class(cls):
@@ -72,7 +123,7 @@ class ObjectModellingStage(PipelineStage):
             rec = model_scene(scene.encode(), context.input_mesh, photo, cam, eye, self.output, budget, place, log=self.log_info,
                               progress=lambda f: self.update_progress(task, 0.99 * f), **cfg.options)
             if not cfg.plan_only:
-                self._apply(context, scene, rec)
+                apply(context, scene, rec, self.output)
                 kept = [o["id"] for o in rec["objects"] if o["kept"]]
                 self.log_info(f"Object Modelling: {len(kept)} of {len(rec['objects'])} object(s) replaced ({', '.join(kept) or 'none'}), ${rec['usd']:.2f}")
         except Exception as e:  # noqa: BLE001
@@ -89,55 +140,6 @@ class ObjectModellingStage(PipelineStage):
         p = np.radians(float(scene.capture_pitch_deg or 0.0))
         R = R @ np.array([[1, 0, 0], [0, np.cos(p), -np.sin(p)], [0, np.sin(p), np.cos(p)]])
         return (None if i is None else (R, t, i.fx, i.fy, i.px, i.py, i.width, i.height)), t
-
-    def _apply(self, context, scene, rec) -> None:
-        from pipeline.object_modelling import glb
-        files = {k: f for o in rec["objects"] if o["kept"] for k, f in (o.get("files") or {}).items()}
-        if not files:
-            return
-        fit = (scene.lighting.fit if scene.lighting is not None else None)
-        n = {k: sum(1 for o in scene.objects if o.mesh == k) for k in files}
-        shapes = {}
-        for key in files:
-            old = context.input_mesh(key)
-            new = glb.single(self.output / "native" / f"{key}.glb")
-            if old is not None and old.skin_bone_heights:           # the plant's sway rig, at the same shares of its height
-                lo, hi = float(new.mesh.bounds[0][1]), float(new.mesh.bounds[1][1])
-                new.skin_bone_heights = [lo + (hi - lo) * i / 3 for i in range(len(old.skin_bone_heights))]
-                new.skin_bone_names = list(old.skin_bone_names)
-            context.add_mesh(key, new)
-            if fit is not None:                                     # a gain fitted to the old model's colours is not the new one's
-                fit["object_gains"] = dict(fit.get("object_gains") or {}, **{key: [float(fit.get("object_gain") or 1.0)] * 3})
-        objects = []
-        for o in scene.objects:
-            if o.mesh not in files:
-                objects.append(o)
-                continue
-            f = self.output / "collision" / f"{o.mesh}.glb"
-            if o.physics_mesh and o.physics_mesh not in shapes and f.is_file():
-                shapes[o.physics_mesh] = glb.single(f, 64)
-            if o.lods and n[o.mesh] * files[o.mesh]["triangles"] <= 600000:
-                o.lods = []                                         # the far picture is of the old model
-            if files[o.mesh].get("move"):                           # a hull made longer or shorter: its near end stays, its course goes with it
-                x, _, z = files[o.mesh]["move"]
-                o.position = dict(o.position, x=o.position["x"] - x, z=o.position["z"] + z)
-                if (o.motion or {}).get("path"):
-                    o.motion = dict(o.motion, path=[[round(p[0] - x, 2), round(p[1] + z, 2)] for p in o.motion["path"]])
-            run = next((rec["runs"][r["id"]] for r in rec["objects"] if r["id"] in (rec.get("runs") or {}) and o.mesh in r["keys"]), None)
-            if run is None:
-                objects.append(o)
-                continue
-            for p in run:
-                q = copy.deepcopy(o)
-                q.id = uuid.uuid4()
-                q.position = dict(zip("xyz", map(float, p["position"])))
-                q.rotation = {"x": 0.0, "y": float(p["yaw_deg"]), "z": 0.0}
-                q.scale = {"x": float(p["scale_x"]), "y": 1.0, "z": 1.0}
-                objects.append(q)
-        for k, m in shapes.items():
-            context.add_mesh(k, m)
-        scene.objects = objects
-        context.add_scene(ContextKey.SCENE, scene)
 
     def has_expected_output(self, context: PipelineContext) -> bool:
         return self.output is not None and (self.output / "record.json").is_file()

@@ -71,20 +71,28 @@ def crop(photo: Image.Image, box, margin: float = 0.15) -> Optional[Image.Image]
                        int(min(x1 + margin * w, 1) * photo.width), int(min(y1 + margin * h, 1) * photo.height)))
 
 
-def spec_for(c: Candidate, b: dict, photo: Image.Image, work: Path, sun, variants_max: int) -> dict:
-    """The modeller's spec (modeller.py) for a candidate and its brief."""
-    c_img = crop(photo, b.get("photo_box"))
+def spec_for(c: Candidate, b: dict, photo: Image.Image, work: Path, sun, variants_max: int, hint: Optional[dict] = None, style: str = "") -> dict:
+    """The modeller's spec (modeller.py) for a candidate and its brief. hint: what the caller knows of it
+    ({"text", "photo_box", "fixed_size", "frame"}); style: the brief every model of the scene shares."""
+    hint = hint or {}
+    c_img = crop(photo, hint.get("photo_box") or b.get("photo_box"))
     (c_img or photo).save(work / "photo.png")
-    size = briefs.corrected(c.size_m, b.get("size_m"), c.floats)
+    size = list(c.size_m) if hint.get("fixed_size") else briefs.corrected(c.size_m, b.get("size_m"), c.floats)
     n = min(len(c.keys), variants_max)
     frame = c.axes
-    if c.kind == "object" and not c.plant and not c.floats:
+    if hint.get("frame"):
+        frame = hint["frame"]
+    elif c.kind == "object" and not c.plant and not c.floats:
         frame += " Keep it facing the way the present model faces."
     spec = {"id": c.id, "class": b.get("what") or c.cls, "photo": str(work / "photo.png"), "in_photo": c_img is not None, "size_m": size,
             "tolerance": 0.15 if c.plant else 0.1, "frame": frame, "triangles": c.triangles, "require": [],
             "facts": f"{b.get('facts') or ''}\nIt stands {c.copies} time(s) in the scene; the nearest is {c.nearest_m:.0f} m from the viewer, where it is about {c.px:.0f} pixels "
                      f"across in a 1080-line view. Parts to name: {', '.join(b.get('parts') or []) or 'as you see fit'}. The scene has no people.",
             "camera": view_from(c.eye, size), "ground": 0.0 if c.eye[2] > 0.2 else None, "ground_color": WATER if c.floats else GROUND, "sun": sun}
+    if hint.get("text"):
+        spec["facts"] = f"{hint['text']}\n{spec['facts']}"
+    if style:
+        spec["facts"] += f"\nEvery model of this scene shares one style, whoever makes it: {style}"
     if c.plant:
         spec["facts"] += (" Leaves are cut-out cards carrying whole leafy twigs (kit.image with alpha, cutout=True, foliage=True) in many layers, dark inside and lighter at the sunny top, "
                           "normals facing out from the crown, on real limbs. Dense: from the viewer's place only a few small gaps show sky, and the outline is uneven, of several masses at "
@@ -145,16 +153,26 @@ def leaf_scale(old_path, new_path, gain) -> float:
     return float(np.clip((a * gain) @ glb.LUMA / max(b @ glb.LUMA, 1e-6), 0.3, 1.5))
 
 
+def stamp_of(hint: Optional[dict], style: str, spec: dict, model: str, builds: int, effort: str) -> str:
+    """What a finished model answers to: while it stays the same, the model is used again and nothing is paid. A part
+    whose size the caller fixed answers to the caller's words alone: how many copies stand where is not its business."""
+    told = [hint, style] if (hint or {}).get("fixed_size") else [{f: v for f, v in spec.items() if f not in ("photo", "current")}, model, builds, effort]
+    return hashlib.sha1(json.dumps(told, sort_keys=True).encode()).hexdigest()
+
+
 def model_scene(scene: dict, mesh_for: Callable, photo: Image.Image, cam, eye, out: Path, budget: Budget, place: str = "", max_objects: int = 12,
                 per_object_usd: float = 2.0, far_usd: float = 0.7, builds: int = 8, effort: str = "high", jobs: int = 4, variants_max: int = 4,
-                only=None, rework=None, plan_only: bool = False, log=print, progress=lambda f: None, **rules) -> dict:
-    """Runs everything and returns the record; what was kept is in out/native. The scene is not changed."""
+                only=None, rework=None, plan_only: bool = False, hints: Optional[dict] = None, style: str = "", log=print, progress=lambda f: None, **rules) -> dict:
+    """Runs everything and returns the record; what was kept is in out/native. The scene is not changed.
+    hints ({id: see spec_for}) and style: what a caller knows beyond the geometry (pipeline/scene_continuity)."""
     out = Path(out)
     cands, left = find(scene, mesh_for, eye, cam, log)
     if only:
         left += [dict(key=k.key, why="not asked for") for c in cands if c.id not in only for k in c.keys]
         cands = [c for c in cands if c.id in only]
     take, rest = choose(cands, 0.9 * (budget.cap - (0 if plan_only else budget.spent())), max_objects, **rules)
+    for c in take:
+        c.model = ((hints or {}).get(c.id) or {}).get("model") or c.model
     rec = {"version": 1, "objects": [], "not_chosen": rest, "left_alone": left, "usd": 0.0}
     for c in take:
         log(f"object modelling: {c.id} ({c.cls}, {c.copies} cop{'y' if c.copies == 1 else 'ies'}, {'x'.join(f'{v:.3g}' for v in c.size_m)} m, "
@@ -189,8 +207,10 @@ def model_scene(scene: dict, mesh_for: Callable, photo: Image.Image, cam, eye, o
         (out / "work" / i / "spec.sha1").unlink(missing_ok=True)
         if told_file.is_file():
             told_file.write_text(json.dumps({k: v for k, v in json.loads(told_file.read_text()).items() if k != i}, indent=1, ensure_ascii=False))
+    for c in take:
+        c.photo_box = ((hints or {}).get(c.id) or {}).get("photo_box") or c.photo_box
     crops = {c.id: im for c in take if c.photo_box and (im := crop(photo, c.photo_box, 0.25))}
-    told = briefs.describe(take, photo, pictures, crops, place, budget, told_file, log=log)
+    told = briefs.describe(take, photo, pictures, crops, place, budget, told_file, log=log, hints=hints)
     done = [0]
 
     def one(c: Candidate, row: dict):
@@ -203,16 +223,19 @@ def model_scene(scene: dict, mesh_for: Callable, photo: Image.Image, cam, eye, o
             k = c.keys[0]
             pose = k.poses[0] @ k.frame if c.kind == "object" else k.poses[0]
             d = np.linalg.inv(pose[:3, :3] / np.linalg.norm(pose[:3, :3], axis=0)) @ (sun_server * [-1, 1, 1])
-            spec = spec_for(c, b, photo, work, [round(float(d[0]), 3), round(float(-d[2]), 3), round(float(max(d[1], 0.15)), 3)], variants_max)
+            spec = spec_for(c, b, photo, work, [round(float(d[0]), 3), round(float(-d[2]), 3), round(float(max(d[1], 0.15)), 3)], variants_max, (hints or {}).get(c.id), style)
             spec["current"] = str(work / "now.png")
             row["spec"] = {f: spec[f] for f in ("class", "facts", "size_m", "in_photo", "triangles", "camera")} | {"seeds": spec.get("seeds", 1)}
-            stamp = hashlib.sha1(json.dumps([{f: v for f, v in spec.items() if f not in ("photo", "current")}, c.model, builds, effort], sort_keys=True).encode()).hexdigest()
+            stamp = stamp_of((hints or {}).get(c.id), style, spec, c.model, builds, effort)
             mark = work / "spec.sha1"
             if mark.is_file() and mark.read_text() == stamp and (work / "object.json").is_file() and (work / "model.glb").is_file():
                 got = json.loads((work / "object.json").read_text())
             else:
                 near = c.model.startswith("claude-opus")
+                earlier = (work / "object.json").read_text() if (work / "object.json").is_file() and (work / "model.glb").is_file() else None
                 got = Modeller(c.model, budget, per_object_usd if near else far_usd, builds, min_builds=min(5, builds), effort=effort, log=log).run(spec, work)
+                if not got.get("best_build") and earlier:              # the model of an earlier run is still there
+                    (work / "object.json").write_text(earlier)
                 if got.get("best_build"):
                     if spec.get("seeds", 1) > 1:
                         variants(work, spec["seeds"])
@@ -237,6 +260,11 @@ def model_scene(scene: dict, mesh_for: Callable, photo: Image.Image, cam, eye, o
                 row["verdict"] = dict(gate.compare(spec, {"new": new, "old": old}, budget), spec=stamp)
                 known.write_text(json.dumps(row["verdict"], indent=1))
             row["kept"], row["why"] = gate.better(row["verdict"])
+            like = row["verdict"].get("likeness") or {}
+            if not row["kept"] and ((hints or {}).get(c.id) or {}).get("stand_in") and like:
+                # the present model is a stand-in of another kind: being the right thing counts as much as looking real
+                new, old = (0.5 * (row["verdict"]["realism"][w] + like[w]) for w in ("new", "old"))
+                row["kept"], row["why"] = new >= old + 0.5, f"{row['why']}; with likeness {new:.2f} against {old:.2f}"
             if row["kept"]:
                 row["files"] = fitted(c, spec, work, out, row["leaf_scale"], np.asarray(eye, float) * [-1, 1, 1])
         except Exception as e:  # noqa: BLE001 -- the old model stands

@@ -549,11 +549,13 @@ def main() -> int:
 
     # A model the Object Modelling stage made is carried as it was made (several materials, normal
     # and roughness maps) in place of the one-texture copy render-scene draws; same frame, same gain.
-    made = [k for k in models if (run_dir / "Object Modelling" / "native" / f"{k}.glb").is_file() and context.wrote("Object Modelling", k)]
+    made = {}
+    for stage, folder in (("Object Modelling", run_dir / "Object Modelling" / "native"), ("Scene Continuity", run_dir / "Scene Continuity" / "models" / "native")):
+        made.update({k: folder / f"{k}.glb" for k in models if (folder / f"{k}.glb").is_file() and context.wrote(stage, k)})
     if made:
         from pipeline.object_modelling.glb import bundled
-        for key in made:
-            bundled(run_dir / "Object Modelling" / "native" / f"{key}.glb", out / models[key], ns.object_gains.get(key) or ns.object_gain)
+        for key, src in made.items():
+            bundled(src, out / models[key], ns.object_gains.get(key) or ns.object_gain, ns.object_gain)
         log(f"object modelling: {len(made)} model(s) as modelled")
 
     # The terrain, and its overlays sharing its vertices: render-scene draws each overlay on
