@@ -166,7 +166,7 @@ class _Run:
             self.warn("no _stage_order.json; using directory names")
         from pipeline.pipeline_context import PipelineContext  # noqa: WPS433 (server on sys.path)
         self.context = PipelineContext()
-        self.context.load(self.run_dir, self.enabled_names, self.all_names)
+        self.context.load(self.run_dir, self.enabled_names, self.all_names, by_hand=True)
 
     def warn(self, text: str) -> None:
         if text not in self.warnings:

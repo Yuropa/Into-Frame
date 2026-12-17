@@ -718,7 +718,7 @@ def load_context(run_dir: Path, config_path: Path):
     names = [e["name"] for e in entries]
     enabled = [e["name"] for e in entries if e.get("enabled", True)]
     context = PipelineContext()
-    context.load(run_dir, enabled, names)
+    context.load(run_dir, enabled, names, by_hand=True)
     for name in enabled:
         context.push_stage(name)
         context.pop_stage()

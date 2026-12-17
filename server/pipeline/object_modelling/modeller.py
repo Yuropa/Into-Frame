@@ -16,6 +16,7 @@ The spec (a dict) says what the pipeline already knows; nothing here knows any s
     camera               {"from", "to", "fov_deg"}: where the photograph was taken from, in the object's frame
     views                optional further cameras; default three round the object
     sun, ground, ground_color    for the renders
+    current              optional path of a picture of the model it replaces, from the first default view
 
 The agent only ever sees renders of the exported file. Each call's most expensive outcome
 is reserved from the Budget before it is made.
@@ -91,7 +92,11 @@ def brief(spec: dict) -> str:
     if spec.get("require"):
         L.append("Required parts (object names start with): " + ", ".join(spec["require"]))
     if int(spec.get("seeds", 1)) > 1:
-        L.append("The global SEED (0, 1, 2 ..) must give a different individual of the same kind each time, same size; the renders show SEED 0 and, small, SEED 1.")
+        L.append("The global SEED (0, 1, 2 ..) must give a different individual of the same kind each time, same size "
+                 f"({spec['seeds_note'] if spec.get('seeds_note') else 'another shape'}); the renders show SEED 0 and, small, SEED 1.")
+    L.append("Colours are lit by a bright sky and sun in the scene, so give real reflectances, not what looks striking: white paint about sRGB 215, black paint or "
+             "iron 45 to 60, weathered stone 150, bark 90 to 120, sunlit leaves about (85, 105, 55); strong colours are dulled by sun and use. Vary them over the surface. "
+             "From the photograph's camera it must first of all match the photograph: the same decks, steps, openings and masses in the same places.")
     f = spec.get("facts")
     if f:
         L.append("What the scene's data says:\n" + (f if isinstance(f, str) else json.dumps(f, indent=1)))
@@ -105,8 +110,8 @@ def brief(spec: dict) -> str:
 
 def default_views(size) -> list[dict]:
     x, y, z = size
-    r = 0.5 * math.sqrt(x * x + y * y + z * z)
-    d = r / math.sin(math.radians(17.5 * 0.75)) * 0.72      # the tiles are 4:3 and the angle is across
+    w, t = 0.5 * math.hypot(x, y), math.tan(math.radians(17.5))
+    d = 1.06 * max(w / t, 0.5 * z / (0.75 * t)) + 0.6 * w    # all of it in: the tiles are 4:3 and the angle is across
     c = [0, 0, z / 2]
 
     def at(az, el):
@@ -247,7 +252,9 @@ class Modeller:
         if not key:
             raise RuntimeError("no Anthropic key: the login keyring is locked or has no entry (`keyring get anthropic 3dcodeverse`)")
         client = anthropic.Anthropic(api_key=key, timeout=900, max_retries=2)
-        messages = [{"role": "user", "content": [_jpeg(photo, 1200), {"type": "text", "text": brief(spec) + "\n\nStart with build."}]}]
+        now = [{"type": "text", "text": "The model it replaces, seen from the -y side, a little to +x and above. It is a poor one: take from it only which way the thing faces."},
+               _jpeg(Image.open(spec["current"]), 500)] if spec.get("current") else []
+        messages = [{"role": "user", "content": [_jpeg(photo, 1200), {"type": "text", "text": brief(spec)}, *now, {"type": "text", "text": "Start with build."}]}]
         code, n, good, done, stop, spent, broken, t0 = "", 0, {}, None, "", 0.0, 0, time.time()
         system = SYSTEM + kit_help()
         ctx = 6000.0                                 # tokens of input so far, for the reservation

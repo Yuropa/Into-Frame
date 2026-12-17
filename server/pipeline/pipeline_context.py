@@ -6,6 +6,7 @@ import numpy as np
 from util.json_utils import write_json, parse_json
 
 _STAGE_ORDER_FILE = "_stage_order.json"
+BY_HAND_FILE = "_by_hand"      # in a stage folder: see PipelineContext.load
 
 _log = logging.getLogger("pipeline")
 from scene.mesh import Mesh
@@ -711,7 +712,15 @@ class PipelineContext():
                 break
         self._stage_order.insert(insert_pos, name)
 
-    def load(self, path: Path, stage_order: list[str], full_stage_order: Optional[list[str]] = None):
+    def wrote(self, stage: str, name: ContextKeyName) -> bool:
+        """True when the value `name` resolves to now is the one `stage` wrote."""
+        v = self._stage_state.get(stage, {}).get(name)
+        return v is not None and self._value(name) is v
+
+    def load(self, path: Path, stage_order: list[str], full_stage_order: Optional[list[str]] = None, by_hand: bool = False):
+        """`by_hand`: a stage the config has off but that was run on this scene on purpose (its folder
+        holds BY_HAND_FILE, written by the script that ran it) counts as on. For what only reads a built
+        scene; the pipeline itself leaves it off, its own stages would be shadowed by old results."""
         self.loaded_from = Path(path)
         if not path.exists():
             return
@@ -765,7 +774,7 @@ class PipelineContext():
                     self._stage_state[stage_name] = {}
                 if stage_name not in self._stage_order:
                     self._insert_in_declared_order(stage_name, full_stage_order)
-                if stage_name not in enabled:
+                if stage_name not in enabled and not (by_hand and (stage_path / BY_HAND_FILE).is_file()):
                     self._disabled_stages.add(stage_name)
                 self._load_directory(stage_path, self._stage_state[stage_name])
         if self._disabled_stages:

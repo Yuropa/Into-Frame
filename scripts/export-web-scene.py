@@ -547,6 +547,15 @@ def main() -> int:
                           env.material(desc), name), name, pose,
                  {"role": role, "unlit": bool(desc["unlit"]), **_light_extras(prim)})
 
+    # A model the Object Modelling stage made is carried as it was made (several materials, normal
+    # and roughness maps) in place of the one-texture copy render-scene draws; same frame, same gain.
+    made = [k for k in models if (run_dir / "Object Modelling" / "native" / f"{k}.glb").is_file() and context.wrote("Object Modelling", k)]
+    if made:
+        from pipeline.object_modelling.glb import bundled
+        for key in made:
+            bundled(run_dir / "Object Modelling" / "native" / f"{key}.glb", out / models[key], ns.object_gains.get(key) or ns.object_gain)
+        log(f"object modelling: {len(made)} model(s) as modelled")
+
     # The terrain, and its overlays sharing its vertices: render-scene draws each overlay on
     # the terrain's own vertices pulled a hair toward the camera (x0.998, x0.999), indexed
     # as the terrain mesh is; the base it bakes is expanded a face at a time. The base is

@@ -72,7 +72,7 @@ def load_context(run_dir: Path, config_path: Path):
     names = [e["name"] for e in entries]
     enabled = [e["name"] for e in entries if e.get("enabled", True)]
     context = PipelineContext()
-    context.load(run_dir, enabled, names)
+    context.load(run_dir, enabled, names, by_hand=True)
     for name in enabled:
         context.push_stage(name)
         context.pop_stage()
@@ -1395,16 +1395,18 @@ class SceneBuilder:
         fill = a32.copy()
         todo = foam > 0
         shifts = (90, -90, 180, -180, 270, -270, 360, -360, 450, -450)
-        ncomp, comp = cv2.connectedComponents(foam, connectivity=8)
+        ncomp, comp, box, _ = cv2.connectedComponentsWithStats(foam, connectivity=8)
         for k in range(1, ncomp):
-            m = comp == k
-            order = sorted(shifts, key=lambda sh: (np.roll(foam, -sh, axis=1)[m] > 0).mean())
+            x, y, w, h = box[k, :4]
+            my, mx = np.nonzero(comp[y:y + h, x:x + w] == k)
+            my, mx = my + y, mx + x
+            order = sorted(shifts, key=lambda sh: (foam[my, (mx + sh) % W] > 0).mean())
             for shift in order:
-                take = m & todo & (np.roll(foam, -shift, axis=1) == 0)
-                if take.any():
-                    fill[take] = np.roll(a32, -shift, axis=1)[take]
-                    todo &= ~take
-                if not (m & todo).any():
+                sx = (mx + shift) % W
+                take = todo[my, mx] & (foam[my, sx] == 0)
+                fill[my[take], mx[take]] = a32[my[take], sx[take]]
+                todo[my[take], mx[take]] = False
+                if not todo[my, mx].any():
                     break
         if todo.any():
             fill = np.where(todo[..., None], cv2.inpaint(np.ascontiguousarray(arr), todo.astype(np.uint8), 9, cv2.INPAINT_TELEA), fill)

@@ -218,7 +218,10 @@ water.glsl's broad shapes (bias 3 and over) stay the 4096 map's, so the two agre
 Each placed model once, in its own local frame (already mirrored), one mesh. Cards and plants
 cut out by alpha use `alphaMode: MASK` (cutoff 0.02, see env.glb), double-sided; their normals are bent
 (already in the file). Materials may carry `KHR_materials_unlit`. `baseColorFactor` carries the
-exposure fit's per-model colour gain.
+exposure fit's per-model colour gain. A model the Object Modelling stage made has several primitives,
+one a material, some with normal and metallic-roughness maps and an alpha cutoff of their own, and how much of the sky
+each vertex sees past the rest of the model as COLOR_0 (linear, multiplied into the colour); its one
+node carries no transform, as everywhere here.
 
 ## instances.json
 

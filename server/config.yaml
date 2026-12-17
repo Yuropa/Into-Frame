@@ -2947,6 +2947,29 @@ stages:
     director_model: anthropic:claude-sonnet-5-5
     director_max_usd: 0.3
 
+  - name: Object Modelling
+    stage: ObjectModellingStage
+    enabled: false
+    # The objects that fill most of the view, modelled again by an agent that writes a Blender
+    # program, looks at its renders beside the photograph and reworks it (pipeline/object_modelling/).
+    # Chosen from the scene alone: size on screen, nearness, copies; photographs of things, surfaces
+    # (ground, fronts) and people are left alone. Each result is measured, then compared blind with the
+    # model it would replace, which stays unless the new one wins. Keys, places, sizes, facing, sway and
+    # collision are kept. Off by default because it costs money: about $1-1.5 for a close object, $0.3-0.5
+    # for a far one. scripts/model-scene-objects.py runs it on a built scene.
+    max_usd: 10.0            # the most this stage may ever spend on a run (Object Modelling/spend.jsonl)
+    max_objects: 12
+    near_model: claude-opus-5-5      # what is seen close up, and every plant and railing
+    far_model: claude-sonnet-5-5     # the rest
+    close_px: 350            # close up: this many pixels at its nearest, in a 1080-line view of 60 degrees
+    min_px: 12               # smaller than this is not modelled
+    per_object_usd: 2.0      # for one object by near_model
+    far_object_usd: 0.7      # and by far_model
+    max_builds: 8            # programs built and looked at, per object
+    max_variants: 4          # individuals one program gives, shared out over a kind's model keys
+    scene_triangles: 400000  # for all copies of one object together
+    plan_only: false         # true: say what would be modelled, spend nothing
+
   - name: Scene Graph
     stage: SceneGraphStage
     # The run's whole representation as one self-contained page (Scene Graph/scene_graph.html:

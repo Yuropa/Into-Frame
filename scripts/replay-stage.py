@@ -99,7 +99,7 @@ def main() -> int:
 
     enabled = [e["name"] for e in entries if e.get("enabled", True)]
     context = PipelineContext()
-    context.load(run_dir, enabled, names)
+    context.load(run_dir, enabled, names, by_hand=True)
     if args.stage not in enabled:
         logging.getLogger().warning("%s is disabled in config.yaml; replaying it anyway", args.stage)
 
