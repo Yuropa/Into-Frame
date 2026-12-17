@@ -62,7 +62,7 @@ public class WindGrid : MonoBehaviour
     static readonly int IdWindTex = Shader.PropertyToID("_IF_WindTex"), IdSwayTex = Shader.PropertyToID("_IF_SwayTex"),
         IdWindRect = Shader.PropertyToID("_IF_WindRect"), IdPhysSway = Shader.PropertyToID("_IF_PhysSway"),
         IdCrownA = Shader.PropertyToID("_IF_SliceCrown"), IdCrownB = Shader.PropertyToID("_IF_SliceCrownB"),
-        IdWindTexel = Shader.PropertyToID("_IF_WindTexel");
+        IdLiveWind = Shader.PropertyToID("_IF_LiveWind"), IdWindTexel = Shader.PropertyToID("_IF_WindTexel");
 
     [Tooltip("Multiplies how far the boughs (the crown level) swing. 1 is the physical estimate, which is subtle below 5 m/s.")]
     [Range(0f, 8f)] public float crownGain = 1f;
@@ -206,6 +206,8 @@ public class WindGrid : MonoBehaviour
         if (_root == null) return;
         bool on = simulate && Ready;
         Shader.SetGlobalVector(IdWindRect, new Vector4(_origin.x, _origin.y, 1f / _sizeM, on ? 1f : 0f));
+        Vector2 blowing = Direction();
+        Shader.SetGlobalVector(IdLiveWind, new Vector4(blowing.x, blowing.y, BaseSpeed, 1f));
         // z: the number of slices, which is also the layer offset of a slice's crown; w: the crown's gain
         Shader.SetGlobalVector(IdPhysSway, new Vector4(swayGain * _jsonGain, Mathf.Max(BaseSpeed, 0.1f), _sliceCount, crownGain * _jsonGain));
         Shader.SetGlobalFloat(IdWindTexel, 1f / Mathf.Max(_n, 1));
@@ -375,6 +377,7 @@ public class WindGrid : MonoBehaviour
         {
             Active = null;
             Shader.SetGlobalVector(IdWindRect, Vector4.zero);
+            Shader.SetGlobalVector(IdLiveWind, Vector4.zero);
         }
         foreach (var rt in new[] { _velA, _velB, _pressA, _pressB, _div, _swayA, _swayB })
             if (rt != null) { rt.Release(); Destroy(rt); }

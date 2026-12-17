@@ -10,6 +10,7 @@ TEXTURE2D(_IF_WindTex);        SAMPLER(sampler_IF_WindTex);     // xy: wind at 1
 TEXTURE2D_ARRAY(_IF_SwayTex);  SAMPLER(sampler_IF_SwayTex);     // xy lean (rad, GL x, z). Layer s: the trunk mode of
                                                                 // slice s; layer slices + s: its crown (the boughs)
 TEXTURE2D(_IF_WaterTex);       SAMPLER(sampler_IF_WaterTex);    // r: surface over rest (m), g: depth, a: wet
+float4 _IF_LiveWind;           // the wind as it blows now: direction (GL x, z), speed m/s, on
 float4 _IF_WindRect;           // x0, z0 (GL), 1 / size, on
 float4 _IF_WaterRect;          // x0, z0 (GL), 1 / size, on
 float4 _IF_PhysSway;           // lean gain, base wind speed (m/s), slices, crown gain
@@ -147,6 +148,17 @@ float3 IF_SwayField(float3 worldPos, float3 originWS, float3 localPos, float4 sw
     w.xz += off + touched;
     w.y += bob - drop - sink - 0.5 * dot(trunk, trunk) / max(h, 0.1);
     return IF_FromGL(w);
+}
+
+// The wind that raises the water's small waves at a GL point: the user's wind, as hard as the
+// field blows just there (a gust is seen crossing the water); the bundle's own without a field.
+float4 IF_WaterWind(float2 p)
+{
+    if (_IF_LiveWind.w < 0.5) return _IF_Wind;
+    float speed = _IF_LiveWind.z;
+    float2 uv = (p - _IF_WindRect.xy) * _IF_WindRect.z;
+    if (_IF_WindRect.w > 0.5 && all(uv >= 0.0) && all(uv <= 1.0)) speed = SAMPLE_TEXTURE2D_LOD(_IF_WindTex, sampler_IF_WindTex, uv, 0).z;
+    return float4(_IF_LiveWind.xy, speed, _IF_Wind.w);
 }
 
 // The simulated water surface over a world point: metres over the rest level (0 off the grid).

@@ -112,7 +112,7 @@ Shader "IntoFrame/Bundle/Water"
                 w.swell = i.shoreSwell.yz;
                 w.sea = _IsSea;
                 w.t = _IF_Time;
-                w.wind = _IF_Wind;
+                w.wind = IF_WaterWind(w.wpos.xz);
                 w.surf = _IF_Surf.xy;
                 w.boatA = _IF_BoatA;
                 w.boatB = _IF_BoatB;

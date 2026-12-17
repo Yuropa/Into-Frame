@@ -93,7 +93,7 @@ float2 wa_current(float2 p, float2 vel, float t) {
 // The slope of the wind's waves at p: six trains about the wind, 0.35 to 3 m long.
 float2 wa_wind(float2 p, float2 vel, float2 wdir, float wspeed, float t) {
     float2 s = ((float2)(0.0));
-    float steep = 0.035 + 0.06 * clamp(wspeed / 6.0, 0.0, 1.0);
+    float steep = 0.035 + 0.06 * clamp(wspeed / 6.0, 0.0, 1.0) + 0.09 * clamp((wspeed - 6.0) / 22.0, 0.0, 1.0);
     for (int i = 0; i < 6; i++) {
         float fi = float(i);
         float ang = (wa_hash(float2(fi, 3.7)) - 0.5) * 1.6;
@@ -166,7 +166,7 @@ float3 water_colour(float2 uv, float3 wpos, float3 campos, float2 vel, float sho
     // still water (a lake) the wind's ripples are all there is.
     float river = sea > 0.5 ? 0.0 : smoothstep(0.05, 0.3, speed);
     float2 slope = sea > 0.5 ? wa_current(p, vel, t) * 0.6 + wa_wind(p, vel, wind.xy, wind.z, t)
-                           : wa_current(p, vel, t) * lerp(0.3, 1.5, river) + wa_wind(p, vel, wind.xy, wind.z, t) * lerp(1.0, 0.4, river);
+                           : wa_current(p, vel, t) * lerp(0.3, 1.5, river) + wa_wind(p, vel, wind.xy, wind.z, t) * lerp(1.0, lerp(0.4, 1.0, smoothstep(6.0, 16.0, wind.z)), river);
     float foam = 0.0;
     float hp_keep = sea > 0.5 ? 0.7 : 1.0;          // the photograph's fine ripples
     float retime = 1.0;
@@ -199,6 +199,16 @@ float3 water_colour(float2 uv, float3 wpos, float3 campos, float2 vel, float sho
         retime = 1.0 + 0.35 * pf * zone * (crest - 0.35);
     }
     wa_wakes(p, t, boatA, boatB, slope, foam);
+    // Whitecaps, from about 7 m/s: short crests across the wind, broken into flecks, a few in
+    // a hundred of the surface in a gale (these are sheltered waters, not the open sea).
+    if (wind.z > 7.0) {
+        float2 q = p - wind.xy * t * 1.5;
+        float along = dot(q, wind.xy), across = dot(q, float2(-wind.y, wind.x));
+        float crest = wa_noise(float2(along * 1.9, across * 0.7)) * 0.65 + wa_noise(float2(along * 0.23, across * 0.17) + 5.0 + t * 0.1) * 0.35;
+        float fleck = wa_noise(float2(along * 9.0, across * 6.0)) * 0.6 + wa_noise(p * 21.0 + t) * 0.4;
+        float need = lerp(0.92, 0.74, clamp((wind.z - 7.0) / 21.0, 0.0, 1.0));
+        foam = max(foam, 0.85 * smoothstep(need, need + 0.12, crest) * smoothstep(0.35, 0.65, fleck));
+    }
 #ifdef WA_RIPPLE
     // A host with a simulated surface (Unity's WaterRipples): its slope (x, z) and broken water.
     float3 ripple = WA_RIPPLE(p);
