@@ -185,7 +185,8 @@ public class BundlePhysics : MonoBehaviour
         string body = BundleJson.S(b, "body", "static");
         if (body == "dynamic") return true;
         float mass = BundleJson.F(b, "massKg", float.PositiveInfinity);
-        return dynamicBelowKg > 0f && body == "static" && mass <= dynamicBelowKg;
+        // a sheet (a bridge's walk, a facade) has no volume and so a mass of 0: unknown, not light
+        return dynamicBelowKg > 0f && body == "static" && mass > 0f && mass <= dynamicBelowKg;
     }
 
     PhysicsMaterial MaterialFor(string key)
@@ -202,6 +203,10 @@ public class BundlePhysics : MonoBehaviour
         _materials[key] = pm;
         return pm;
     }
+
+    /// <summary>True for a collider AddStaticColliders made (not the terrain's own).</summary>
+    public static bool IsPlacedCollider(Collider c) =>
+        c != null && c.transform.parent != null && c.transform.parent.name == "colliders";
 
     /// <summary>One instance of a model that WantsObjects: a collider, a Rigidbody with the
     /// bundle's mass, the wind's drag and buoyancy. It starts asleep, resting where it was placed.</summary>
@@ -235,6 +240,7 @@ public class BundlePhysics : MonoBehaviour
         rb.mass = Mathf.Clamp(BundleJson.F(b, "massKg", 20f), 0.05f, 1e5f);
         rb.collisionDetectionMode = CollisionDetectionMode.Continuous;
         rb.interpolation = RigidbodyInterpolation.Interpolate;
+        rb.maxDepenetrationVelocity = 1f;      // placed a little into the ground: ease out, do not jump
         rb.Sleep();
         go.AddComponent<IFWindForce>();
         if (Water != null) go.AddComponent<IFBuoyancy>();
@@ -242,7 +248,7 @@ public class BundlePhysics : MonoBehaviour
     }
 
     /// <summary>Fixed colliders for a static or rooted model's instances near the capture point.</summary>
-    public void AddStaticColliders(string key, Bounds localBounds, Matrix4x4[] world, Vector3 centre)
+    public void AddStaticColliders(string key, Bounds localBounds, List<Mesh> meshes, Matrix4x4[] world, Vector3 centre)
     {
         if (!staticColliders || ColliderCount >= maxStaticColliders) return;
         string body = BodyKind(key);
@@ -250,6 +256,10 @@ public class BundlePhysics : MonoBehaviour
         string shape = BundleJson.S(BundleJson.Obj(_bodies, key), "collider", "box");
         if (shape == "none") return;
         Vector3 size = localBounds.size;
+        // A model that is a whole street's paving, kerbs or railings is hollow: one box round it
+        // would be solid where people stand, and throw out whatever starts inside it. Those (and
+        // whatever the bundle calls "mesh") collide by their own triangles.
+        bool byMesh = shape == "mesh" || (shape == "box" && body != "rooted" && size.x > 4f && size.z > 4f);
         foreach (var m in world)
         {
             if (ColliderCount >= maxStaticColliders) break;
@@ -257,7 +267,7 @@ public class BundlePhysics : MonoBehaviour
             Vector3 scl = m.lossyScale;
             float reach = 0.5f * Mathf.Max(size.x * Mathf.Abs(scl.x), size.z * Mathf.Abs(scl.z));
             if (new Vector2(pos.x - centre.x, pos.z - centre.z).magnitude - reach > colliderRadiusM) continue;
-            if (size.y * Mathf.Abs(scl.y) < 0.3f) continue;                    // paving and the like: the terrain's collider is the ground
+            if (!byMesh && size.y * Mathf.Abs(scl.y) < 0.3f) continue;                    // paving and the like: the terrain's collider is the ground
             if (_colliders == null)
             {
                 _colliders = new GameObject("colliders").transform;
@@ -275,6 +285,16 @@ public class BundlePhysics : MonoBehaviour
                 cap.radius = Mathf.Max(0.04f * size.y, 0.02f * Mathf.Max(size.x, size.z));   // a trunk, not the crown
                 cap.center = new Vector3(localBounds.center.x, localBounds.center.y, localBounds.center.z);
                 cap.sharedMaterial = MaterialFor(key);
+            }
+            else if (byMesh)
+            {
+                foreach (var mesh in meshes)
+                {
+                    if (mesh == null || mesh.vertexCount < 3) continue;
+                    var mc = go.AddComponent<MeshCollider>();
+                    mc.sharedMesh = mesh;                    // not convex: it never moves
+                    mc.sharedMaterial = MaterialFor(key);
+                }
             }
             else
             {

@@ -31,7 +31,9 @@ public class IFBuoyancy : MonoBehaviour
         var water = WaterGrid.Active;
         if (water == null || _rb == null || _col == null || _rb.IsSleeping()) return;
         Bounds b = _col.bounds;
-        float quarter = 0.25f * b.size.x * b.size.z;
+        // a ball fills 52% of its bounds (a stone must sink), and the water cannot turn it
+        bool ball = _col is SphereCollider;
+        float quarter = 0.25f * b.size.x * b.size.z * (ball ? Mathf.PI / 6f : 1f);
         bool wet = false;
         for (int i = 0; i < 4; i++)
         {
@@ -39,7 +41,7 @@ public class IFBuoyancy : MonoBehaviour
                                 b.center.z + ((i & 2) == 0 ? -0.5f : 0.5f) * b.size.z);
             if (!water.TrySampleSurface(p, out float surfaceY) || surfaceY <= p.y) continue;
             float depth = Mathf.Min(surfaceY - p.y, b.size.y);
-            _rb.AddForceAtPosition(Vector3.up * (WaterGrid.RhoW * WaterGrid.G * quarter * depth), p, ForceMode.Force);
+            _rb.AddForceAtPosition(Vector3.up * (WaterGrid.RhoW * WaterGrid.G * quarter * depth), ball ? _rb.worldCenterOfMass : p, ForceMode.Force);
             wet = true;
         }
         _rb.linearDamping = wet ? waterLinearDamping : _airLinear;

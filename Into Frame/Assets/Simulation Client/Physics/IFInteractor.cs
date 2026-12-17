@@ -142,6 +142,8 @@ public class IFInteractor : MonoBehaviour
         var rb = go.AddComponent<Rigidbody>();
         rb.mass = stoneKg;
         rb.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic;
+        rb.interpolation = RigidbodyInterpolation.Interpolate;    // smooth between physics steps
+        rb.maxDepenetrationVelocity = 2f;
         rb.linearVelocity = ray.direction * stoneSpeed;
         var wf = go.AddComponent<IFWindForce>(); wf.dragCoefficient = 0.47f; wf.verticalDrag = true;
         if (WaterGrid.Active != null) { go.AddComponent<IFBuoyancy>(); go.AddComponent<IFWaterSplash>(); }

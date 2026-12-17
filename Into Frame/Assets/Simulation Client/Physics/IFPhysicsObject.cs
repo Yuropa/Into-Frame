@@ -84,6 +84,7 @@ public class IFPhysicsObject : MonoBehaviour
         rb.angularDamping = IFPhysicsBlock.F(block, 0.05f, "drag", "angular");
         rb.collisionDetectionMode = CollisionDetectionMode.Continuous;
         rb.interpolation = RigidbodyInterpolation.Interpolate;
+        rb.maxDepenetrationVelocity = 1f;      // placed a little into the ground: ease out, do not jump
         rb.Sleep();
 
         var wf = go.AddComponent<IFWindForce>();

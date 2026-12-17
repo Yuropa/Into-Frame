@@ -716,7 +716,9 @@ public class BundleSceneLoader : MonoBehaviour
                     }
                     continue;
                 }
-                _physics.AddStaticColliders(kv.Key, lb, world, _root.transform.position);
+                var solid = new List<Mesh>();
+                foreach (var p in glb.pieces) solid.Add(p.mesh);
+                _physics.AddStaticColliders(kv.Key, lb, solid, world, _root.transform.position);
                 _physics.NoteSwayInstances(kv.Key, swaySlice, world, _root.transform.position);
             }
             foreach (var p in glb.pieces)

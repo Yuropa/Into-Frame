@@ -232,7 +232,7 @@ public class DesktopFlyController : MonoBehaviour
         float best = float.NegativeInfinity, highest = float.NegativeInfinity;
         foreach (var h in hits)
         {
-            if (!(h.collider is MeshCollider) || h.collider.attachedRigidbody != null) continue;
+            if (!(h.collider is MeshCollider) || h.collider.attachedRigidbody != null || BundlePhysics.IsPlacedCollider(h.collider)) continue;
             float y = h.point.y;
             if (y > highest) highest = y;
             if (y <= at.y + 1f && y > best) best = y;
