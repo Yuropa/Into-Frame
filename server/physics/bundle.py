@@ -188,6 +188,27 @@ def _lookup(table: dict, key: str):
     return None
 
 
+def _floors(top: np.ndarray, feet, org, dx: float, step_m: float = 0.5, reach_m: float = 1.0) -> np.ndarray:
+    """Cells of a standing surface: from each foot, outward over cells whose tops are level."""
+    n = top.shape[0]
+    out = np.zeros((n, n), bool)
+    todo = []
+    for x, y, z in feet:
+        ix, iz = int(np.floor((x - org[0]) / dx)), int(np.floor((z - org[1]) / dx))
+        for j in range(max(iz - 1, 0), min(iz + 2, n)):
+            for i in range(max(ix - 1, 0), min(ix + 2, n)):
+                if not out[j, i] and abs(top[j, i] - y) < reach_m:
+                    out[j, i] = True
+                    todo.append((j, i))
+    while todo:
+        j, i = todo.pop()
+        for a, b in ((j - 1, i), (j + 1, i), (j, i - 1), (j, i + 1)):
+            if 0 <= a < n and 0 <= b < n and not out[a, b] and abs(top[a, b] - top[j, i]) < step_m:
+                out[a, b] = True
+                todo.append((a, b))
+    return out
+
+
 # ── the build ────────────────────────────────────────────────────────────────────
 def build(bundle: Path, run: Path | None = None, wind_n: int = 128, wind_size_m: float = 200.0,
           water_n: int = 256, water_max_m: float = 400.0, log=print, blocks: Path | None = None) -> dict:
@@ -268,6 +289,16 @@ def build(bundle: Path, run: Path | None = None, wind_n: int = 128, wind_size_m:
         hi = P[:, 1] - ground_at(P[:, 0], P[:, 2]) > 2.5
         if hi.any():
             solid = np.maximum(solid, (_scatter(n, org, dx, P[hi, 0], P[hi, 2]) > 0) * 1.0)
+    top_of = np.full((n, n), -np.inf)      # the highest solid thing in each cell
+    feet = []                              # where things stand: (x, y, z) of every small one's base
+
+    def see(Q):
+        ix = np.floor((Q[:, 0] - org[0]) / dx).astype(int); iz = np.floor((Q[:, 2] - org[1]) / dx).astype(int)
+        k = (ix >= 0) & (ix < n) & (iz >= 0) & (iz < n)
+        np.maximum.at(top_of, (iz[k], ix[k]), Q[k, 1])
+    for P in tall_pts:
+        if len(P):
+            see(P)
     n_solid = n_porous = 0
     for key, e in statics.items():
         if key not in model_bounds or e.get("billboard") or key.endswith("_card"):
@@ -282,6 +313,8 @@ def build(bundle: Path, run: Path | None = None, wind_n: int = 128, wind_size_m:
                 continue
             height = ext[1] * sc[1]
             top = M[:3, 3][1] + hi[1] * sc[1] - float(ground_at(centre[0], centre[2]))
+            if e.get("sway") or max(ext[0] * sc[0], ext[2] * sc[2]) < 2.0:
+                feet.append((centre[0], M[:3, 3][1] + lo[1] * sc[1], centre[2]))
             if e.get("sway"):
                 if height < 2.0:
                     continue                                  # flowers and grass are the ground's roughness
@@ -294,10 +327,17 @@ def build(bundle: Path, run: Path | None = None, wind_n: int = 128, wind_size_m:
             elif top >= 2.5 and height >= 2.5 and max(ext[0] * sc[0], ext[2] * sc[2]) >= 2.0:
                 # the model's own surface, where it stands more than 2.5 m over the ground under it
                 Q = model_glb[key].surface_points(0.5 * dx, None, M)
+                if len(Q):
+                    see(Q)
                 Q = Q[Q[:, 1] - ground_at(Q[:, 0], Q[:, 2]) > 2.5]
                 if len(Q):
                     solid = np.maximum(solid, (_scatter(n, org, dx, Q[:, 0], Q[:, 2]) > 0) * 1.0)
                     n_solid += 1
+    # A raised floor (a quay, a terrace) is ground and not an obstacle: the level tops joined to
+    # where trees, lamps and benches stand.
+    floor = _floors(top_of, feet, org, dx)
+    ground = np.where(floor, np.maximum(ground, top_of), ground)
+    solid = np.where(floor, 0.0, solid)
     drag = np.minimum(drag, 0.5)
     if level is not None:
         solid = np.where(over, 0.0, solid)

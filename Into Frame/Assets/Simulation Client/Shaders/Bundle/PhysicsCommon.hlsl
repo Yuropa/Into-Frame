@@ -11,6 +11,7 @@ TEXTURE2D_ARRAY(_IF_SwayTex);  SAMPLER(sampler_IF_SwayTex);     // xy lean (rad,
                                                                 // slice s; layer slices + s: its crown (the boughs)
 TEXTURE2D(_IF_WaterTex);       SAMPLER(sampler_IF_WaterTex);    // r: surface over rest (m), g: depth, a: wet
 float4 _IF_LiveWind;           // the wind as it blows now: direction (GL x, z), speed m/s, on
+float  _IF_WindTravel;         // metres the live wind has blown since the scene loaded
 float4 _IF_WindRect;           // x0, z0 (GL), 1 / size, on
 float4 _IF_WaterRect;          // x0, z0 (GL), 1 / size, on
 float4 _IF_PhysSway;           // lean gain, base wind speed (m/s), slices, crown gain
@@ -72,6 +73,32 @@ float3 IF_Cut(float3 p, float2 keep)
     return y == p.y ? p : float3(0.0, y, 0.0);
 }
 
+// IF_Sway for a plant the wind grid does not reach: the same formula, by the user's wind as it
+// blows now. The bend grows as the speed to the 3/2 from the bundle's own, easing off toward 0.35 rad.
+float3 IF_SwayLive(float3 worldPos, float3 originWS, float3 localPos, float4 sway)
+{
+    if (_IF_LiveWind.w < 0.5) return IF_Sway(worldPos, originWS, localPos, sway);
+    float3 w = IF_ToGL(worldPos);
+    float3 b = IF_ToGL(originWS);
+    float2 d = _IF_LiveWind.xy;
+    float t = _IF_Time;
+    float h = max(w.y - b.y, 0.0);
+    float tall = max(sway.z, 0.05);
+    float f = clamp(h / tall, 0.0, 1.5);
+    float amp = sway.x * pow(max(_IF_LiveWind.z, 0.0) / max(_IF_Wind.z, 0.5), 1.5);
+    amp = amp / (1.0 + amp / 0.35);
+    float gust = 1.0 - sway.w + sway.w * (0.5 + 0.5 * sin(IF_TAU * (dot(b.xz, d) - _IF_WindTravel) / max(_IF_Wind.w, 1.0)));
+    float ph = frac(sin(dot(b.xz, float2(12.9898, 78.233))) * 43758.5453) * IF_TAU;
+    float bend = amp * gust * (0.45 + 0.55 * sin(IF_TAU * sway.y * t + ph));
+    float2 off = d * bend * f * f * tall;
+    float lp = frac(sin(dot(float2(-localPos.x, localPos.z) + localPos.yy, float2(41.3, 289.1))) * 9871.0) * IF_TAU;
+    float fl = sin(IF_TAU * sway.y * 3.1 * t + lp) * (0.6 + 0.4 * sin(IF_TAU * sway.y * 0.7 * t + lp * 1.7));
+    off += float2(-d.y, d.x) * amp * 0.22 * fl * gust * f * f * tall;
+    w.xz += off;
+    w.y -= 0.5 * dot(off, off) / max(h, 0.1);
+    return IF_FromGL(w);
+}
+
 // The sway of FORMAT "instances.json" with the analytic gust and oscillator replaced by the
 // response field, as three levels (server/physics/plant.py vertex_offset is this function):
 //   trunk    the lean (radians, along GL x and z) of this kind in the instance's cell;
@@ -82,7 +109,7 @@ float3 IF_Cut(float3 p, float2 keep)
 // A vertex belongs to the crown by its height over the crown's base and its distance from
 // the stem's axis (the instance's origin), which holds for meshes and for flat cards alike.
 // sway = (amplitudeRad, frequencyHz, heightM, gustiness) as IF_Sway takes it; slice < 0, the
-// field off, or an instance outside the grid: IF_Sway itself.
+// field off, or an instance outside the grid: IF_SwayLive.
 float3 IF_SwayField(float3 worldPos, float3 originWS, float3 localPos, float4 sway, float slice)
 {
     float3 b = IF_ToGL(originWS);
@@ -91,7 +118,7 @@ float3 IF_SwayField(float3 worldPos, float3 originWS, float3 localPos, float4 sw
     float2 touched = IF_Touch(b, clamp((w.y - b.y) / max(sway.z, 0.05), 0.0, 1.5), max(sway.z, 0.05), slice);
     float sink = 0.5 * dot(touched, touched) / max(w.y - b.y, 0.1);
     if (_IF_WindRect.w < 0.5 || slice < -0.5 || any(uv < 0.0) || any(uv > 1.0))
-        return IF_Sway(worldPos, originWS, localPos, sway) + float3(-touched.x, -sink, touched.y);
+        return IF_SwayLive(worldPos, originWS, localPos, sway) + float3(-touched.x, -sink, touched.y);
     float3 lp3 = float3(-localPos.x, localPos.y, localPos.z);
     float t = _IF_Time;
     float h = max(w.y - b.y, 0.0);
