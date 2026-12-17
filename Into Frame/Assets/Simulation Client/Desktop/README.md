@@ -24,7 +24,7 @@ Uncompiled when written (no Unity on the machine it was written on).
 | reset to capture camera; photo / walk FOV | R; V | |
 | push, poke the water | left click (at the crosshair when captured) | right trigger |
 | grab and carry | hold right click on it | left trigger |
-| drop a stone 1 m ahead / throw it | T / Shift+T | Y / left stick pressed + Y |
+| drop a rock 2.5 m ahead (off a bridge: tossed out to where you can see it land) / throw it | T / Shift+T | Y / left stick pressed + Y |
 | wind slower / faster, turn | `[` `]`, `,` `.` | D-pad |
 | gust, calm / restore | G, H | right / left shoulder |
 | scene picker | Tab | Start: next scene |

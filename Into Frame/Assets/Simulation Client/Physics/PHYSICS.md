@@ -152,7 +152,7 @@ the wind grid's sway slices. Floating movers take their mass and damping from th
 | Calm / restore | `H` | left shoulder |
 | Push a body, or poke the water | left click | right trigger (screen centre) |
 | Grab and carry (under 150 kg) | hold right click | hold left trigger |
-| Drop a stone 1 m ahead / throw it | `T` / `Shift+T` | Y / left stick pressed + Y |
+| Drop a rock 2.5 m ahead / throw it | `T` / `Shift+T` | Y / left stick pressed + Y |
 
 **A bundle to test with:** `scratch/phys2/bundle/paris-scratch/` (the from-scratch Paris build
 with blocks from the agent; `physics.json` version 2). To add blocks to any bundle:

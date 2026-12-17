@@ -218,7 +218,7 @@ public class BundleTestOverlay : MonoBehaviour
         "HAND (IFInteractor; with the mouse captured it acts at the crosshair)\n" +
         "  left click ............... push a body / poke the water   pad: right trigger\n" +
         "  hold right click on it ... grab and carry a loose body    pad: left trigger\n" +
-        "  T / Shift+T .............. drop a stone 1 m ahead / throw it   pad: Y / left stick pressed + Y\n" +
+        "  T / Shift+T .............. drop a rock 2.5 m ahead / throw it   pad: Y / left stick pressed + Y\n" +
         "\n" +
         "WIND (IFWindController)\n" +
         "  [ / ] .................... slower / faster                pad: D-pad down / up\n" +
