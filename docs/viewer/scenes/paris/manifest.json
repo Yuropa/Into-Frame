@@ -175,9 +175,13 @@
   ],
   "exposure": 1.0
  },
- "bytes": 62687415,
+ "bytes": 63242129,
  "physics": {
   "file": "physics.json",
   "version": 2
+ },
+ "sounds": {
+  "file": "sounds.json",
+  "version": 1
  }
 }
