@@ -55,6 +55,7 @@ public class WaterGrid : MonoBehaviour
     public Vector2 OriginGL => _origin;
     public float LevelGL => _level;
     public RenderTexture SurfaceTexture => _surface;
+    public Texture StaticTexture => _static;
     public bool Ready => _cs != null && _surface != null;
     public readonly List<Body> bodies = new List<Body>();
 
@@ -66,7 +67,7 @@ public class WaterGrid : MonoBehaviour
     int _kFlux, _kDepth, _kDrift, _kInit;
     RenderTexture _hA, _hB, _fluxA, _fluxB, _surface;
     Texture2D _static, _black;
-    float[] _bed, _cpuSurf;
+    float[] _bed, _currentX, _currentZ, _cpuSurf;
     bool _readbackPending;
     float _time, _acc;
     Transform _root;
@@ -112,6 +113,7 @@ public class WaterGrid : MonoBehaviour
         Buffer.BlockCopy(bin, cells * 4, cx, 0, cells * 4);
         Buffer.BlockCopy(bin, cells * 8, cz, 0, cells * 4);
         Buffer.BlockCopy(bin, cells * 12, sp, 0, cells * 4);
+        _currentX = cx; _currentZ = cz;
         var px = new float[cells * 4];
         for (int i = 0; i < cells; i++) { px[i * 4] = _bed[i]; px[i * 4 + 1] = cx[i]; px[i * 4 + 2] = cz[i]; px[i * 4 + 3] = sp[i]; }
         _static = new Texture2D(_n, _n, TextureFormat.RGBAFloat, false, true) { name = "water static", filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp };
@@ -298,6 +300,15 @@ public class WaterGrid : MonoBehaviour
     {
         Vector3 p = world - (_root != null ? _root.position : Vector3.zero);
         return new Vector2(-p.x, p.z);
+    }
+
+    /// <summary>The still water at a GL point: its depth (m) and the current (m/s).</summary>
+    public void SampleStill(Vector2 gl, out float depth, out Vector2 current)
+    {
+        int ix = Mathf.Clamp((int)((gl.x - _origin.x) / _dx), 0, _n - 1), iz = Mathf.Clamp((int)((gl.y - _origin.y) / _dx), 0, _n - 1);
+        int i = iz * _n + ix;
+        depth = Mathf.Max(_level - _bed[i], 0f);
+        current = new Vector2(_currentX[i], _currentZ[i]);
     }
 
     /// <summary>The water's surface (Unity world y) at a world point; false where there is no water.</summary>

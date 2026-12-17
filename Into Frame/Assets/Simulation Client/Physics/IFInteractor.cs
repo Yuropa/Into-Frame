@@ -9,9 +9,8 @@ using UnityEngine.InputSystem;
 ///            budges and a crate flies as their masses say
 ///   grab     hold right click (pad: left trigger) on a loose body to carry it on a spring at
 ///            the distance it was picked up; release to drop or throw it
-///   water    a click on the water presses the surface down for a moment (WaterGrid takes it as
-///            a short-lived load), which leaves a ring that spreads, reflects off the banks
-///            and rocks whatever floats; holding and moving draws a wake
+///   water    a click on the water pushes it down with the hand's impulse; held, the hand draws a wake
+///            (WaterRipples)
 ///   throw    T (pad: Y / triangle) throws a rock where the viewer aims, harder with Shift (pad:
 ///            left stick pressed). It bounces off the ground and off boats, bends the plants
 ///            it goes through, or lands in the water with a splash and sinks
@@ -25,9 +24,8 @@ public class IFInteractor : MonoBehaviour
     public float reachM = 60f;
     [Tooltip("A push, newton-seconds (a firm shove from a person is 30-80).")]
     public float pushImpulse = 60f;
-    [Tooltip("A poke at the water: the weight pressed onto one cell for pokeSeconds, kg.")]
-    public float pokeKg = 250f;
-    public float pokeSeconds = 0.18f;
+    [Tooltip("A hand held on the water and drawn through it: its push, newtons, and its radius, m.")]
+    public float handForce = 150f, handRadius = 0.15f;
     public float grabSpring = 400f, grabDamper = 40f, grabMaxKg = 150f;
     public float rockRadius = 0.08f, rockDensity = 2600f, throwSpeed = 9f, hardThrowSpeed = 14f;
     [Tooltip("The rock leaves the hand this far in front of the viewer, m.")]
@@ -38,8 +36,7 @@ public class IFInteractor : MonoBehaviour
     /// <summary>True while a body is being carried (the right button is then not the camera's).</summary>
     public bool Holding => _held != null;
 
-    WaterGrid.Body _poke;
-    float _pokeLeft;
+    bool _onWater;
     Rigidbody _held;
     PhysicsMaterial _rockMaterial;
     float _heldDist;
@@ -86,7 +83,8 @@ public class IFInteractor : MonoBehaviour
                 }
             }
         }
-        else if (pokeHeld && _poke != null) Poke(ray, false);
+        else if (pokeHeld && _onWater) Poke(ray, false);
+        if (!pokeHeld) _onWater = false;
 
         if (grabDown && _held == null && Physics.Raycast(ray, out var gh, reachM) && gh.rigidbody != null && !gh.rigidbody.isKinematic
             && gh.rigidbody.mass <= grabMaxKg)
@@ -100,12 +98,6 @@ public class IFInteractor : MonoBehaviour
         {
             bool hard = (kb != null && (kb.leftShiftKey.isPressed || kb.rightShiftKey.isPressed)) || (pad != null && pad.leftStickButton.isPressed);
             ThrowRock(ray, hard);
-        }
-
-        if (_poke != null)
-        {
-            _pokeLeft -= Time.deltaTime;
-            if (_pokeLeft <= 0f && !pokeHeld) ReleasePoke();
         }
     }
 
@@ -125,33 +117,16 @@ public class IFInteractor : MonoBehaviour
     void Poke(Ray ray, bool begin)
     {
         var water = WaterGrid.Active;
-        if (water == null) return;
+        if (water == null || WaterRipples.Active == null) return;
         Vector3 p = ray.origin; bool found = false;
-        float step = Mathf.Max(water.CellSize * 0.5f, 0.25f);
+        float step = 0.1f;
         for (float t = 0f; t < reachM; t += step)
         {
             p = ray.origin + ray.direction * t;
             if (water.TrySampleSurface(p, out float y) && p.y <= y) { found = true; break; }
         }
-        if (!found) { if (begin) ReleasePoke(); return; }
-        if (_poke == null)
-        {
-            if (water.bodies.Count >= WaterGrid.MaxBodies) return;
-            _poke = water.AddBody(new WaterGrid.Body
-            {
-                key = "poke", simulated = false, mass = pokeKg, height = 0.3f,
-                length = water.CellSize * 1.2f, beam = water.CellSize * 1.2f,
-            });
-        }
-        Vector2 gl = water.WorldToGL(p);
-        _poke.x = gl.x; _poke.z = gl.y; _poke.yaw = 0f; _poke.posed = true;
-        _pokeLeft = pokeSeconds;
-    }
-
-    void ReleasePoke()
-    {
-        if (_poke != null && WaterGrid.Active != null) WaterGrid.Active.RemoveBody(_poke);
-        _poke = null;
+        _onWater = found;
+        if (found) WaterRipples.Active.Press(p, begin ? 2f * handRadius : handRadius, begin ? pushImpulse : handForce * Time.deltaTime);
     }
 
     /// <summary>A rock leaves the hand in front of the viewer, lobbed a little above the aim.</summary>
@@ -180,5 +155,5 @@ public class IFInteractor : MonoBehaviour
         Destroy(go, 30f);
     }
 
-    void OnDisable() => ReleasePoke();
+    void OnDisable() { _onWater = false; _held = null; }
 }

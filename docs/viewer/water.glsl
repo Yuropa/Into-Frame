@@ -178,6 +178,12 @@ vec3 water_colour(vec2 uv, vec3 wpos, vec3 campos, vec2 vel, float shore, vec2 s
         retime = 1.0 + 0.35 * pf * zone * (crest - 0.35);
     }
     wa_wakes(p, t, boatA, boatB, slope, foam);
+#ifdef WA_RIPPLE
+    // A host with a simulated surface (Unity's WaterRipples): its slope (x, z) and broken water.
+    vec3 ripple = WA_RIPPLE(p);
+    slope += ripple.xy;
+    foam = max(foam, ripple.z);
+#endif
 
     // uv per metre of the surface here (screen derivatives).
     mat2 DU = mat2(dFdx(uv), dFdy(uv));

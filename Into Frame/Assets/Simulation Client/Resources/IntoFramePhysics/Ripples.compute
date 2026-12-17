@@ -1,0 +1,134 @@
+// The fine waves: what a rock, a hand or a floating bench does to the water's surface, at
+// centimetres where WaterSim.compute has metres. Linear gravity-capillary waves on a square
+// patch, stepped exactly in Fourier space, so long waves outrun short ones as they do in
+// water and any time step is stable. State, real space: x = eta (surface height, m),
+// y = phi (the surface's velocity potential, m2/s). WaterRipples.cs dispatches, per frame:
+//
+//   Force    shift the patch if it moved, spend what breaks, take the bodies' impulses, calm the rim and dry land
+//   Butterfly  Stockham FFT of eta + i phi, log2 N passes along x then along z
+//   Evolve   each wave turned by its own frequency, carried by the current, damped
+//   Butterfly  the inverse transform
+//   Surface  eta and its slopes for the shaders
+//
+// scripts/test-ripples.py runs this very file (as GLSL) against a reference.
+#pragma kernel Force
+#pragma kernel Butterfly
+#pragma kernel Evolve
+#pragma kernel Surface
+
+#define MAX_PRESSES 32
+#define TAU 6.28318530718
+
+Texture2D<float4>   _In;
+RWTexture2D<float4> _Out;
+Texture2D<float4>   _Static;        // the coarse grid's bed (r), WaterGrid
+
+int    _N;
+float  _Dx;                         // a cell, m
+float  _Dt;
+int2   _Shift;                      // cells the patch moved since the last frame
+float4 _Origin;                     // x0, z0 (GL) of the patch; current x, z (m/s)
+float4 _Water;                      // depth (m), g, surface tension / density, viscosity (m2/s)
+float4 _Grid;                       // coarse grid: x0, z0, 1 / cell, n
+float  _Level;
+int    _Presses;
+float4 _Press[MAX_PRESSES];         // x, z (GL), radius (m), impulse down on the water (N s)
+int    _Half;                       // Butterfly: the half size of this pass's butterflies (1, 2, 4 ..)
+int    _Axis;                       // 0 along x, 1 along z
+float  _Sign;                       // -1 forward, +1 inverse
+
+float Wet(float2 xz)
+{
+    float2 f = (xz - _Grid.xy) * _Grid.z;
+    int n = int(_Grid.w);
+    int2 q = int2(floor(f));
+    if (q.x < 0 || q.y < 0 || q.x >= n || q.y >= n) return 0.0;
+    return _Static[q].r < _Level ? 1.0 : 0.0;
+}
+
+[numthreads(8, 8, 1)]
+void Force(uint3 id : SV_DispatchThreadID)
+{
+    int2 p = int2(id.xy);
+    int2 q = p + _Shift;
+    float2 s = float2(0.0, 0.0);
+    if (q.x >= 0 && q.y >= 0 && q.x < _N && q.y < _N) s = _In[q].xy;
+    // water steeper than about 0.4 breaks, and what breaks is spent
+    if (q.x > 0 && q.y > 0 && q.x < _N - 1 && q.y < _N - 1)
+    {
+        float sx = _In[q + int2(1, 0)].x - _In[q - int2(1, 0)].x;
+        float sz = _In[q + int2(0, 1)].x - _In[q - int2(0, 1)].x;
+        float steep = sqrt(sx * sx + sz * sz) / (2.0 * _Dx);
+        s *= exp(-12.0 * _Dt * max(steep - 0.4, 0.0));
+    }
+    float2 xz = _Origin.xy + (float2(p) + 0.5) * _Dx;
+    for (int i = 0; i < _Presses; i++)
+    {
+        // a pressure P over the surface for dt takes P dt / rho off the potential; an impulse J
+        // spread as a Gaussian of radius R is J / (rho pi R^2) at its middle
+        float2 d = xz - _Press[i].xy;
+        float r2 = _Press[i].z * _Press[i].z;
+        float e = dot(d, d) / r2;
+        if (e < 12.0) s.y -= _Press[i].w / (1000.0 * 3.14159265 * r2) * exp(-e);
+    }
+    // waves leave through the rim, and stop at the bank
+    float2 a = abs((float2(p) + 0.5) / float(_N) * 2.0 - 1.0);
+    float rim = smoothstep(0.82, 0.98, max(a.x, a.y));
+    s *= exp(-12.0 * rim * _Dt) * Wet(xz);
+    _Out[p] = float4(s, 0.0, 0.0);
+}
+
+[numthreads(8, 8, 1)]
+void Butterfly(uint3 id : SV_DispatchThreadID)
+{
+    int2 p = int2(id.xy);
+    int i = _Axis == 0 ? p.x : p.y;
+    int from = (i / (2 * _Half)) * _Half + i % _Half;
+    int2 pa = _Axis == 0 ? int2(from, p.y) : int2(p.x, from);
+    int2 pb = _Axis == 0 ? int2(from + _N / 2, p.y) : int2(p.x, from + _N / 2);
+    float2 za = _In[pa].xy;
+    float2 zb = _In[pb].xy;
+    float w = _Sign * TAU * float(i % (2 * _Half)) / float(2 * _Half);
+    float c = cos(w);
+    float n = sin(w);
+    _Out[p] = float4(za + float2(zb.x * c - zb.y * n, zb.x * n + zb.y * c), 0.0, 0.0);
+}
+
+[numthreads(8, 8, 1)]
+void Evolve(uint3 id : SV_DispatchThreadID)
+{
+    int2 p = int2(id.xy);
+    int2 m = int2((_N - p.x) % _N, (_N - p.y) % _N);
+    if ((p.x == 0 && p.y == 0) || p.x == _N / 2 || p.y == _N / 2) { _Out[p] = float4(0.0, 0.0, 0.0, 0.0); return; }
+    float2 k2 = float2(p.x < _N / 2 ? p.x : p.x - _N, p.y < _N / 2 ? p.y : p.y - _N) * (TAU / (float(_N) * _Dx));
+    float k = length(k2);
+    // the transforms of two real fields, apart again: eta and phi
+    float2 a = _In[p].xy;
+    float2 b = float2(_In[m].x, -_In[m].y);
+    float2 eta = 0.5 * (a + b);
+    float2 d = 0.5 * (a - b);
+    float2 phi = float2(d.y, -d.x);
+    // eta_t = k tanh(kh) phi, phi_t = -(g + gamma k^2) eta
+    float lift = k * tanh(min(k * _Water.x, 20.0));
+    float w = sqrt(lift * (_Water.y + _Water.z * k * k));
+    float c = cos(w * _Dt);
+    float s = sin(w * _Dt);
+    float2 eta1 = eta * c + phi * (s * lift / w);
+    float2 phi1 = phi * c - eta * (s * w / lift);
+    float2 z = float2(eta1.x - phi1.y, eta1.y + phi1.x) * exp(-2.0 * _Water.w * k * k * _Dt);
+    // carried along by the current
+    float t = -dot(k2, _Origin.zw) * _Dt;
+    z = float2(z.x * cos(t) - z.y * sin(t), z.x * sin(t) + z.y * cos(t));
+    _Out[p] = float4(z / (float(_N) * float(_N)), 0.0, 0.0);
+}
+
+[numthreads(8, 8, 1)]
+void Surface(uint3 id : SV_DispatchThreadID)
+{
+    int2 p = int2(id.xy);
+    int2 hi = int2(min(p.x + 1, _N - 1), min(p.y + 1, _N - 1));
+    int2 lo = int2(max(p.x - 1, 0), max(p.y - 1, 0));
+    float sx = (_In[int2(hi.x, p.y)].x - _In[int2(lo.x, p.y)].x) / (2.0 * _Dx);
+    float sz = (_In[int2(p.x, hi.y)].x - _In[int2(p.x, lo.y)].x) / (2.0 * _Dx);
+    _Out[p] = float4(_In[p].x, sx, sz, 1.0);
+}

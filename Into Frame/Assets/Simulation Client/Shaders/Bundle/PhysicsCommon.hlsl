@@ -19,6 +19,11 @@ float  _IF_WindTexel;         // 1 / the wind grid's cells across
 float4 _IF_TouchA[16];         // a touch on the plants (IFPlantTouch): GL x, y, z, radius (m)
 float4 _IF_TouchB[16];         // its direction (GL x, z), seconds since, momentum (N s)
 float4 _IF_SlicePlant[16];     // per slice: frequency (Hz), damping ratio, mass (kg, 0 unknown), height (m)
+TEXTURE2D(_IF_RippleFine);     SAMPLER(sampler_IF_RippleFine);  // WaterRipples: x height (m), yz slope (GL x, z)
+TEXTURE2D(_IF_RippleWide);     SAMPLER(sampler_IF_RippleWide);
+float4 _IF_RippleFineRect;     // x0, z0 (GL), 1 / size, on
+float4 _IF_RippleWideRect;
+float  _IF_RippleGain;
 float  _IF_WaterGain;          // how much of the simulated height moves the mesh
 
 float IF_Hash2(float2 p, float2 k, float m) { return frac(sin(dot(p, k)) * m); }
@@ -153,6 +158,30 @@ float2 IF_WaterSlope(float3 worldPos, float cellM)
     float ex = IF_WaterEta(worldPos - dx) - IF_WaterEta(worldPos + dx);
     float ez = IF_WaterEta(worldPos + dz) - IF_WaterEta(worldPos - dz);
     return float2(ex, ez) / (2.0 * cellM);
+}
+
+float3 IF_RipplePatch(TEXTURE2D_PARAM(tex, smp), float4 rect, float2 p)
+{
+    if (rect.w < 0.5) return float3(0.0, 0.0, 0.0);
+    float2 uv = (p - rect.xy) * rect.z;
+    if (any(uv < 0.0) || any(uv > 1.0)) return float3(0.0, 0.0, 0.0);
+    return SAMPLE_TEXTURE2D_LOD(tex, smp, uv, 0).xyz;
+}
+
+// The height of the waves the water's mesh is fine enough to carry (the wide patch), metres.
+float IF_RippleEta(float3 worldPos)
+{
+    return IF_RipplePatch(TEXTURE2D_ARGS(_IF_RippleWide, sampler_IF_RippleWide), _IF_RippleWideRect, IF_ToGL(worldPos).xz).x * _IF_RippleGain;
+}
+
+// The fine waves at a GL point (x, z): their slope, no steeper than water stands, and how much
+// of it is breaking. water.glsl's WA_RIPPLE.
+float3 IF_Ripples(float2 p)
+{
+    float2 s = (IF_RipplePatch(TEXTURE2D_ARGS(_IF_RippleFine, sampler_IF_RippleFine), _IF_RippleFineRect, p).yz
+              + IF_RipplePatch(TEXTURE2D_ARGS(_IF_RippleWide, sampler_IF_RippleWide), _IF_RippleWideRect, p).yz) * _IF_RippleGain;
+    float k = length(s);
+    return float3(s * min(1.0, 0.7 / max(k, 1e-4)), 0.8 * smoothstep(0.45, 0.9, k));
 }
 
 #endif // INTOFRAME_PHYSICS_COMMON

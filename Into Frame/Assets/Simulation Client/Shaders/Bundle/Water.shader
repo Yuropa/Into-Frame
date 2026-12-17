@@ -63,6 +63,7 @@ Shader "IntoFrame/Bundle/Water"
                 return c;
             }
 
+            #define WA_RIPPLE IF_Ripples
             #include "WaterCommon.hlsl"
 
             struct Attributes
@@ -91,7 +92,7 @@ Shader "IntoFrame/Bundle/Water"
                 UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o);
                 o.positionWS = TransformObjectToWorld(i.positionOS.xyz);
                 // The simulated height field (WaterGrid, FORMAT "physics") moves the sheet; off, eta = 0.
-                o.positionWS.y += IF_WaterEta(o.positionWS) * _IF_WaterGain;
+                o.positionWS.y += IF_WaterEta(o.positionWS) * _IF_WaterGain + IF_RippleEta(o.positionWS);
                 o.positionCS = TransformWorldToHClip(o.positionWS);
                 o.uv = float2(i.uv.x, 1.0 - i.uv.y);
                 o.current = i.current;
@@ -133,6 +134,8 @@ Shader "IntoFrame/Bundle/Water"
                     float2 slope = IF_WaterSlope(i.positionWS, 0.5 / max(_IF_WaterRect.z * 256.0, 1e-4)) * _IF_WaterGain;
                     rgb *= 1.0 + clamp(-dot(slope, _IF_SunDirGL.xz) * 2.5, -0.3, 0.3);
                 }
+                float2 ripple = IF_Ripples(w.wpos.xz).xy;
+                rgb *= 1.0 + clamp(-dot(ripple, _IF_SunDirGL.xz) * 2.5, -0.45, 0.45);
                 return half4(rgb * _IF_Exposure, 1.0);
             }
             ENDHLSL

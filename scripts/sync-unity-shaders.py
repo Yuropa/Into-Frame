@@ -27,7 +27,7 @@ JOBS = [  # (GLSL source, HLSL target, include guard)
     (ROOT / "docs/viewer/water.glsl",
      ROOT / "Into Frame/Assets/Simulation Client/Shaders/Bundle/WaterCommon.hlsl", "INTOFRAME_WATER_COMMON"),
 ]
-HOST_FUNCTIONS = {"water_tex", "terrain_detail_tex"}
+HOST_FUNCTIONS = {"water_tex", "terrain_detail_tex", "WA_RIPPLE"}
 
 TYPES = {"vec2": "float2", "vec3": "float3", "vec4": "float4",
          "ivec2": "int2", "ivec3": "int3", "ivec4": "int4",

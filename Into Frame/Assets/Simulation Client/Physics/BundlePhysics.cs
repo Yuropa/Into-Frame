@@ -80,6 +80,7 @@ public class BundlePhysics : MonoBehaviour
             if (wg.Init(water, waterBin, root.transform))
             {
                 bp.Water = wg;
+                go.AddComponent<WaterRipples>().Init(wg);
                 var list = BundleJson.Arr(water, "bodies") ?? new List<object>();
                 foreach (var b in list)
                 {
