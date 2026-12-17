@@ -12,7 +12,7 @@ using UnityEngine.Rendering;
 /// IntoFramePhysics/WaterSim.compute, the same steps as server/physics/water.py
 /// (docs/viewer/FORMAT.md "physics").
 ///
-/// Shaders read _IF_WaterTex (r: the surface over its rest level in metres, g: depth, a: wet)
+/// Shaders read _IF_WaterTex (r: the surface over its rest level in metres, g: depth, ba: velocity)
 /// and _IF_WaterRect (x0, z0, 1 / size, on) -- Shaders/Bundle/PhysicsCommon.hlsl. The bodies
 /// are stepped on the CPU from a readback of that texture (one frame old). Created by
 /// BundlePhysics; not added by hand.
@@ -68,15 +68,18 @@ public class WaterGrid : MonoBehaviour
     Vector2 _origin, _swellDir;
     bool _sea;
     // the sea's edge: the bundle's swell and the live wind's waves (server/physics/waves.py TRAINS)
+    const float WarmS = 45f;
     const float OpenFetchM = 20000f, EdgeTauS = 0.05f;
     static readonly Vector4[] Trains = { new Vector4(0.45f, 1f, 0f, 0f), new Vector4(0.25f, 1.17f, 11f, 1.9f), new Vector4(0.18f, 0.87f, -14f, 4.1f), new Vector4(0.12f, 0.76f, 21f, 2.7f) };
     readonly Vector4[] _seaIn = new Vector4[5];
     readonly float[] _seaPhase = { 0f, 0f, 1.9f, 4.1f, 2.7f };
-    float _edgeSpeed = 3f, _seaWind = -1f, _bedDrag;
+    float _edgeSpeed = 3f, _seaWind = -1f, _bedDrag, _swellWind, _seaWas, _grow = 1f;
     /// <summary>The bed goes on over the water line as the real ground (server/physics/shore.py): water runs up it.</summary>
     public bool HasShore { get; private set; }
     /// <summary>Counts the surfaces read back from the GPU.</summary>
     public int SurfaceFrame { get; private set; }
+    /// <summary>The sea is still being run ahead to where its waves have reached the shore.</summary>
+    public bool Settling => simulate && Ready && HasShore && _time < WarmS;
     ComputeShader _cs;
     int _kFlux, _kDepth, _kDrift, _kInit;
     RenderTexture _hA, _hB, _fluxA, _fluxB, _surface;
@@ -109,6 +112,7 @@ public class WaterGrid : MonoBehaviour
         if (_sea) _damp = Mathf.Min(_damp, 0.005f);       // a sea's waves cross a cove without fading
         _bedDrag = BundleJson.F(water, "bed_drag", 0f);
         HasShore = BundleJson.B(water, "shore");
+        _swellWind = BundleJson.F(water, "swell_wind_ms", 0f);
         _swellAmp = BundleJson.F(water, "swell_amp_m", 0f);
         _swellPeriod = Mathf.Max(BundleJson.F(water, "swell_period_s", 10f), 0.5f);
         _swellTau = Mathf.Max(BundleJson.F(water, "swell_tau_s", 0.25f), 1e-3f);
@@ -175,6 +179,21 @@ public class WaterGrid : MonoBehaviour
 
     /// <summary>The surface over its rest level at a cell, from the last readback (m).</summary>
     public float EtaAt(int cell) => _cpuSurf != null ? _cpuSurf[cell * 4] : 0f;
+
+    /// <summary>Every cell under water no deeper than this, away from the sea's open edge.</summary>
+    public void Shallows(float deepestM, System.Action<int, Vector2, float> found)
+    {
+        for (int z = 1; z < _n - 1; z++)
+            for (int x = 1; x < _n - 1; x++)
+            {
+                int i = z * _n + x;
+                float deep = _level - _bed[i];
+                if (deep > 0.05f && deep < deepestM && _sponge[i] <= 0.05f) found(i, _origin + new Vector2(x + 0.5f, z + 0.5f) * _dx, deep);
+            }
+    }
+
+    /// <summary>How fast the water at a cell moves (GL x, z; m/s), from the last readback.</summary>
+    public Vector2 FlowAt(int cell) => _cpuSurf != null ? new Vector2(_cpuSurf[cell * 4 + 2], _cpuSurf[cell * 4 + 3]) : Vector2.zero;
 
     /// <summary>Every wet cell beside ground that stands more than `out` metres out of the water: the
     /// cell, its place and the way off the face (GL x, z).</summary>
@@ -265,11 +284,19 @@ public class WaterGrid : MonoBehaviour
     void Sea(float h)
     {
         float u = WindGrid.Active != null ? WindGrid.Active.BaseSpeed : 0f;
-        _seaWind = _seaWind < 0f ? u : Mathf.Lerp(_seaWind, u, 1f - Mathf.Exp(-h / 6f));
+        _seaWind = _seaWind < 0f ? u : Mathf.Lerp(_seaWind, u, 1f - Mathf.Exp(-h / 3f));
         WindWaves.SeaState(_seaWind, OpenFetchM, out float hs, out float tp);
+        // the photographed swell is the photographed wind's: less in a calm, more in a blow (waves.py swell_gain)
+        float swell = _swellAmp, like = Mathf.Max(_swellWind, 1f);
+        if (_swellWind > 0f) swell *= _seaWind < like ? 0.35f + 0.65f * _seaWind / like : 1f + 0.05f * (_seaWind - like);
+        // The waves on their way here were raised by the same wind: when it changes they all change
+        // with it, and not only those still to come in at the edge.
+        float all = Mathf.Sqrt(swell * swell * 0.5f + hs * hs / 16f);
+        _grow = HasShore && _seaWas > 1e-3f ? Mathf.Clamp(all / _seaWas, 1f - 0.5f * h, 1f + 0.5f * h) : 1f;
+        _seaWas = HasShore && _seaWas > 1e-3f ? _seaWas * _grow : all;
         for (int i = 0; i < 5; i++)
         {
-            float amp = i == 0 ? _swellAmp : Mathf.Sqrt(2f * Trains[i - 1].x) * hs / 4f;
+            float amp = i == 0 ? swell : Mathf.Sqrt(2f * Trains[i - 1].x) * hs / 4f;
             float period = i == 0 ? _swellPeriod : Mathf.Max(tp * Trains[i - 1].y, 2.5f), a = i == 0 ? 0f : Trains[i - 1].z * Mathf.Deg2Rad;
             _seaPhase[i] = Mathf.Repeat(_seaPhase[i] + 2f * Mathf.PI * h / period, 2f * Mathf.PI);
             float k = 2f * Mathf.PI / (_edgeSpeed * period), c = Mathf.Cos(a), s = Mathf.Sin(a);
@@ -293,6 +320,7 @@ public class WaterGrid : MonoBehaviour
         _cs.SetFloat("_Dx", _dx);
         _cs.SetFloat("_Dt", h);
         _cs.SetFloat("_Time", _time);
+        _cs.SetFloat("_SeaGrow", _grow);
         _cs.SetVector("_Origin", new Vector4(_origin.x, _origin.y, 0f, 0f));
         _cs.SetVector("_Params", new Vector4(_level, _depthCap, _damp, _spongeTau));
         _cs.SetVector("_Swell", new Vector4(_swellAmp * swellScale, _swellPeriod, _swellDir.x, _swellDir.y));
@@ -311,6 +339,8 @@ public class WaterGrid : MonoBehaviour
         Shader.SetGlobalVector(IdWaterRect, new Vector4(_origin.x, _origin.y, 1f / _sizeM, on ? 1f : 0f));
         Shader.SetGlobalFloat(IdWaterGain, displacement);
         if (!on) return;
+        // the first waves take half a minute to cross the sea: run that ahead, behind the loading cover
+        for (int i = 0; i < 24 && Settling; i++) StepFrame();
         _acc = Mathf.Min(_acc + Time.deltaTime, 3f * _dt);       // at most three frame steps
         while (_acc >= _dt) { StepFrame(); _acc -= _dt; }
         Shader.SetGlobalTexture(IdWaterTex, _surface);
@@ -363,7 +393,7 @@ public class WaterGrid : MonoBehaviour
             _cs.SetTexture(_kDepth, "_FluxIn", _fluxB); _cs.SetTexture(_kDepth, "_HOut", _hB);
             _cs.Dispatch(_kDepth, g, g, 1);
             _cs.SetTexture(_kDrift, "_Static", _static); _cs.SetTexture(_kDrift, "_HIn", _hB);
-            _cs.SetTexture(_kDrift, "_HOut", _hA); _cs.SetTexture(_kDrift, "_Surface", _surface);
+            _cs.SetTexture(_kDrift, "_FluxIn", _fluxB); _cs.SetTexture(_kDrift, "_HOut", _hA); _cs.SetTexture(_kDrift, "_Surface", _surface);
             _cs.Dispatch(_kDrift, g, g, 1);
             (_fluxA, _fluxB) = (_fluxB, _fluxA);
             _time += h;

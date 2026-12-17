@@ -115,6 +115,7 @@ class WaterField:
         self.load = np.zeros((n, n), np.float64)
         self.bodies: list[FloatingBody] = []
         self.t = 0.0
+        self.grow = 1.0                        # what a substep multiplies the sea's height by (the wind's change)
         c = (np.arange(n) + 0.5) * p.dx
         self.X = (p.origin[0] + c)[None, :].repeat(n, 0)
         self.Z = (p.origin[1] + c)[:, None].repeat(n, 1)
@@ -251,6 +252,8 @@ class WaterField:
             damp = damp / (1.0 + dt * p.bed_drag * np.hypot(fr - fl, fb - ft) / (dx * hf * hf))
         fr = np.maximum(fr, 0.0) * damp; fl = np.maximum(fl, 0.0) * damp
         fb = np.maximum(fb, 0.0) * damp; ft = np.maximum(ft, 0.0) * damp
+        if self.grow != 1.0:
+            fl *= self.grow; fr *= self.grow; ft *= self.grow; fb *= self.grow
         fr[:, -1] = 0.0; fl[:, 0] = 0.0; fb[-1, :] = 0.0; ft[0, :] = 0.0
         out = fl + fr + ft + fb
         k = np.minimum(1.0, h * dx * dx / np.maximum(out * dt, 1e-12))
@@ -260,6 +263,8 @@ class WaterField:
         inflow[:, 1:] += fr[:, :-1]; inflow[:, :-1] += fl[:, 1:]
         inflow[1:, :] += fb[:-1, :]; inflow[:-1, :] += ft[1:, :]
         h = np.maximum(h + dt * (inflow - (fl + fr + ft + fb)) / (dx * dx), 0.0)
+        if self.grow != 1.0:
+            h = np.where(self.h_rest > 0, np.maximum(self.h_rest + (h - self.h_rest) * self.grow, 0.0), h)
         if p.soak_m_s > 0:
             h = np.where(self.h_rest > 0, h, np.maximum(h - p.soak_m_s * dt, 0.0))
         # 3. Edge
@@ -278,6 +283,8 @@ class WaterField:
                     target = target + amp * np.sin(2 * np.pi * self.t / period - k * (self.X * e[0] + self.Z * e[1]) + phase) * (self.h_rest > 0.2)
             tau = p.swell_tau_s if waves else p.sponge_tau_s
             a = (1.0 - np.exp(-dt / tau)) * self.sponge
+            if waves:
+                target = self.h_rest + np.clip(target - self.h_rest, -0.6 * self.h_rest, 0.8 * self.h_rest)
             h = h + (np.maximum(target, 0.0) - h) * a
         if self.has_current:
             ix = np.arange(n, dtype=np.float64)[None, :].repeat(n, 0)

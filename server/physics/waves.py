@@ -21,6 +21,13 @@ def sea_state(wind_ms: float, fetch_m: float):
 TRAINS = ((0.45, 1.00, 0.0, 0.0), (0.25, 1.17, 11.0, 1.9), (0.18, 0.87, -14.0, 4.1), (0.12, 0.76, 21.0, 2.7))
 
 
+def swell_gain(wind_ms: float, scene_wind_ms: float) -> float:
+    """The photographed swell in another wind: itself in the photograph's, less in a calm, more in a blow."""
+    ref = max(float(scene_wind_ms), 1.0)
+    u = max(float(wind_ms), 0.0)
+    return 0.35 + 0.65 * u / ref if u < ref else 1.0 + 0.05 * (u - ref)
+
+
 def trains(wind_ms: float, fetch_m: float = OPEN_FETCH_M, min_period_s: float = 2.5):
     """[(amplitude m, period s, degrees off the heading, phase)]: their variance is Hs^2 / 16."""
     hs, tp = sea_state(wind_ms, fetch_m)

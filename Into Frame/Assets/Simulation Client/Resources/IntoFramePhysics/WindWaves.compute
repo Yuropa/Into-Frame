@@ -8,7 +8,7 @@
 #define MAX_WAVES 48
 
 RWTexture2D<float4> _Out;
-Texture2D<float4>   _Water;         // WaterSim's _Surface: r eta, g depth, a wet
+Texture2D<float4>   _Water;         // WaterSim's _Surface: r eta, g depth
 Texture2D<float4>   _Bed;           // WaterSim's _Static: r bed
 Texture2D<float4>   _FoamIn;
 float4 _Wave[MAX_WAVES];            // wave number (GL x, z), amplitude m, phase
@@ -41,7 +41,7 @@ void Foam(uint3 id : SV_DispatchThreadID)
     float around = 0.25 * (_FoamIn[clamp(p + e.xy, 0, m)].x + _FoamIn[clamp(p - e.xy, 0, m)].x + _FoamIn[clamp(p + e.yx, 0, m)].x + _FoamIn[clamp(p - e.yx, 0, m)].x);
     float foam = lerp(was.x, around, min(1.5 * _FoamP.x, 0.2)) * exp(-_FoamP.x / _FoamP.w);
     float rest = max(_FoamP.y - _Bed[p].r, 0.0);
-    if (w.a > 0.5 && rest > 0.0)
+    if (rest > 0.0)
     {
         float rise = (w.r - was.y) / max(_FoamP.x, 1e-3);
         // a wave breaks where it stands over some half of the depth

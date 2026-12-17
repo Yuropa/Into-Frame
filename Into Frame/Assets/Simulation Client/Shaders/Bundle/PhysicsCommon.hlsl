@@ -9,7 +9,7 @@
 TEXTURE2D(_IF_WindTex);        SAMPLER(sampler_IF_WindTex);     // xy: wind at 10 m (GL x, z), z: speed
 TEXTURE2D_ARRAY(_IF_SwayTex);  SAMPLER(sampler_IF_SwayTex);     // xy lean (rad, GL x, z). Layer s: the trunk mode of
                                                                 // slice s; layer slices + s: its crown (the boughs)
-TEXTURE2D(_IF_WaterTex);       SAMPLER(sampler_IF_WaterTex);    // r: surface over rest (m), g: depth, a: wet
+TEXTURE2D(_IF_WaterTex);       SAMPLER(sampler_IF_WaterTex);    // r: surface over rest (m), g: depth, ba: velocity (GL x, z; m/s)
 float4 _IF_LiveWind;           // the wind as it blows now: direction (GL x, z), speed m/s, on
 float  _IF_WindTravel;         // metres the live wind has blown since the scene loaded
 float4 _IF_WindRect;           // x0, z0 (GL), 1 / size, on
@@ -29,7 +29,7 @@ float  _IF_RippleGain;
 TEXTURE2D(_IF_WavesA);         SAMPLER(sampler_IF_WavesA);      // WindWaves' tiles: x height, yz slope, w crest
 TEXTURE2D(_IF_WavesB);         SAMPLER(sampler_IF_WavesB);
 TEXTURE2D(_IF_FoamTex);        SAMPLER(sampler_IF_FoamTex);     // x foam 0..1, on the water grid
-float4 _IF_WavesP;             // 1 / size of each tile (1/m), on
+float4 _IF_WavesP;             // 1 / size of each tile (1/m), on, the sea has a simulated shore
 float  _IF_WaterGain;          // how much of the simulated height moves the mesh
 
 float IF_Hash2(float2 p, float2 k, float m) { return frac(sin(dot(p, k)) * m); }
@@ -199,6 +199,19 @@ float IF_WaterEta(float3 worldPos)
     float2 uv = (IF_ToGL(worldPos).xz - _IF_WaterRect.xy) * _IF_WaterRect.z;
     if (any(uv < 0.0) || any(uv > 1.0)) return 0.0;
     return SAMPLE_TEXTURE2D_LOD(_IF_WaterTex, sampler_IF_WaterTex, uv, 0).r;
+}
+
+// A wave too high for its depth falls over forward: how far its crest is thrown ahead (world x, z, m).
+float2 IF_WaterLean(float3 worldPos)
+{
+    if (_IF_WaterRect.w < 0.5) return float2(0.0, 0.0);
+    float2 uv = (IF_ToGL(worldPos).xz - _IF_WaterRect.xy) * _IF_WaterRect.z;
+    if (any(uv < 0.0) || any(uv > 1.0)) return float2(0.0, 0.0);
+    float4 s = SAMPLE_TEXTURE2D_LOD(_IF_WaterTex, sampler_IF_WaterTex, uv, 0);
+    float v = length(s.ba);
+    float over = smoothstep(0.35, 0.8, s.r / max(s.g - s.r, 0.5)) * smoothstep(0.1, 0.4, s.r) * smoothstep(0.2, 0.8, v);
+    float2 d = s.ba / max(v, 1e-3) * min(1.2 * s.r, 2.0) * over;
+    return float2(-d.x, d.y);      // Unity's x is the GL frame's -x
 }
 
 // Its slope (d eta / d x, d eta / d z in the GL frame), by central differences two cells apart.

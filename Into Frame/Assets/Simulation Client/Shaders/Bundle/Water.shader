@@ -140,7 +140,9 @@ Shader "IntoFrame/Bundle/Water"
                 UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o);
                 o.positionWS = TransformObjectToWorld(i.positionOS.xyz);
                 // The simulated height field (WaterGrid, FORMAT "physics") moves the sheet; off, eta = 0.
+                float2 lean = _IF_WavesP.w > 0.5 ? IF_WaterLean(o.positionWS) * _IF_WaterGain : float2(0.0, 0.0);
                 o.positionWS.y += IF_WaterEta(o.positionWS) * _IF_WaterGain + IF_RippleEta(o.positionWS) + IF_WavesEta(o.positionWS);
+                o.positionWS.xz += lean;
                 o.positionCS = TransformWorldToHClip(o.positionWS);
                 o.uv = float2(i.uv.x, 1.0 - i.uv.y);
                 o.current = i.current;

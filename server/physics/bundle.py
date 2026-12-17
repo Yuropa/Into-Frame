@@ -426,6 +426,28 @@ def build(bundle: Path, run: Path | None = None, wind_n: int = 128, wind_size_m:
                     if len(Q):
                         g, c = _scatter(m, worg, wdx, Q[:, 0], Q[:, 2], Q[:, 1])
                         land = np.fmax(land, np.where(c > 0, g - level, np.nan))
+            # What stands in the water as a model of its own (a sea stack, a pier) stops it as a cliff does.
+            block = np.zeros((m, m), bool)
+            for key, e in statics.items():
+                if key not in model_bounds or e.get("billboard") or e.get("sway") or key.endswith("_card"):
+                    continue
+                blo, bhi = model_bounds[key]
+                for m16 in e.get("matrices") or []:
+                    M = _mat(m16)
+                    sc = np.linalg.norm(M[:3, :3], axis=0)
+                    if max((bhi - blo)[0] * sc[0], (bhi - blo)[2] * sc[2]) < 1.5 * wdx:
+                        continue
+                    Q = model_glb[key].surface_points(0.5 * wdx, None, M)
+                    if len(Q) == 0 or Q[:, 1].min() > level + 0.3 or Q[:, 1].max() < level + 0.3:
+                        continue
+                    ix = np.floor((Q[:, 0] - worg[0]) / wdx).astype(int); iz = np.floor((Q[:, 2] - worg[1]) / wdx).astype(int)
+                    k = (ix >= 0) & (ix < m) & (iz >= 0) & (iz < m)
+                    top = np.full((m, m), -np.inf); foot = np.full((m, m), np.inf)
+                    np.maximum.at(top, (iz[k], ix[k]), Q[k, 1]); np.minimum.at(foot, (iz[k], ix[k]), Q[k, 1])
+                    here = (top > level + 0.3) & (foot < level + 0.3)          # it meets the water here: not an overhang
+                    block |= here & wet
+                    land = np.where(here, np.fmax(land, np.maximum(top - level, 2.0)), land)      # a face, however low its edge
+            wet &= ~block
             bed = level + shore_bed(wet, land, wdx, cap, edges)
         sponge = sponge * wet
         mwat = motion.get("water") or {}
@@ -464,7 +486,8 @@ def build(bundle: Path, run: Path | None = None, wind_n: int = 128, wind_size_m:
                            "underway": mo.get("type") == "floating_underway"})
         water_json = prm.to_json()
         water_json.update({"file": "physics_water.bin", "layout": ["bed", "currentX", "currentZ", "sponge"], "bodies": bodies,
-                           "wetCells": int(wet.sum()), "shore": kind == "sea"})
+                           "wetCells": int(wet.sum()), "shore": kind == "sea",
+                           "swell_wind_ms": wp.speed_ms if kind == "sea" else None})
         log(f"physics: water {m}x{m} at {wdx:.2f} m ({kind}), {int(wet.sum())} wet cell(s), depth to {cap:.0f} m, "
             f"{prm.substeps()} substep(s) of {prm.dt / prm.substeps() * 1000:.1f} ms, {len(bodies)} floating bod(ies)")
 

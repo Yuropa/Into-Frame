@@ -306,7 +306,7 @@ cell (iz, ix) has its centre at `(x0 + (ix + 0.5) dx, z0 + (iz + 0.5) dx)`.
   "water": {"n": 256, "size_m": 397.1, "origin": [x0, z0], "dx": 1.55, "dt": 0.01667, "substeps": 1,
             "level_m": -11.52, "depth_cap_m": 5.0, "damp_per_s": 0.05, "sponge_tau_s": 1.5,
             "wind_drag": 0.0013, "wind_gain": 30.0, "kind": "river" | "sea" | "lake",
-            "swell_amp_m": 0.0, "swell_period_s": 10.0, "swell_dir": [x, z], "swell_tau_s": 0.25,
+            "swell_amp_m": 0.0, "swell_period_s": 10.0, "swell_dir": [x, z], "swell_tau_s": 0.25, "swell_wind_ms": 2.36,
             "file": "physics_water.bin", "layout": ["bed", "currentX", "currentZ", "sponge"],
             "bodies": [{"mover": 1, "key": "<key>", "lengthM": 21.7, "beamM": 10.1, "massKg": 63130,
                         "heightM": 5.9, "dampingRatio": 0.35, "headingOffsetDeg": 0.0, "underway": true}]},     // or null
@@ -404,6 +404,8 @@ by `1000 g x` each cell's submerged depth of hull (heave, pitch and roll, each d
 `bodies[].mover` indexes `instances.json`'s movers; one that is `underway` keeps its course and
 takes only its heave, pitch and roll from the water. A hull's heading (forward = (sin, cos) of it
 in x, z) is its course's tangent when underway, else its yaw less `headingOffsetDeg`.
+`swell_wind_ms` is the wind `swell_amp_m` belongs to: in another wind the swell is scaled by
+`waves.py` `swell_gain` (0.35 of it in a calm, 5 % more for each m/s over).
 
 **Rigid bodies** (`bodies`, by model key): the Scene Graph stage's estimate (`evidence:
 "default"`: a prior per class, not a reading of the object). `static` and `rooted` are fixed

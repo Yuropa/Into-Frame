@@ -70,17 +70,42 @@ public class IFWaterSplash : MonoBehaviour
         Spray().Emit(e, 1);
     }
 
+    /// <summary>A cloud of broken water thrown from a world point: it spreads and thins as it goes.</summary>
+    public static void Burst(Vector3 at, Vector3 velocity, float size, float lastsS, float alpha)
+    {
+        if (_burst == null)
+        {
+            _burst = Make("surf spray", 3000);
+            var grow = _burst.sizeOverLifetime; grow.enabled = true;
+            grow.size = new ParticleSystem.MinMaxCurve(1f, AnimationCurve.Linear(0f, 0.45f, 1f, 1f));
+            var fade = _burst.colorOverLifetime; fade.enabled = true;
+            var g = new Gradient();
+            g.SetKeys(new[] { new GradientColorKey(Color.white, 0f), new GradientColorKey(Color.white, 1f) },
+                      new[] { new GradientAlphaKey(1f, 0f), new GradientAlphaKey(0.8f, 0.5f), new GradientAlphaKey(0f, 1f) });
+            fade.color = new ParticleSystem.MinMaxGradient(g);
+        }
+        var e = new ParticleSystem.EmitParams { position = at, velocity = velocity, startSize = size, startLifetime = Mathf.Max(lastsS, 0.1f), rotation = Random.Range(0f, 360f),
+                                                startColor = new Color(0.95f, 0.97f, 1f, alpha) };
+        _burst.Emit(e, 1);
+    }
+    static ParticleSystem _burst;
+
     /// <summary>One shared spray system: droplets under gravity that die at the end of their arc.</summary>
     static ParticleSystem Spray()
     {
-        if (_spray != null) return _spray;
-        var go = new GameObject("water spray");
-        _spray = go.AddComponent<ParticleSystem>();
-        var main = _spray.main;
+        if (_spray == null) _spray = Make("water spray", 4000);
+        return _spray;
+    }
+
+    static ParticleSystem Make(string name, int most)
+    {
+        var go = new GameObject(name);
+        var made = go.AddComponent<ParticleSystem>();
+        var main = made.main;
         main.loop = false; main.playOnAwake = false; main.simulationSpace = ParticleSystemSimulationSpace.World;
-        main.gravityModifier = 1f; main.maxParticles = 4000;
-        var em = _spray.emission; em.enabled = false;
-        var sh = _spray.shape; sh.enabled = false;
+        main.gravityModifier = 1f; main.maxParticles = most;
+        var em = made.emission; em.enabled = false;
+        var sh = made.shape; sh.enabled = false;
         var r = go.GetComponent<ParticleSystemRenderer>();
         var shader = Shader.Find("Universal Render Pipeline/Particles/Unlit") ?? Shader.Find("Particles/Standard Unlit") ?? Shader.Find("Sprites/Default");
         if (shader != null)
@@ -95,7 +120,7 @@ public class IFWaterSplash : MonoBehaviour
                     dot.SetPixel(x, y, new Color(1f, 1f, 1f, Mathf.SmoothStep(1f, 0f, d)));
                 }
             dot.Apply();
-            var m = new Material(shader) { name = "water spray", mainTexture = dot, renderQueue = (int)UnityEngine.Rendering.RenderQueue.Transparent };
+            var m = new Material(shader) { name = name, mainTexture = dot, renderQueue = (int)UnityEngine.Rendering.RenderQueue.Transparent };
             m.SetOverrideTag("RenderType", "Transparent");
             m.SetFloat("_Surface", 1f);
             m.SetFloat("_SrcBlend", (float)UnityEngine.Rendering.BlendMode.SrcAlpha);
@@ -104,6 +129,6 @@ public class IFWaterSplash : MonoBehaviour
             m.EnableKeyword("_SURFACE_TYPE_TRANSPARENT");
             r.sharedMaterial = m;
         }
-        return _spray;
+        return made;
     }
 }

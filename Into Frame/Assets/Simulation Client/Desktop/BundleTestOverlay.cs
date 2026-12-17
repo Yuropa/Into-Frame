@@ -109,7 +109,8 @@ public class BundleTestOverlay : MonoBehaviour
 
     void Update()
     {
-        if (loader != null && loader.Loading) { _cover = 1f; _settle = 3; }
+        bool settling = _cover > 0f && WaterGrid.Active != null && WaterGrid.Active.Settling;
+        if (loader != null && (loader.Loading || settling)) { _cover = 1f; _settle = 3; }
         else if (_cover > 0f && _settle > 0) _settle--;
         else _cover = Mathf.Max(_cover - Mathf.Min(Time.unscaledDeltaTime, 0.05f) / 0.5f, 0f);
         bool block = _picker || _cover >= 1f;

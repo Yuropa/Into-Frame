@@ -10,9 +10,10 @@ import numpy as np
 from scipy.ndimage import distance_transform_edt, label
 
 BEACH_SLOPE = 0.07          # sand at the water's edge: 1 in 14
-BEACH_A = 0.22              # Dean's profile of a sandy shore, depth = A x^(2/3)
-ROCK_FOOT_M = 1.2           # water at the foot of a rock or a wall
+BEACH_A = 0.30              # Dean's profile of a sandy shore, depth = A x^(2/3)
+ROCK_FOOT_M = 2.0           # water at the foot of a rock or a wall
 ROCK_SLOPE = 0.15
+EDGE_CELLS = 10             # an open side's rim: ground under STEEP_M there is taken for more sea
 STEEP_M = 1.0               # ground this far over the water within a cell or two of it is a face, not a beach
 
 
@@ -28,7 +29,12 @@ def beyond(wet: np.ndarray, open_edges, land_m: np.ndarray | None = None) -> np.
     if open_edges[2]: out[:zs[0], :] = True
     if open_edges[3]: out[zs[-1] + 1:, :] = True
     if land_m is not None and out.any():
-        parts, _ = label(out | (~wet & ~np.isfinite(land_m)))
+        # the sheet's far rim is ragged, and what little ground shows there is no coast
+        low = ~wet & ~(land_m > STEEP_M)
+        near = np.zeros_like(wet)
+        for side, s in enumerate((np.s_[:, :xs[0] + EDGE_CELLS], np.s_[:, max(xs[-1] + 1 - EDGE_CELLS, 0):], np.s_[:zs[0] + EDGE_CELLS, :], np.s_[max(zs[-1] + 1 - EDGE_CELLS, 0):, :])):
+            if open_edges[side]: near[s] = True
+        parts, _ = label(out | (low & near) | (~wet & ~np.isfinite(land_m)))
         out = np.isin(parts, np.unique(parts[out]))
     return out
 
