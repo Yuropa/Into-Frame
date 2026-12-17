@@ -23,12 +23,14 @@ ctx: {"render": clip.render_asset(...) of the object, "ref_scale", "fps", "time_
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
 import numpy as np
 
+from physics.blocks import woody as blocks_woody
 from physics.probes import fits, measure, shots
 
 TAIL = (" The camera is completely static on a locked tripod. Plain empty studio background, constant even lighting, "
@@ -55,6 +57,9 @@ class Probe:
     read: Callable
     updates: Callable
     needs_render: bool = True
+    # several seeds of one question read together: combine(block, results, ctx) -> updates. The
+    # clips' own updates are then only proposed to the review, not applied one by one.
+    combine: Optional[Callable] = None
 
     def applies(self, block: dict) -> bool:
         return block.get("kind") in self.kinds and "mass_kg" in block
@@ -375,6 +380,97 @@ def _swing_updates(block, reading, ctx):
     return ups
 
 
+# ── a plant in a rising gale: does it snap, go over, or only bend ────────────
+
+# Told only that the wind is too strong, the video model bends every plant and lets it up again, so the
+# prompt has to say that it fails. It names both ways, in an order that turns with the seed, and the clip
+# chooses; a prompt that names only one is no evidence for how often it ends that way.
+SNAPS = re.compile(r"\b(snap|break|broke|crack|sever|detach)", re.I)
+TIPS = re.compile(r"\b(uproot|toppl|tips? over|roots? (tear|give|let|lift|pull)|(over|out) (at|from|by) the roots?)", re.I)
+
+
+def one_sided(prompt: str) -> bool:
+    return bool(SNAPS.search(prompt)) != bool(TIPS.search(prompt))
+
+
+def plant_name(block: dict) -> str:
+    sp = ((block.get("failure") or {}).get("species") or {}).get("v")
+    return str(sp or name_of(block)).split(";")[0].split(" / ")[0].strip().rstrip(".,").lower() or name_of(block)
+
+
+def _gale_plan(block, ctx):
+    r = ctx["render"]
+    if ctx.get("path"):                          # room on the lee side for it to lie down in
+        from pipeline.dynamics import clip as clip_mod
+        r = ctx.setdefault("wide_render", None) or clip_mod.render_asset(Path(ctx["path"]), size=(1024, 640))
+        ctx["wide_render"] = r
+    nm = plant_name(block)
+    stem = "trunk" if blocks_woody(block) else "stem"
+    ways = [f"the {stem} snaps and the broken top is blown away downwind", "the roots give way and the whole plant topples over to the right and lies on the ground"]
+    if int(ctx.get("seed") or 0) % 2:
+        ways.reverse()
+    prompt = (f"A single {nm}, {block['size_m'][1]:.1f} metres tall, rooted in plain flat ground, side view. A violent hurricane wind blows from the left "
+              f"and grows stronger every second, far beyond what the plant can withstand. It bends further and further to the right and shakes, and then "
+              f"it fails: either {ways[0]}, or {ways[1]}. It is the same plant throughout, with the same leaves and the same size. Only the wind moves it.")
+    return dict(shot=dict(image=r["image"], background=r["background"], size=r["size"], render=r), prompt=prompt, meta=dict(rising=True, plant=nm))
+
+
+def _gale_read(block, plan, video, ctx):
+    r = plan["shot"]["render"]
+    frames = measure.decode(Path(video), plan["shot"]["size"])
+    st = measure.standing(frames, r["mask"], r["base_px"])
+    out = measure.failure(st)
+    return {k: v for k, v in dict(out, redrawn=[round(st["h0_vs_drawn"], 2), round(st["a0_vs_drawn"], 2)]).items() if v is not None or k == "why"}
+
+
+def _gale_updates(block, reading, ctx):
+    if not reading.get("ok"):
+        return []
+    o = reading["outcome"]
+    ups = [dict(path=["failure", "outcome"], value=o, kind="threshold", conf=0.4, apply=False,
+                note={"snapped": "its top comes away and a stump stands", "over": "it goes down whole, from the foot", "bent": "it bends and is whole at the end"}[o]
+                + ": one vote among the seeds for failure.snap_share")]
+    if o == "snapped":
+        ups.append(dict(path=["failure", "snap_at"], value=reading["snap_at"], kind="ratio", conf=0.5, note="the stump's height over the plant's"))
+        if reading.get("lean_deg") is not None:
+            ups.append(dict(path=["failure", "lean_deg"], value=reading["lean_deg"], kind="angle", conf=0.4, unit="deg", note="the furthest it leans before it snaps"))
+    return ups
+
+
+def _gale_combine(block, results, ctx):
+    """The seeds of one plant together. Only clips the review accepted count, each only for the
+    kinds of reading the review trusts; a clip whose prompt named one ending only has no vote."""
+    from physics.probes.agent import allowed
+    votes, at, lean = [], [], []
+    for r in results:
+        reply = ((r.get("review") or {}).get("reply")) or {}
+        for u in r.get("updates") or []:
+            if not allowed(u, reply):
+                continue
+            leaf = u["path"][-1]
+            if leaf == "outcome" and not one_sided(r["prompt"]):
+                votes.append(u["value"])
+            elif leaf == "snap_at":
+                at.append(float(u["value"]))
+            elif leaf == "lean_deg":
+                lean.append(float(u["value"]))
+    ups = []
+    failed = [v for v in votes if v in ("snapped", "over")]
+    if len(failed) >= 3:                         # fewer say nothing about a share
+        n, k = len(failed), failed.count("snapped")
+        held = float(block["failure"]["snap_share"]["v"])
+        ups.append(dict(path=["failure", "snap_share"], value=(k + 2.0 * held) / (n + 2.0), kind="threshold", conf=min(0.3 + 0.05 * n, 0.6),
+                        note=f"{k} of {n} accepted clips that failed snapped, weighed with the earlier estimate {held:g} as two more"))
+    if at:
+        spread = max(at) - min(at)
+        ups.append(dict(path=["failure", "snap_at"], value=float(np.median(at)), kind="ratio", conf=0.6 if len(at) >= 2 and spread < 0.15 else 0.5,
+                        note=f"the stump's height over the plant's, median of {len(at)} clip(s)" + (f", {min(at):.2f}-{max(at):.2f}" if len(at) > 1 else "")))
+    if lean:
+        ups.append(dict(path=["failure", "lean_deg"], value=float(np.median(lean)), kind="angle", conf=0.4, unit="deg",
+                        note=f"the furthest it leans before it snaps, median of {len(lean)} clip(s); clips exaggerate, so a limit"))
+    return ups
+
+
 PROBES: dict[str, Probe] = {p.name: p for p in [
     Probe("sway_steady", "How does it lean and where does it bend in a steady breeze?", ("skeleton",), _sway_plan(False), _sway_read, _sway_updates),
     Probe("gust_response", "How far does a gust push it, and how does it come back?", ("skeleton",), _sway_plan(True), _sway_read, _gust_updates),
@@ -382,6 +478,8 @@ PROBES: dict[str, Probe] = {p.name: p for p in [
     Probe("slide_slope", "Does it slide on a slope a little steeper than its friction allows, and how readily?", ("rigid",), _slide_plan, _slide_read, _slide_updates),
     Probe("fall_drag", "In a long fall, does the air slow it to a steady speed?", ("rigid",), _fall_plan, _fall_read, _fall_updates),
     Probe("float_bob", "After a wave passes, how does it bob and settle?", ("floating",), _bob_plan, _bob_read, _bob_updates),
+    Probe("gale_failure", "In a gale that keeps rising, does it snap (and where), go over at the root, or only bend?", ("skeleton",),
+          _gale_plan, _gale_read, _gale_updates, combine=_gale_combine),
     Probe("swing", "Pulled aside and let go, how does it swing and die away?", ("skeleton",), _swing_plan, _swing_read, _swing_updates),
 ]}
 # what to ask when the agent posed nothing for an object that moves

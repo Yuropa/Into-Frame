@@ -429,6 +429,8 @@ from. `bodies` above stays for version 1 readers; where both speak, the block is
               "pins": [{"bone", "at": "head" | "tail", "to": "world"}],
               "freq_hz": V, "damping_ratio": V, "max_deflection_deg": V, "drag": {"cdA_m2": [per bone]},
               "sim": {mass-spring form, as "Skeleton" above plus "gravity" and "air_damping_per_s"}},
+ "failure": {"wind_ms": V, "spread": V, "snap_share": V, "snap_at": V, "piece_mass_kg": V,
+             "lean_deg": V, "species": V (text), "manner": V (text)},                       // rooted plants only
  "questions": [{"probe", "ask", "why"}], "probes": ["<probe id>"]}
 ```
 
@@ -438,6 +440,26 @@ for this object, having seen the photograph), `scaling` (a physical law applied 
 here: mass = density x volume, a frequency from size), `physics` (a law with nothing to choose: a
 pendulum's period, Archimedes) or `probe:<id>` (read from a generated clip; the note starts with
 the kind of reading in brackets: `[ratio]`, `[angle]`, `[count]`, `[threshold]` or `[clock]`).
+
+**How a plant fails** (`failure`, only on plants rooted in the ground; a bundle without it plays
+with the engine's defaults, which are also the priors here). Plants of one model do not all fail
+together: each draws its own strength, `wind_ms * exp(spread * n)`, n from a unit normal.
+
+- `wind_ms`: the gust, in m/s at the plant's own height (not at 10 m), that half of them do not
+  survive. Never from a clip: a generated clip shows no wind speed. `llm` is the agent's estimate
+  for the species and size it sees.
+- `spread`: the sigma of the natural log of that speed from one plant to the next.
+- `snap_share`: of those that fail, the share that snap, so the top comes away; the rest go over
+  at the root and stay attached.
+- `snap_at`: where it snaps, as a share of its height from the ground (0.1 to 0.75).
+- `piece_mass_kg`: the snapped top's mass at scale 1 (an instance's goes with its scale: cubed for wood,
+  squared for a soft stem).
+- `lean_deg` (optional): the furthest it leaned in a clip before it snapped.
+- `species`, `manner` (optional, text): what it was taken for and how such a plant fails.
+
+`snap_share`, `snap_at` and `lean_deg` may carry `probe:gale_failure:<id>`: several clips of the
+plant in a rising gale, each measured and reviewed on its own, then read together. `snap_share`
+needs at least three accepted clips in which it failed. The variants of a model share the result.
 
 - *kind*. `static`: a fixed collider. `rigid`: a free rigid body, asleep until touched, with the
   block's mass, centre of mass, friction (static, dynamic) and restitution. `skeleton`: held
@@ -461,6 +483,41 @@ the kind of reading in brackets: `[ratio]`, `[angle]`, `[count]`, `[threshold]` 
 - *questions* are what the agent asked a clip to show; *probes* the ids of the probe results
   that set a value here (`server/physics/probes/`; the run's `Physics Blocks/probes.json` has
   each one's prompt, clip, measurement and the agent's review).
+
+## sounds (optional)
+
+`manifest.sounds = {"file": "sounds.json", "version": 1}` and `sounds/*.ogg` (Ogg Vorbis, 48 kHz;
+one channel, the ambience two) when the run has a Soundscape (`server/pipeline/soundscape/`).
+A bundle without it is silent; the web viewer does not play it, Unity's `IFSound` does.
+
+```json
+{"version": 1, "frame": "GL", "full_scale_db": 80, "loop_rms_dbfs": -23, "ground": "stone", "planned_by": "agent" | "rules",
+ "materials": {"<model key>": "stone" | "metal" | "wood" | "glass" | "earth" | "gravel" | "plant" | "none"},
+ "sounds": [{"id", "role": "ambience" | "emitter" | "impact" | "splash" | "break", "level_db": 48, "prompt", "why",
+             "files": [{"file": "sounds/<id>_0.ogg", "source": "ltx2.3" | "synthesis", "seed"}],
+             "driven_by": "constant" | "wind" | "water" | "speed", "evidence": "visible" | "inferred", "name",   // ambience, emitter
+             "mode": "loop" | "occasional", "every_s", "audible_m", "place": "each" | "nearest", "points": [[x, y, z]], "movers": [0],   // emitter
+             "striker", "struck", "reference_j",                                                             // impact
+             "upto_j", "reference_j",                                                                        // splash
+             "stuff": "wood" | "stem", "event": "snap" | "fall"}]}                                            // break
+```
+
+- *Levels.* `level_db` is a sound pressure level: where the listener stands for `ambience`, at 1 m
+  from the source for everything else. Loops sit at `loop_rms_dbfs` in their files and hits peak near
+  full scale; `full_scale_db` is the level a player should put at full volume.
+- *ambience* has no direction. `evidence: "inferred"` marks what nothing in the photograph shows.
+- *emitter*. It sits on `movers` (indices in instances.json; the sound goes with them) and at
+  `points`. `each`: one source a point. `nearest`: the points are samples of one wide thing (a
+  river, a line of trees), heard from its nearest part. Falls off as 1 / distance, gone at
+  `audible_m`. `occasional` plays one of its files every `every_s` on average.
+- *driven_by*. `level_db` is for the scene as photographed. `wind`: follows the wind where the
+  sound is, against the scene's own (a doubling is about +12 dB). `water`: the waves. `speed`:
+  silent while its mover is still.
+- *impact*. The pair of classes that met, in either order; a key not in `materials` is `none`, the
+  terrain is `ground`. `level_db` is for a blow of `reference_j` joules; ten times the energy is +10 dB.
+- *splash*. The first entry whose `upto_j` is over the energy of the entry, else the last.
+- *source* says which were made by a model and which are synthesised from physics (`synth.py`).
+  No one has to have listened: files are cut and refused by measurement (`cut.py`).
 
 ## What the viewer reads, and asks for
 

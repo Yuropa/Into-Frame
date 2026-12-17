@@ -27,7 +27,8 @@ from physics.probes import library, measure
 
 # hard limits on what a clip may set, whatever it shows
 BOUNDS = {("restitution",): (0.0, 0.95), ("friction", "static"): (0.02, 1.5), ("friction", "dynamic"): (0.01, 1.5), ("wind", "cd"): (0.05, 2.5),
-          ("skeleton", "max_deflection_deg"): (1.0, 150.0), ("buoyancy", "heave_hz"): (0.02, 5.0)}
+          ("skeleton", "max_deflection_deg"): (1.0, 150.0), ("buoyancy", "heave_hz"): (0.02, 5.0),
+          ("failure", "snap_share"): (0.0, 1.0), ("failure", "snap_at"): (0.1, 0.75), ("failure", "lean_deg"): (3.0, 120.0)}
 
 
 def probe_id(key: str, probe: str, prompt: str, seed: int) -> str:
@@ -136,6 +137,14 @@ def apply(block: dict, result: dict) -> list[dict]:
         if path_touches(applied, "wind.cd"):
             for k in ("terminal_ms", "slides_at_ms", "tips_at_ms"):
                 block["wind"].pop(k, None)
+        if path_touches(applied, "failure.snap_at"):
+            # the same top, cut elsewhere: a crown tapers (the square), a soft stem's leaves do not
+            f = block["failure"]; was = next(a["was"] for a in applied if a["path"] == "failure.snap_at")
+            if isinstance(was, (int, float)) and "piece_mass_kg" in f and f["piece_mass_kg"]["src"] == "llm":
+                p = f["piece_mass_kg"]
+                m = float(p["v"]) * ((1 - float(f["snap_at"]["v"])) / max(1 - was, 0.05)) ** (2 if blocks_mod.woody(block) else 1)
+                f["piece_mass_kg"] = blocks_mod.V(min(m, float(block["mass_kg"]["v"])), "llm", min(p["conf"], 0.4), "kg",
+                                                  f"the agent's {p['v']:g} kg, moved to the break a clip showed")
         blocks_mod.fill_derived(block)
         sk = block.get("skeleton")
         if sk and path_touches(applied, "skeleton.max_deflection_deg") and sk.get("joints"):
@@ -147,6 +156,16 @@ def apply(block: dict, result: dict) -> list[dict]:
                     j["limit_deg"] = round(total, 2)
     result["applied"] = applied
     return applied
+
+
+def combine_results(probe: library.Probe, block: dict, results: list[dict], ctx: dict) -> dict:
+    """The seeds of one question as one result `apply` can take. `combine` has already dropped
+    whatever a clip's own review does not trust, so nothing passes here that a single clip could not."""
+    ups = probe.combine(block, [r for r in results if r["accepted"]], ctx)
+    ids = sorted(r["id"] for r in results if r["accepted"])
+    return dict(id=f"{probe.name}:{hashlib.sha256(json.dumps(ids).encode()).hexdigest()[:10]}", key=block["key"], probe=probe.name, clips=ids, updates=ups,
+                review=dict(by="the clips' own reviews", reply=dict(decision="accept" if ups else "reject", same_object=True, answers_question=True,
+                                                                  trust=dict(ratio=True, angle=True, timing=False))))
 
 
 def path_touches(applied: list[dict], path: str) -> bool:
@@ -173,7 +192,7 @@ def context_for(block: dict, run_dir: Path, fps: float, time_scale: Optional[flo
 
 
 def probe_run(run_dir: Path, out_dir: Path, cache_dir: Path, clips, only=None, probes=None, max_objects: int = 3, use_api: bool = True,
-              seeds=(0,), time_scale: Optional[float] = None, log: Callable[[str], None] = print) -> dict:
+              seeds=(0,), time_scale: Optional[float] = None, max_usd: Optional[float] = None, log: Callable[[str], None] = print) -> dict:
     """Blocks for the run, then probes on the objects that move. Writes physics_objects.json
     (blocks with probe values in) and probes.json (every result) to `out_dir`."""
     run_dir, out_dir = Path(run_dir), Path(out_dir)
@@ -190,6 +209,8 @@ def probe_run(run_dir: Path, out_dir: Path, cache_dir: Path, clips, only=None, p
             heads[b["base"]] = b
     order = sorted(heads.values(), key=lambda b: -(sum(o.get("instances", 0) for o in objs.values() if o["base"] == b["base"]) + (1000 if b.get("questions") else 0)))
     results = []
+    combined = []
+    spent = float((doc.get("agent") or {}).get("usd") or 0.0) if not (doc.get("agent") or {}).get("cached") else 0.0
     fps = float(getattr(clips, "fps", 24.0))
     for b in order[:max_objects]:
         ctx = context_for(b, run_dir, fps, time_scale)
@@ -205,17 +226,35 @@ def probe_run(run_dir: Path, out_dir: Path, cache_dir: Path, clips, only=None, p
             p = library.PROBES[name]
             if not p.applies(b) and not probes:
                 continue
+            mine = []
             for seed in seeds:
-                r = run_probe(p, b, ctx, clips, out_dir / b["key"], seed=seed, question=ask, cache_dir=cache_dir, use_api=use_api, log=log)
-                if r["accepted"]:
+                if max_usd is not None and spent + 0.04 > max_usd:       # a clip and its retry
+                    log(f"  {b['key']} {name}: stopped at seed {seed}, ${spent:.2f} of ${max_usd:.2f} spent")
+                    break
+                # a retry runs on seed + 1: seeds read together must not share clips, and keep theirs apart on disk
+                ctx["seed"] = seed
+                where = out_dir / b["key"] / f"seed{seed}" if p.combine and len(seeds) > 1 else out_dir / b["key"]
+                r = run_probe(p, b, ctx, clips, where, seed=seed * 100 if p.combine else seed, question=ask, cache_dir=cache_dir, use_api=use_api, log=log)
+                spent += sum(float((t.get("review") or {}).get("usd") or 0.0) for t in r["attempts"] if not (t.get("review") or {}).get("cached"))
+                mine.append(r)
+                if r["accepted"] and not p.combine:
                     for key, o in objs.items():                    # every variant of the model takes the reading
                         if o["base"] == b["base"]:
                             got = apply(o, json.loads(json.dumps(r))) if key != b["key"] else apply(o, r)
                 results.append(r)
+            if p.combine and mine:
+                c = combine_results(p, b, mine, ctx)
+                for key, o in objs.items():
+                    if o["base"] == b["base"]:
+                        got = apply(o, json.loads(json.dumps(c))) if key != b["key"] else apply(o, c)
+                combined.append(c)
+                log(f"  {b['key']} {name}: {sum(r['accepted'] for r in mine)} of {len(mine)} seeds accepted; applied {c['applied']}")
     doc["probes"] = results
+    doc["combined"] = combined
+    doc["spent_usd"] = round(spent, 4)
     doc["summary"] = blocks_mod.summary(objs, doc.get("agent"))
     doc["summary"]["probes"] = dict(run=len(results), accepted=sum(r["accepted"] for r in results),
-                                    changed=sum(bool(r["applied"]) for r in results), time_scale=time_scale)
+                                    changed=sum(bool(r["applied"]) for r in results) + sum(bool(c.get("applied")) for c in combined), time_scale=time_scale)
     (out_dir / "physics_objects.json").write_text(json.dumps(blocks_mod.strip_tracks(doc), indent=1))
     (out_dir / "probes.json").write_text(json.dumps(blocks_mod.strip_tracks(results), indent=1))
     return doc

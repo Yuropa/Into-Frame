@@ -298,6 +298,123 @@ def test_probe_loop_on_a_synthetic_clip():
         assert (Path(tmp) / "out" / "drop_bounce_0.jpg").is_file()
 
 
+def _agent_flower(**failure):
+    return dict(key="k", what_it_is="an iris", kind="skeleton", archetype="cantilever", material="plant tissue", density_kg_m3=700, solid_fraction=0.01, mass_kg=0.04,
+                friction_static=0.4, friction_dynamic=0.3, restitution=0.0, drag_coefficient=0.6, frontal_fill=0.25, stiffness_class="flexible", damping_ratio=0.1,
+                collider="none", questions=[], confidence=0.6, why="a flower",
+                failure=dict(dict(species="bearded iris", manner="the stalk kinks", wind_ms=15.0, spread=0.25, snap_share=0.4, snap_at=0.3, snapped_mass_share=0.5), **failure))
+
+
+def test_failure_prior_equals_the_engines_defaults():
+    # Unity, IFPlantBreak.Register: what it takes when a bundle has no failure section
+    t = blocks.from_prior("k", _rec("tree", "rooted", (6, 14, 6), 5000.0, "model"))
+    t["material"]["v"] = "green wood"; blocks.fill_derived(t); f = t["failure"]
+    assert [f[k]["v"] for k in ("wind_ms", "spread", "snap_share", "snap_at")] == [36.0, 0.18, 0.5, 0.35]
+    assert abs(f["piece_mass_kg"]["v"] - 5000 * 0.65 ** 2) < 1
+    r = _rec("flower", "rooted", (0.3, 0.7, 0.3), 0.3, "model"); r["physical"]["material"] = "plant tissue"
+    b = blocks.from_prior("k", r); f = b["failure"]
+    assert abs(f["wind_ms"]["v"] - 8 * (0.7 / 0.5) ** -0.25) < 0.01 and f["snap_share"]["v"] == 0.35 and f["snap_at"]["v"] == 0.5
+    assert abs(f["piece_mass_kg"]["v"] - 0.4 * b["wind"]["area_m2"]["v"] * 0.5) < 1e-4
+    assert all(f[k]["src"] in ("prior", "scaling") for k in f) and blocks.validate(b) == []
+    for other in (_rec(), _rec("flag", "rooted", (1.5, 1, 0.02), 0.4), _rec("boat", "floating", (12, 3, 4), 9000.0)):
+        assert "failure" not in blocks.from_prior("k", other)          # only what is rooted and grows
+
+
+def test_failure_from_the_agent_and_into_a_bundle():
+    r = _rec("flower", "rooted", (0.3, 0.7, 0.3), 0.3, "model")
+    b = blocks.from_prior("k", r); blocks.apply_agent(b, _agent_flower()); f = b["failure"]
+    assert f["wind_ms"]["v"] == 15.0 and f["wind_ms"]["src"] == "llm" and "not read from a clip" in f["wind_ms"]["note"]
+    assert f["species"]["v"] == "bearded iris" and abs(f["piece_mass_kg"]["v"] - 0.02) < 1e-6 and blocks.validate(b) == []
+    light = blocks.from_prior("k", dict(r, physical=dict(r["physical"]))); blocks.apply_agent(light, dict(_agent_flower(), mass_kg=1.0, density_kg_m3=10))
+    assert abs(light["failure"]["piece_mass_kg"]["v"] / (0.5 * min(1.0, light["mass_kg"]["v"])) - 1) < 1e-2      # half of the lighter of the two
+    odd = blocks.from_prior("k", r); blocks.apply_agent(odd, _agent_flower(wind_ms=400.0, snap_at=1.5))
+    assert odd["failure"]["wind_ms"]["src"] == "prior" and odd["failure"]["snap_at"]["src"] == "prior" and blocks.validate(odd) == []
+    bad = json.loads(json.dumps(b)); bad["failure"]["wind_ms"]["src"] = "probe:gale_failure:x"
+    assert any("no wind speed" in w for w in blocks.validate(bad))
+    old = {"objects": {"k_v1": blocks.compact(blocks.from_prior("k_v1", r)), "other": {"key": "other", "kind": "static"}}, "wind": {"n": 1}}
+    old["objects"]["k_v1"].pop("failure")
+    new, done = blocks.graft(old, {"k": b})
+    assert done == ["k_v1"] and new["objects"]["k_v1"]["failure"]["wind_ms"]["v"] == 15.0
+    new["objects"]["k_v1"].pop("failure")
+    assert new == old                                                  # nothing else moved
+
+
+def _plant_frames(ending, T=97, W=512, H=320):
+    """A drawn plant (stem and head) in a rising wind, rendered: it snaps at 0.4, goes over, or bends and comes back."""
+    import cv2
+    foot, h = (256, 275), 190.0
+    base_img = np.zeros((H, W, 3), np.uint8); base_img[:] = (206, 214, 222); base_img[foot[1]:] = (150, 150, 144)
+
+    def draw(img, a, b, deg, at=foot, drop=(0.0, 0.0)):
+        th = math.radians(deg); d = np.array([math.sin(th), -math.cos(th)]); o = np.array(at, float) + drop
+        p0, p1 = o + d * a * h, o + d * b * h
+        cv2.line(img, tuple(int(v) for v in p0), tuple(int(v) for v in p1), (40, 90, 40), 14)
+        for s in np.arange(0.3, 1.0, 0.14):
+            if a <= s <= b:
+                c = o + d * s * h
+                cv2.circle(img, tuple(int(v) for v in c), 20, (120, 40, 120), -1)
+    frames, mask = [], None
+    for t in range(T):
+        f = base_img.copy(); u = t / (T - 1)
+        if ending == "bent":
+            draw(f, 0, 1, 30 * math.sin(math.pi * u))
+        elif ending == "over":
+            draw(f, 0, 1, min(30 * u / 0.5, 30) if u < 0.5 else min(30 + 400 * (u - 0.5), 82))
+        elif u < 0.5:
+            draw(f, 0, 1, 50 * u)
+        else:
+            draw(f, 0, 0.4, 4); draw(f, 0.4, 1, 25 + 300 * (u - 0.5), drop=(900 * (u - 0.5), 30 * (u - 0.5)))
+        if t == 0:
+            mask = np.abs(f.astype(int) - base_img.astype(int)).max(axis=2) > 10
+        frames.append((f.astype(np.int16) + np.random.default_rng(t).integers(-6, 6, f.shape)).clip(0, 255).astype(np.uint8))
+    return np.array(frames), mask, foot
+
+
+def test_a_plants_ending_is_read_from_its_silhouette():
+    for ending in ("snapped", "over", "bent"):
+        fr, mask, foot = _plant_frames(ending)
+        r = measure.failure(measure.standing(fr, mask, foot))
+        assert r["ok"] and r["outcome"] == ending, (ending, r)
+        if ending == "snapped":
+            assert abs(r["snap_at"] - 0.4) < 0.1 and 12 < r["lean_deg"] < 35, r
+        if ending == "bent":
+            assert 20 < r["survived_lean_deg"] < 40, r
+    fr, mask, foot = _plant_frames("snapped")
+    hand = fr.copy(); hand[12:, 20:40, 0:120] = (190, 140, 110); hand[12:, 20:120, 60:150] = (190, 140, 110)
+    assert not measure.failure(measure.standing(hand, mask, foot))["ok"]          # a hand reaches in
+    other = fr.copy(); other[2:, 60:120, 200:320] = (60, 30, 30)
+    assert not measure.failure(measure.standing(other, mask, foot))["ok"]         # another plant from the first frames on
+
+
+def test_gale_seeds_vote_together():
+    r = _rec("flower", "rooted", (0.3, 0.7, 0.3), 0.3, "model")
+    b = blocks.from_prior("k", r); blocks.apply_agent(b, _agent_flower())
+    p = library.PROBES["gale_failure"]
+    trust = lambda ok=True: dict(reply=dict(decision="accept" if ok else "reject", same_object=True, answers_question=True, trust=dict(ratio=True, angle=True, timing=False)))
+
+    def res(i, o, at=None, ok=True, prompt="it bends until it gives way"):
+        reading = dict(ok=True, outcome=o, **(dict(snap_at=at, lean_deg=40.0) if at else {}))
+        return dict(id=f"gale_failure:{i}", prompt=prompt, reading=reading, updates=p.updates(b, reading, {}), review=trust(ok), accepted=ok)
+    two = base.combine_results(p, b, [res(0, "snapped", 0.5), res(1, "over")], {})
+    assert [".".join(u["path"]) for u in two["updates"]] == ["failure.snap_at", "failure.lean_deg"]         # two endings are no share
+    none = base.combine_results(p, b, [res(0, "snapped", 0.5, ok=False), res(1, "bent")], {})
+    assert none["updates"] == [] and base.apply(json.loads(json.dumps(b)), none) == []
+    rs = [res(0, "snapped", 0.5), res(1, "snapped", 0.56), res(2, "snapped", 0.52), res(3, "over"), res(4, "over"), res(5, "snapped", 0.5), res(6, "bent"),
+          res(7, "snapped", 0.1, ok=False), res(8, "snapped", 0.5, prompt="the stem snaps in two")]
+    c = base.combine_results(p, b, rs, {}); share = next(u for u in c["updates"] if u["path"][-1] == "snap_share")
+    assert abs(share["value"] - (4 + 2 * 0.4) / 8) < 1e-6, share                 # 4 of 6; the told one, the bent one and the rejected one have no vote
+    before = b["failure"]["piece_mass_kg"]["v"]
+    got = {g["path"] for g in base.apply(b, c)}
+    assert got == {"failure.snap_share", "failure.snap_at", "failure.lean_deg"} and b["failure"]["wind_ms"]["src"] == "llm"
+    assert b["failure"]["piece_mass_kg"]["v"] < before and blocks.validate(b) == []      # a higher break leaves a smaller top
+    ctx = dict(render=dict(image=np.zeros((8, 8, 3), np.uint8), background=None, size=(8, 8)))
+    first, second = (p.plan(b, dict(ctx, seed=i))["prompt"] for i in (0, 1))
+    assert first != second and not library.one_sided(first) and not library.one_sided(second) and library.one_sided("the stem snaps in two")
+    few = blocks.from_prior("k", r); blocks.apply_agent(few, dict(_agent_flower(), confidence=0.7))
+    base.apply(few, base.combine_results(p, few, rs[:4], {}))
+    assert few["failure"]["snap_share"]["src"] == "llm"                           # four seeds do not outweigh a surer agent
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in sorted(globals().items()):

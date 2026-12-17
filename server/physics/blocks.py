@@ -49,6 +49,8 @@ BODY_KIND = {"static": "static", "rooted": "skeleton", "floating": "floating", "
 SHAPE_CD = {"sphere": (0.47, 0.79), "box": (1.05, 1.0), "capsule": (0.8, 0.85), "convex": (0.9, 0.7), "mesh": (1.0, 0.7), "none": (1.0, 0.5)}
 POROUS = {"tree": (0.35, 0.45), "bush": (0.4, 0.5), "shrub": (0.4, 0.5), "flower": (0.6, 0.25), "plant": (0.6, 0.25), "reed": (0.8, 0.2),
           "grass": (0.8, 0.2), "grass_tuft": (0.8, 0.2), "railing": (1.2, 0.25), "bicycle": (1.0, 0.3), "tower": (1.2, 0.2)}
+PLANTS = ("tree", "bush", "shrub", "flower", "plant", "reed", "grass", "grass_tuft")       # rooted things a strong wind can break
+WIND_NOTE = "the gust at the plant's own height that half of them do not survive"
 CONF = {"geometry": 0.9, "physics": 0.9, "scaling": 0.5, "llm": 0.5, "prior": 0.3}
 
 
@@ -155,6 +157,69 @@ def fill_derived(b: dict) -> None:
             bu["heave_hz"] = V(math.sqrt(RHO_WATER * G * area / (1.5 * mass)) / (2 * math.pi), "scaling", 0.45, "Hz", "sqrt(rho g A_w / 1.5 m) / 2 pi (half its mass again in added water)")
         if _derived(bu.get("damping_ratio")):
             bu["damping_ratio"] = V(0.35, "prior", 0.3)
+    if is_plant(b):
+        fill_failure(b)
+    else:
+        b.pop("failure", None)
+
+
+def is_plant(b: dict) -> bool:
+    """A plant held by its root: the things the wind can break."""
+    return b.get("kind") == "skeleton" and b.get("class") in PLANTS and (b.get("skeleton") or {}).get("archetype", "cantilever") == "cantilever"
+
+
+def woody(b: dict) -> bool:
+    return "wood" in str((b.get("material") or {}).get("v") or "").lower()
+
+
+def fill_failure(b: dict) -> None:
+    """How a plant fails in a wind, where nobody has judged it: the same numbers the engine
+    takes when a bundle has none (Unity, IFPlantBreak.Register), so a prior changes nothing."""
+    f = b.setdefault("failure", {})
+    wood = woody(b); tall = float(b["size_m"][1])
+    if _derived(f.get("wind_ms")):
+        f["wind_ms"] = V(36.0 if wood else 8.0 * (max(tall, 0.1) / 0.5) ** -0.25, "prior", 0.2, "m/s", WIND_NOTE)
+    if _derived(f.get("spread")):
+        f["spread"] = V(0.18, "prior", 0.2, note="sigma of the natural log of that speed, from one plant to the next")
+    if _derived(f.get("snap_share")):
+        f["snap_share"] = V(0.5 if wood else 0.35, "prior", 0.2, note="share of the failures that snap; the rest go over at the root")
+    if _derived(f.get("snap_at")):
+        f["snap_at"] = V(0.35 if wood else 0.5, "prior", 0.2, note="where it snaps, as a share of its height")
+    if _derived(f.get("piece_mass_kg")):
+        left = 1.0 - float(f["snap_at"]["v"])
+        m = float(b["mass_kg"]["v"]) * left * left if wood else 0.4 * float(b["wind"]["area_m2"]["v"]) * left
+        f["piece_mass_kg"] = V(max(m, 0.001), "scaling", 0.2, "kg", "the snapped top at scale 1: " + ("mass x (1 - snap_at)^2" if wood else "0.4 kg per m2 of its face above the break"))
+
+
+def apply_failure(b: dict, a: dict, conf: float) -> None:
+    """The agent's reading of how this plant fails. Each number is an estimate from its species and size."""
+    d = a.get("failure")
+    if not is_plant(b) or "failure" not in b or not isinstance(d, dict):
+        return
+    f = b["failure"]
+    for k in ("species", "manner"):
+        if d.get(k):
+            f[k] = V(str(d[k])[:160], "llm", conf)
+
+    def num(name, lo, hi):
+        v = d.get(name)
+        return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and lo <= v <= hi else None      # out of range: the prior stands
+    lim = FAILURE_BOUNDS
+    for k, unit, note in (("wind_ms", "m/s", WIND_NOTE + "; the agent's estimate for this species and size, not read from a clip"),
+                          ("spread", "", "sigma of the natural log of that speed, from one plant to the next"),
+                          ("snap_share", "", "share of the failures that snap; the rest go over at the root"),
+                          ("snap_at", "", "where it snaps, as a share of its height")):
+        v = num(k, *lim[k])
+        if v is not None:
+            f[k] = V(v, "llm", conf, unit, note)
+    share = num("snapped_mass_share", 0.001, 0.95)
+    if share is not None:
+        # of the mass the agent itself gives the plant: the block's may be pulled up by the box it
+        # fills (a 40 g flower spike in a box of air), which would make the piece a brick
+        block = float(b["mass_kg"]["v"])                            # a smaller variant weighs less than the agent's one number
+        own = min(float(a.get("mass_kg") or 0) or block, block)
+        f["piece_mass_kg"] = V(max(share * own, 0.001), "llm", conf, "kg",
+                               f"the snapped top at scale 1: the agent's {share:g} of {own:.4g} kg")
 
 
 def _derived(v: Optional[dict]) -> bool:
@@ -184,6 +249,10 @@ def default_skeleton(b: dict, archetype: Optional[str] = None, stiffness_class: 
                            segments=3 if y > 0.6 else 2, max_deflection_deg=kw.get("max_deflection_deg", 25.0 if y > 3 else 45.0))
 
 
+# what any source may set, and what a block must hold (the engine clamps to the same)
+FAILURE_BOUNDS = {"wind_ms": (3.0, 90.0), "spread": (0.02, 0.6), "snap_share": (0.0, 1.0), "snap_at": (0.1, 0.75)}
+
+
 # ── the agent ────────────────────────────────────────────────────────────────
 
 TOOL = "record_physics"
@@ -208,8 +277,18 @@ AGENT_SCHEMA = {
         "damping_ratio": {"type": "number", "description": "Of its first sway, swing or bob mode: 0.02 (a steel sign on a chain) to 0.3 (a leafy crown, a hull in water)."},
         "max_deflection_deg": {"type": "number", "description": "skeleton: the most its tip or free end leans from rest in a strong gust before it would break or look wrong."},
         "collider": {"type": "string", "enum": ["none", "sphere", "capsule", "box", "convex", "mesh"]},
+        "failure": {"type": "object", "description": "Only for a plant rooted in the ground (tree, bush, flower, reed, grass): how it fails when the wind is too strong. Leave it out for everything else.",
+                    "properties": {
+            "species": {"type": "string", "description": "What species (or genus, or kind) it looks like in the photograph."},
+            "manner": {"type": "string", "description": "One sentence: how such a plant fails in a gale (the stem kinks, the trunk snaps below the crown, the root plate lifts...)."},
+            "wind_ms": {"type": "number", "description": "The 3-second gust speed, m/s, AT THE PLANT'S OWN HEIGHT (0.7 of the way up it, not at the 10 m of a weather report: at 0.4 m above open ground the wind is roughly half the 10 m wind), that half of the plants like this, healthy and in leaf or flower as shown, do not survive."},
+            "spread": {"type": "number", "description": "How much that speed varies from one such plant to the next: the standard deviation of its natural logarithm (0.1 very alike, 0.3 very mixed)."},
+            "snap_share": {"type": "number", "description": "Of those that fail, the share whose stem or trunk snaps so the top comes away. The rest go over at the root or at the foot of the stem and stay attached."},
+            "snap_at": {"type": "number", "description": "Where it snaps, as a share of its height from the ground (0.1-0.75)."},
+            "snapped_mass_share": {"type": "number", "description": "The share of the plant's above-ground mass that comes away when it snaps there (a conifer's top is a small share, a flower head may be half)."}},
+            "required": ["species", "manner", "wind_ms", "spread", "snap_share", "snap_at", "snapped_mass_share"]},
         "questions": {"type": "array", "maxItems": 2, "items": {"type": "object", "properties": {
-            "probe": {"type": "string", "enum": ["sway_steady", "gust_response", "drop_bounce", "slide_slope", "fall_drag", "float_bob", "swing"]},
+            "probe": {"type": "string", "enum": ["sway_steady", "gust_response", "drop_bounce", "slide_slope", "fall_drag", "float_bob", "swing", "gale_failure"]},
             "ask": {"type": "string", "description": "The question in one sentence: what about this object's motion you want to see."},
             "why": {"type": "string", "description": "Which value above you are least sure of and how the answer would change it."}},
             "required": ["probe", "ask", "why"]}},
@@ -227,7 +306,10 @@ SYSTEM = (
     "with the surfaces, drag with the shape. Then pose at most two questions per object that a short generated video "
     "clip of the object alone could answer (how far it leans in a breeze, how it settles after a gust, whether it "
     "bounces, how it bobs). Ask only where the answer would change a number you are unsure of; a clip can show the "
-    "shape and proportions of a motion far better than its speed."
+    "shape and proportions of a motion far better than its speed. For every plant rooted in the ground also fill "
+    "`failure`: name the species it looks like, say how such a plant fails in a gale, and at what gust. Judge it as a "
+    "forester or a botanist would, from what is known of that species at that size; the engine breaks plants one by "
+    "one by chance around your number, so give the true median, not a convenient one."
 )
 
 
@@ -240,7 +322,8 @@ def _agent_user(rows: list[dict]) -> str:
             "how far it leans, where it bends), gust_response (one gust then calm: how many swings to settle), drop_bounce (dropped "
             "on hard ground: how much it bounces), slide_slope (on a ramp: whether and how readily it slides), fall_drag (a long "
             "fall: whether the air slows it), float_bob (on water after a wave: how it bobs and settles), swing (a hanging thing "
-            "pulled aside and let go: its period against its length, how it dies away).")
+            "pulled aside and let go: its period against its length, how it dies away), gale_failure (a plant in a rising gale: "
+            "whether it snaps, goes over or only bends, and where it breaks; never at what wind).")
 
 
 def ask_agent(rows: list[dict], photo, cache_dir: Optional[Path], model_id: str = MODEL, no_api: bool = False, max_usd: float = 0.5) -> dict:
@@ -255,7 +338,7 @@ def ask_agent(rows: list[dict], photo, cache_dir: Optional[Path], model_id: str 
     ledger = SpendLedger(Path(cache_dir), run_cap_usd=max_usd) if cache_dir else None
     if ledger is not None:
         ledger.check(0.05 + 0.004 * len(rows), "physics blocks")
-    reply = PlanModel(model_id, no_api=no_api).read_photo(photo, SYSTEM, user, TOOL, AGENT_SCHEMA, max_tokens=min(1200 + 450 * len(rows), 16000),
+    reply = PlanModel(model_id, no_api=no_api).read_photo(photo, SYSTEM, user, TOOL, AGENT_SCHEMA, max_tokens=min(1200 + 620 * len(rows), 20000),
                                                           purpose="Record the physical set-up of each object and the questions a clip could answer.")
     if ledger is not None:
         ledger.record("Physics Blocks", reply, ck, "physical set-up of the built objects")
@@ -326,6 +409,11 @@ def apply_agent(b: dict, a: dict) -> list[str]:
             b["skeleton"] = sk
         else:
             b.pop("skeleton", None)
+        if is_plant(b):
+            fill_failure(b)
+            apply_failure(b, a, float(np.clip(a.get("confidence", 0.5), 0.1, 0.8)))      # its own: a doubtful mass says nothing about this
+        else:
+            b.pop("failure", None)
         if b["kind"] == "floating" and "buoyancy" in b:
             b["buoyancy"]["damping_ratio"] = V(float(np.clip(a.get("damping_ratio", 0.35), 0.05, 0.9)), "llm", conf)
     b["questions"] = [q for q in (a.get("questions") or []) if isinstance(q, dict) and q.get("probe")][:2]
@@ -459,6 +547,23 @@ def validate(b: dict) -> list[str]:
         bad.append("floating without buoyancy")
     if "friction" in b and float(b["friction"]["dynamic"]["v"]) > float(b["friction"]["static"]["v"]) + 1e-9:
         bad.append("dynamic friction above static")
+    f = b.get("failure")
+    if f is not None and not is_plant(b):
+        bad.append("failure on something that is not a rooted plant")
+    elif f is None and is_plant(b) and "mass_kg" in b:
+        bad.append("a rooted plant without failure")
+    elif f is not None:
+        for k, (lo, hi) in FAILURE_BOUNDS.items():
+            if k not in f:
+                bad.append(f"failure without {k}")
+            elif not lo <= float(f[k]["v"]) <= hi:
+                bad.append(f"failure.{k} {f[k]['v']} outside {lo}-{hi}")
+        if not float((f.get("piece_mass_kg") or {}).get("v") or 0) > 0:
+            bad.append("failure without a piece mass")
+        elif "mass_kg" in b and float(f["piece_mass_kg"]["v"]) > max(float(b["mass_kg"]["v"]), 0.001) * 1.0001 and f["piece_mass_kg"]["src"] != "scaling":
+            bad.append("the snapped piece outweighs the plant")
+        if str(f.get("wind_ms", {}).get("src", "")).startswith("probe"):
+            bad.append("failure.wind_ms from a clip (a clip shows no wind speed)")
     return bad
 
 
@@ -467,6 +572,26 @@ def compact(b: dict) -> dict:
     mass-spring form kept (the engine may run it where joints do not fit), run-only fields dropped."""
     out = {k: v for k, v in b.items() if k not in ("base", "scene_kind", "file", "instances", "density_kg_m3", "volume_m3")}
     return strip_tracks(out)
+
+
+def graft(physics: dict, objects: dict, section: str = "failure") -> tuple[dict, list[str]]:
+    """A bundle's physics.json with one section of its object blocks taken from newer blocks and
+    nothing else touched. Returns it and the keys that got the section. A model the blocks do not
+    have takes its base model's."""
+    import re
+    out = json.loads(json.dumps(physics)); done = []
+    for key, b in (out.get("objects") or {}).items():
+        src = objects.get(key) or objects.get(re.sub(r"_v\d+$", "", key))
+        if src is None or src.get(section) is None:
+            continue
+        b[section] = strip_tracks(src[section])
+        if section == "failure" and "mass_kg" in b:                  # the bundle keeps its own mass: the piece stays under it
+            p = b[section]["piece_mass_kg"]
+            p["v"] = _round(min(float(p["v"]), max(float(b["mass_kg"]["v"]), 0.001)))
+        b["probes"] = list(b.get("probes") or []) + [i for i in src.get("probes") or [] if i not in (b.get("probes") or [])
+                                                     and any(str(v.get("src")) == f"probe:{i}" for v in walk_values(b[section]))]
+        done.append(key)
+    return out, done
 
 
 def to_gl(b: dict) -> dict:

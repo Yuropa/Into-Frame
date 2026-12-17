@@ -5,12 +5,14 @@
     scripts/physics-probe.py blocks output/<run> --out scratch/phys2/<name> [--no-api]
     scripts/physics-probe.py run output/<run> --out scratch/phys2/<name> [--only KEY ...] [--probes sway_steady ...]
                              [--max-objects 3] [--no-api] [--seeds 0]
+    scripts/physics-probe.py graft <bundle>/physics.json <physics_objects.json> --out <new physics.json> [--section failure]
     scripts/physics-probe.py list
 
 calibrate   reference objects with known physics (a dropped ball, a pendulum): does the clip keep time?
 blocks      the physics block of every built object of a run (priors + one agent call), no video
 run         blocks, then for the objects that move the agent poses questions, probes answer them with
             clips, and the answers go into the blocks (physics_objects.json)
+graft       a copy of a bundle's physics.json with one section of its blocks taken from newer ones
 Video needs the GPU: run under `flock scratch/gpu.lock`. The run directory is only read.
 """
 import argparse
@@ -37,6 +39,9 @@ def main():
     r = sub.add_parser("run"); r.add_argument("run"); r.add_argument("--out", required=True); r.add_argument("--only", nargs="*")
     r.add_argument("--probes", nargs="*"); r.add_argument("--max-objects", type=int, default=3); r.add_argument("--no-api", action="store_true")
     r.add_argument("--seeds", nargs="*", type=int, default=[0]); r.add_argument("--no-video", action="store_true")
+    r.add_argument("--max-usd", type=float, default=None, help="stop asking for clips when the reviews (and the blocks' call) have cost this much")
+    g = sub.add_parser("graft"); g.add_argument("bundle_physics"); g.add_argument("objects"); g.add_argument("--out", required=True)
+    g.add_argument("--section", default="failure")
     sub.add_parser("list")
     dl = sub.add_parser("download", help="fetch a video backend's weights with the pipeline's own mechanism"); dl.add_argument("--video-model", default="wan22_5b")
     for p in (c, r):
@@ -54,6 +59,17 @@ def main():
         from physics.probes import library
         for name, p in library.PROBES.items():
             print(f"{name:14s} {p.question}")
+        return 0
+    if a.cmd == "graft":
+        from physics import blocks
+        doc, done = blocks.graft(json.loads(Path(a.bundle_physics).read_text()), json.loads(Path(a.objects).read_text())["objects"], a.section)
+        bad = {k: blocks.validate(doc["objects"][k]) for k in done if blocks.validate(doc["objects"][k])}
+        if bad:
+            print("not written:", json.dumps(bad, indent=1))
+            return 1
+        Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(a.out).write_text(json.dumps(doc, separators=(",", ":")))
+        print(f"{a.section} on {len(done)} of {len(doc['objects'])} objects -> {a.out}")
         return 0
     if a.cmd == "calibrate":
         from physics.probes import calibrate
@@ -75,7 +91,7 @@ def main():
     clips = None if a.no_video else clip_maker(a)
     try:
         doc = base.probe_run(Path(a.run), Path(a.out), ROOT / "cache" / "physics_blocks", clips, only=a.only, probes=a.probes,
-                             max_objects=a.max_objects, use_api=not a.no_api, seeds=tuple(a.seeds))
+                             max_objects=a.max_objects, use_api=not a.no_api, seeds=tuple(a.seeds), max_usd=a.max_usd)
     finally:
         if clips is not None:
             clips.close()
