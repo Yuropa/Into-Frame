@@ -40,6 +40,8 @@ class WaterParams:
     level_m: float = 0.0             # the rest surface (GL y)
     depth_cap_m: float = 8.0         # depth used for a pipe's cross-section (bounds the wave speed)
     damp_per_s: float = 0.05         # flux decay (viscosity, breaking)
+    bed_drag: float = 0.0            # quadratic friction on the bed (sand about 0.01, felt in shallow water)
+    soak_m_s: float = 0.0            # water left on the shore soaks in (WaterSim.compute: 0.01 with a shore)
     sponge_cells: int = 10           # open edges: this many cells relax to rest
     sponge_tau_s: float = 1.5
     open_edges: tuple = (True, True, True, True)   # -x, +x, -z, +z
@@ -244,6 +246,9 @@ class WaterField:
             s = p.wind_gain * p.wind_drag * RHO_AIR / RHO_W * np.hypot(wu, wv) * dx * dt * (h > 0.05)
             fr += s * wu; fl -= s * wu; fb += s * wv; ft -= s * wv
         damp = np.exp(-p.damp_per_s * dt)
+        if p.bed_drag > 0:                     # a film of water drags on the bed, deep water hardly
+            hf = np.maximum(h, 0.02)
+            damp = damp / (1.0 + dt * p.bed_drag * np.hypot(fr - fl, fb - ft) / (dx * hf * hf))
         fr = np.maximum(fr, 0.0) * damp; fl = np.maximum(fl, 0.0) * damp
         fb = np.maximum(fb, 0.0) * damp; ft = np.maximum(ft, 0.0) * damp
         fr[:, -1] = 0.0; fl[:, 0] = 0.0; fb[-1, :] = 0.0; ft[0, :] = 0.0
@@ -255,6 +260,8 @@ class WaterField:
         inflow[:, 1:] += fr[:, :-1]; inflow[:, :-1] += fl[:, 1:]
         inflow[1:, :] += fb[:-1, :]; inflow[:-1, :] += ft[1:, :]
         h = np.maximum(h + dt * (inflow - (fl + fr + ft + fb)) / (dx * dx), 0.0)
+        if p.soak_m_s > 0:
+            h = np.where(self.h_rest > 0, h, np.maximum(h - p.soak_m_s * dt, 0.0))
         # 3. Edge
         if self.sponge.any():
             target = self.h_rest

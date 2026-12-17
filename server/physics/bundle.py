@@ -24,6 +24,7 @@ import numpy as np
 
 from .wind import WindParams
 from .water import WaterParams
+from .shore import shore_bed
 from .skeleton import prior_skeleton, modal_reduce
 from . import plant
 
@@ -408,10 +409,29 @@ def build(bundle: Path, run: Path | None = None, wind_n: int = 128, wind_size_m:
                     B = B if side < 2 else B.T
                     sponge = np.maximum(sponge, B)
             edges.append(is_open)
+        if kind == "sea":
+            # The side the swell runs toward is the coast, however the sheet happens to touch its box there.
+            for side, out_n in enumerate(((-1, 0), (1, 0), (0, -1), (0, 1))):
+                if edges[side] and out_n[0] * swell_dir[0] + out_n[1] * swell_dir[1] > 0.5:
+                    edges[side] = False
+            k = np.arange(m)
+            xs, zs = np.where(wet.any(0))[0], np.where(wet.any(1))[0]
+            near = [np.broadcast_to(v, (m, m)) for v in ((k - xs[0])[None, :], (xs[-1] - k)[None, :], (k - zs[0])[:, None], (zs[-1] - k)[:, None])]
+            sponge = np.max([np.clip(1.0 - near[s] / sponge_cells, 0.0, 1.0) * edges[s] for s in range(4)], 0)
+            # The real ground over the water line, and a bed that shelves to it.
+            land = np.full((m, m), np.nan)
+            for nd in (env.g["nodes"] if env is not None else []):
+                if (nd.get("extras") or {}).get("role") in ("terrain", "formation", "wall"):
+                    Q = env.surface_points(0.5 * wdx, nd)
+                    if len(Q):
+                        g, c = _scatter(m, worg, wdx, Q[:, 0], Q[:, 2], Q[:, 1])
+                        land = np.fmax(land, np.where(c > 0, g - level, np.nan))
+            bed = level + shore_bed(wet, land, wdx, cap, edges)
         sponge = sponge * wet
         mwat = motion.get("water") or {}
         prm = WaterParams(n=m, size_m=size, origin=worg, level_m=level, depth_cap_m=cap, kind=kind,
-                          open_edges=tuple(edges), sponge_cells=sponge_cells, swell_amp_m=0.25 if kind == "sea" else 0.0,
+                          open_edges=tuple(edges), sponge_cells=sponge_cells, swell_amp_m=0.5 if kind == "sea" else 0.0,
+                          bed_drag=0.01 if kind == "sea" else 0.0, soak_m_s=0.01 if kind == "sea" else 0.0, damp_per_s=0.005 if kind == "sea" else 0.05,
                           swell_period_s=float(mwat.get("swellPeriodS") or 10.0), swell_dir=swell_dir)
         (bundle / "physics_water.bin").write_bytes(np.concatenate([bed[None], cur, sponge[None]]).astype("<f4").tobytes())
         bodies = []
@@ -444,7 +464,7 @@ def build(bundle: Path, run: Path | None = None, wind_n: int = 128, wind_size_m:
                            "underway": mo.get("type") == "floating_underway"})
         water_json = prm.to_json()
         water_json.update({"file": "physics_water.bin", "layout": ["bed", "currentX", "currentZ", "sponge"], "bodies": bodies,
-                           "wetCells": int(wet.sum())})
+                           "wetCells": int(wet.sum()), "shore": kind == "sea"})
         log(f"physics: water {m}x{m} at {wdx:.2f} m ({kind}), {int(wet.sum())} wet cell(s), depth to {cap:.0f} m, "
             f"{prm.substeps()} substep(s) of {prm.dt / prm.substeps() * 1000:.1f} ms, {len(bodies)} floating bod(ies)")
 

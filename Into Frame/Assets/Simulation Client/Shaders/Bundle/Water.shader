@@ -12,6 +12,10 @@ Shader "IntoFrame/Bundle/Water"
         [NoScaleOffset] _ConeTex ("Photographed cone patch", 2D) = "grey" {}
         _ConeRect ("Patch rect (u0, v0, u1, v1; v from the top)", Vector) = (0, 0, 1, 1)
         _ConeOn ("Patch on", Float) = 0
+        [HideInInspector] _Shore ("The sheet under the shore", Float) = 0
+        [HideInInspector] _SrcBlend ("", Float) = 1
+        [HideInInspector] _DstBlend ("", Float) = 0
+        [HideInInspector] _ZWrite ("", Float) = 1
         _IFShade ("Scene shade taken (lighting.glsl)", Float) = 0.5
     }
     SubShader
@@ -22,6 +26,8 @@ Shader "IntoFrame/Bundle/Water"
             Name "BundleWater"
             Tags { "LightMode" = "UniversalForward" }
             Cull Off
+            Blend [_SrcBlend] [_DstBlend]
+            ZWrite [_ZWrite]
 
             HLSLPROGRAM
             #pragma target 3.5
@@ -45,6 +51,10 @@ Shader "IntoFrame/Bundle/Water"
                 float4 _ConeRect;
                 float  _ConeOn;
                 float  _IFShade;
+                float  _Shore;
+                float  _SrcBlend;
+                float  _DstBlend;
+                float  _ZWrite;
             CBUFFER_END
 
             // The photographed water in linear RGB (an sRGB texture reads back linear). water.glsl
@@ -148,6 +158,8 @@ Shader "IntoFrame/Bundle/Water"
                 w.vel = i.current;
                 w.shore = i.shoreSwell.x;
                 w.swell = i.shoreSwell.yz;
+                // a simulated surf takes the place of the painted one
+                if (_IF_WavesP.w > 0.5) { w.shore = 60.0; w.swell.y = 0.0; }
                 w.sea = _IsSea;
                 w.t = _IF_Time;
                 w.wind = IF_WaterWind(w.wpos.xz);
@@ -175,7 +187,16 @@ Shader "IntoFrame/Bundle/Water"
                 }
                 float2 ripple = IF_Ripples(w.wpos.xz).xy;
                 rgb *= 1.0 + clamp(-dot(ripple, _IF_SunDirGL.xz) * 2.5, -0.45, 0.45);
-                return half4(rgb * _IF_Exposure, 1.0);
+                float a = 1.0;
+                if (_Shore > 0.5)
+                {
+                    // a film over sand shows the sand, its foam does not
+                    float2 uv = (w.wpos.xz - _IF_WaterRect.xy) * _IF_WaterRect.z;
+                    float deep = _IF_WaterRect.w > 0.5 ? SAMPLE_TEXTURE2D_LOD(_IF_WaterTex, sampler_IF_WaterTex, uv, 0).g : 0.0;
+                    a = smoothstep(0.005, 0.03, deep) * max(lerp(0.35, 1.0, smoothstep(0.03, 0.35, deep)), IF_FoamAt(w.wpos.xz));
+                    clip(a - 0.01);
+                }
+                return half4(rgb * _IF_Exposure, a);
             }
             ENDHLSL
         }

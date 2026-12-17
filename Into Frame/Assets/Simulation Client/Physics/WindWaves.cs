@@ -13,7 +13,7 @@ public class WindWaves : MonoBehaviour
 {
     public static WindWaves Active { get; private set; }
     const int N = 256, Trains = 48;
-    const float G = 9.81f, FoamLastsS = 4f, SplitM = 1.6f;
+    const float G = 9.81f, FoamLastsS = 2.5f, SplitM = 1.6f;
 
     [Tooltip("Multiplies the height of the wind's waves (1 is the estimate).")]
     [Range(0f, 4f)] public float gain = 1f;
@@ -74,7 +74,7 @@ public class WindWaves : MonoBehaviour
     {
         if (!Ready || _water == null) return;
         bool on = _water.simulate && _water.Ready;
-        Shader.SetGlobalVector(IdP, new Vector4(1f / _size[0], 1f / _size[1], on ? 1f : 0f, 0f));
+        Shader.SetGlobalVector(IdP, new Vector4(1f / _size[0], 1f / _size[1], on ? 1f : 0f, on && _water.HasShore ? 1f : 0f));
         if (!on) return;
         float dt = Mathf.Min(Time.deltaTime, 0.1f);
         var wind = WindGrid.Active;

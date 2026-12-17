@@ -650,6 +650,7 @@ public class BundleSceneLoader : MonoBehaviour
     {
         var parent = new GameObject("water").transform;
         parent.SetParent(_root.transform, false);
+        bool made = false;
         foreach (var p in glb.pieces)
         {
             var m = new Material(shader) { name = $"water {p.name}" };
@@ -666,6 +667,17 @@ public class BundleSceneLoader : MonoBehaviour
             m.SetFloat("_IFShade", BundleJson.F(p.extras, "shade", 0.5f));   // a boat's shadow on it
             _owned.Add(m);
             Spawn(parent, p.name, p.mesh, m, null, ShadowCastingMode.Off, true);
+            // The same water under the shore, for the simulation to bring up over it.
+            var shore = !made && _physics != null && _physics.Water != null ? _physics.Water.ShoreMesh() : null;
+            if (shore == null) continue;
+            made = true;
+            var ms = new Material(m) { name = "water shore", renderQueue = (int)RenderQueue.Transparent - 10 };
+            ms.SetFloat("_Shore", 1f);
+            ms.SetFloat("_SrcBlend", (float)BlendMode.SrcAlpha);
+            ms.SetFloat("_DstBlend", (float)BlendMode.OneMinusSrcAlpha);
+            ms.SetFloat("_ZWrite", 0f);
+            _owned.Add(ms);
+            Spawn(parent, "shore", shore, ms, null, ShadowCastingMode.Off, true);
         }
     }
 

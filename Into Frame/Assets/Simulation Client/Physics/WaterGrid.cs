@@ -72,7 +72,9 @@ public class WaterGrid : MonoBehaviour
     static readonly Vector4[] Trains = { new Vector4(0.45f, 1f, 0f, 0f), new Vector4(0.25f, 1.17f, 11f, 1.9f), new Vector4(0.18f, 0.87f, -14f, 4.1f), new Vector4(0.12f, 0.76f, 21f, 2.7f) };
     readonly Vector4[] _seaIn = new Vector4[5];
     readonly float[] _seaPhase = { 0f, 0f, 1.9f, 4.1f, 2.7f };
-    float _edgeSpeed = 3f, _seaWind = -1f;
+    float _edgeSpeed = 3f, _seaWind = -1f, _bedDrag;
+    /// <summary>The bed goes on over the water line as the real ground (server/physics/shore.py): water runs up it.</summary>
+    public bool HasShore { get; private set; }
     /// <summary>Counts the surfaces read back from the GPU.</summary>
     public int SurfaceFrame { get; private set; }
     ComputeShader _cs;
@@ -105,6 +107,8 @@ public class WaterGrid : MonoBehaviour
         _windGain = BundleJson.F(water, "wind_gain", 30f);
         _sea = BundleJson.S(water, "kind", "river") == "sea";
         if (_sea) _damp = Mathf.Min(_damp, 0.005f);       // a sea's waves cross a cove without fading
+        _bedDrag = BundleJson.F(water, "bed_drag", 0f);
+        HasShore = BundleJson.B(water, "shore");
         _swellAmp = BundleJson.F(water, "swell_amp_m", 0f);
         _swellPeriod = Mathf.Max(BundleJson.F(water, "swell_period_s", 10f), 0.5f);
         _swellTau = Mathf.Max(BundleJson.F(water, "swell_tau_s", 0.25f), 1e-3f);
@@ -190,6 +194,72 @@ public class WaterGrid : MonoBehaviour
             }
     }
 
+    /// <summary>The water's sheet carried on under the shore at the rest level, as far as water could run
+    /// (GL-frame uv of the panorama about the origin, like water.glb's); the simulation lifts it out of
+    /// the ground. Null where the bed has no shore. Vertices are relative to the root.</summary>
+    public Mesh ShoreMesh(float highestM = 2.5f, float farthestM = 30f)
+    {
+        if (!HasShore || _bed == null) return null;
+        int far = Mathf.CeilToInt(farthestM / _dx);
+        var steps = new int[_n * _n];                          // cells from the water over ground low enough, + 1
+        var queue = new Queue<int>();
+        for (int i = 0; i < steps.Length; i++) if (_bed[i] < _level) { steps[i] = 1; queue.Enqueue(i); }
+        var cells = new List<int>();
+        while (queue.Count > 0)
+        {
+            int i = queue.Dequeue(), x = i % _n, z = i / _n;
+            bool land = _bed[i] >= _level, rim = false;
+            if (land) cells.Add(i);
+            for (int d = 0; d < 4; d++)
+            {
+                int xx = x + (d == 0 ? 1 : d == 1 ? -1 : 0), zz = z + (d == 2 ? 1 : d == 3 ? -1 : 0);
+                if (xx < 0 || zz < 0 || xx >= _n || zz >= _n) continue;
+                int j = zz * _n + xx;
+                if (_bed[j] >= _level) rim = true;
+                if (steps[j] != 0 || steps[i] > far || _bed[j] > _level + highestM) continue;
+                steps[j] = steps[i] + 1;
+                queue.Enqueue(j);
+            }
+            if (!land && rim) cells.Add(i);                    // under the sheet's own ragged edge, to close it
+        }
+        const int Sub = 2;
+        int row = _n * Sub + 1;
+        var seen = new Dictionary<int, int>();
+        var v = new List<Vector3>(); var uv = new List<Vector2>(); var tri = new List<int>();
+        int Corner(int gx, int gz, float uNear)
+        {
+            float px = _origin.x + gx * _dx / Sub, pz = _origin.y + gz * _dx / Sub;
+            float u = Mathf.Repeat(Mathf.Atan2(px, -pz) / (2f * Mathf.PI), 1f);
+            bool over = u < uNear - 0.5f, under = u > uNear + 0.5f;        // the panorama's seam runs through this cell
+            int key = gz * row + gx;
+            if (!over && !under && seen.TryGetValue(key, out int at)) return at;
+            float r = Mathf.Sqrt(px * px + _level * _level + pz * pz);
+            v.Add(new Vector3(-px, _level - 0.01f, pz));
+            uv.Add(new Vector2(u + (over ? 1f : under ? -1f : 0f), 0.5f + Mathf.Asin(_level / Mathf.Max(r, 1e-3f)) / Mathf.PI));
+            if (!over && !under) seen[key] = v.Count - 1;
+            return v.Count - 1;
+        }
+        foreach (int i in cells)
+        {
+            int x = i % _n * Sub, z = i / _n * Sub;
+            float mid = Mathf.Repeat(Mathf.Atan2(_origin.x + (x + 1) * _dx / Sub, -(_origin.y + (z + 1) * _dx / Sub)) / (2f * Mathf.PI), 1f);
+            for (int b = 0; b < Sub; b++)
+                for (int a = 0; a < Sub; a++)
+                {
+                    int p = Corner(x + a, z + b, mid), q = Corner(x + a + 1, z + b, mid), r = Corner(x + a + 1, z + b + 1, mid), s = Corner(x + a, z + b + 1, mid);
+                    tri.Add(p); tri.Add(q); tri.Add(r); tri.Add(p); tri.Add(r); tri.Add(s);
+                }
+        }
+        if (tri.Count == 0) return null;
+        var mesh = new Mesh { name = "shore", indexFormat = IndexFormat.UInt32 };
+        mesh.SetVertices(v); mesh.SetUVs(0, uv);
+        mesh.SetUVs(1, new List<Vector2>(new Vector2[v.Count]));
+        mesh.SetUVs(2, new List<Vector4>(new Vector4[v.Count]));
+        mesh.SetTriangles(tri, 0);
+        var box = mesh.bounds; box.Expand(new Vector3(0f, 8f, 0f)); mesh.bounds = box;       // the simulation moves it
+        return mesh;
+    }
+
     // What the open sea sends in: the swell the bundle carries and the waves the wind has raised out
     // there, whichever way the cove faces; every train on its own clock, so no change of wind jumps.
     void Sea(float h)
@@ -226,7 +296,7 @@ public class WaterGrid : MonoBehaviour
         _cs.SetVector("_Origin", new Vector4(_origin.x, _origin.y, 0f, 0f));
         _cs.SetVector("_Params", new Vector4(_level, _depthCap, _damp, _spongeTau));
         _cs.SetVector("_Swell", new Vector4(_swellAmp * swellScale, _swellPeriod, _swellDir.x, _swellDir.y));
-        _cs.SetVector("_Swell2", new Vector4(EdgeTauS, _sea ? 1f : 0f, 0f, 0f));
+        _cs.SetVector("_Swell2", new Vector4(EdgeTauS, _sea ? 1f : 0f, HasShore ? 1f : 0f, _bedDrag));
         var wind = WindGrid.Active;
         bool windOn = wind != null && wind.Ready && wind.simulate;
         _cs.SetVector("_WindParams", new Vector4(_windGain * windScale * _windDrag * RhoAir / RhoW, windOn ? 1f : 0f, 0f, 0f));

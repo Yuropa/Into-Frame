@@ -34,7 +34,7 @@ float4 _Params;                     // level, depth cap, flux damping per s, spo
 float4 _WindParams;                 // wind_gain * wind_drag * rho_air / rho_w, wind grid on (1/0)
 float4 _WindRect;                   // wind grid x0, z0, 1 / dx, n
 float4 _Swell;                      // amplitude m, period s, dir x, dir z
-float4 _Swell2;                     // swell tau s, sea (1/0)
+float4 _Swell2;                     // swell tau s, sea (1/0), the bed runs on over the shore (1/0), drag on the bed
 float4 _Sea[5];                     // what comes in at a sea's open edge: amplitude m, phase, wave number (x, z)
 int    _BodyCount;
 float4 _BodyA[MAX_BODIES];          // x, z, sin yaw, cos yaw   (forward = (sin yaw, cos yaw))
@@ -115,6 +115,9 @@ void Flux(uint3 id : SV_DispatchThreadID)
         f.y += s * wv.x; f.x -= s * wv.x; f.w += s * wv.y; f.z -= s * wv.y;
     }
     f = max(f, 0.0) * exp(-_Params.z * _Dt);
+    // a film of water drags on the bed, deep water hardly
+    float film = max(h, 0.02);
+    f /= 1.0 + _Dt * _Swell2.w * length(float2(f.y - f.x, f.w - f.z)) / (_Dx * film * film);
     if (p.x == 0) f.x = 0.0;
     if (p.x == _N - 1) f.y = 0.0;
     if (p.y == 0) f.z = 0.0;
@@ -152,6 +155,7 @@ void Depth(uint3 id : SV_DispatchThreadID)
         }
         h += (max(target, 0.0) - h) * (1.0 - exp(-_Dt / tau)) * sponge;
     }
+    if (_Swell2.z > 0.5 && rest <= 0.0) h = max(h - 0.01 * _Dt, 0.0);      // what is left on the sand soaks in
     _HOut[p] = float4(h, 0, 0, 0);
 }
 
@@ -177,5 +181,23 @@ void Drift(uint3 id : SV_DispatchThreadID)
         h = max(rest + Pert(float2(p) - st.gb * _Dt / _Dx), 0.0);
     _HOut[p] = float4(h, 0, 0, 0);
     float load = Load(p);
-    _Surface[p] = float4(h > 1e-4 ? st.r + h - _Params.x : 0.0, h, load, rest > 0.0 ? 1.0 : 0.0);
+    float eta = h > 1e-4 ? st.r + h - _Params.x : 0.0;
+    // Over a shore the sheet goes on under the ground, and comes up out of it with the water.
+    // Dry, it lies just under the ground or at the height of the water beside it, whichever is lower:
+    // against a cliff it ends level.
+    if (_Swell2.z > 0.5 && rest <= 0.0)
+    {
+        float beside = 0.0;
+        bool found = false;
+        for (int j = -1; j <= 1; j++)
+            for (int i = -1; i <= 1; i++)
+            {
+                int2 q = clamp(p + int2(i, j), int2(0, 0), int2(_N - 1, _N - 1));
+                float hq = _HIn[q].r, top = _Static[q].r + hq - _Params.x;
+                if (hq > 0.05 && (!found || top > beside)) { beside = top; found = true; }
+            }
+        float ground = st.r - _Params.x;
+        eta = lerp(min(ground - 0.2, beside), ground + h, smoothstep(0.0, 0.05, h));
+    }
+    _Surface[p] = float4(eta, h, load, rest > 0.0 ? 1.0 : 0.0);
 }

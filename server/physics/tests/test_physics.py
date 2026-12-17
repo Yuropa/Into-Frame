@@ -80,6 +80,29 @@ def test_water_mass_conserved_and_stable_60s():
     return abs(w.volume() - v0) / v0
 
 
+def test_water_runs_up_a_beach_and_back():
+    """Waves from the open side flood ground over the water line, and a cliff's cells stay dry."""
+    from physics.shore import shore_bed
+    n, dx = 96, 1.2
+    wet = np.zeros((n, n), bool); wet[40:] = True
+    land = np.full((n, n), np.nan)
+    land[:40] = 0.05 * (40 - np.arange(40))[:, None] * dx
+    land[:40, :20] = 6.0
+    bed = shore_bed(wet, land, dx, 8.0, (False, False, False, True))
+    assert (bed[~wet] > 0).all() and (bed[wet] < 0).all() and bed[90, 60] < -2.0
+    sponge = np.zeros((n, n)); sponge[-10:] = np.linspace(0, 1, 10)[:, None]
+    f = WaterField(WaterParams(n=n, size_m=n * dx, kind="sea", swell_amp_m=0.5, swell_period_s=8.0, swell_dir=(0.0, -1.0), swell_tau_s=0.05,
+                               damp_per_s=0.005, bed_drag=0.01, soak_m_s=0.01, level_m=0.0), bed, sponge=sponge)
+    flooded = []
+    for i in range(3000):
+        f.step()
+        if i > 1500:
+            flooded.append(int((f.h[:40, 24:] > 0.03).sum()))
+    assert np.isfinite(f.h).all() and max(flooded) > 72 and min(flooded) < 0.7 * max(flooded), (min(flooded), max(flooded))
+    assert f.h[:39, :19].max() < 0.01
+    return min(flooded), max(flooded)
+
+
 def test_water_wave_speed():
     """A bump's crest runs at sqrt(g h)."""
     depth = 2.0
