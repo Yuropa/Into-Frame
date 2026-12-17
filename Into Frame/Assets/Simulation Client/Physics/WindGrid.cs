@@ -198,7 +198,7 @@ public class WindGrid : MonoBehaviour
         return rt;
     }
 
-    Vector2 Direction()
+    public Vector2 Direction()
     {
         if (Mathf.Abs(directionOffsetDeg) < 1e-4f) return _dir;
         float a = directionOffsetDeg * Mathf.Deg2Rad;

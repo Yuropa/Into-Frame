@@ -20,7 +20,7 @@ public class IFSoundBody : MonoBehaviour
         if (sound == null || c.contactCount == 0 || Time.time - _last < Apart) return;
         var other = c.rigidbody;
         // two loose bodies both hear of it: one speaks
-        if (other != null && other.GetComponent<IFSoundBody>() != null && other.GetInstanceID() < _rb.GetInstanceID()) return;
+        if (other != null && other.GetComponent<IFSoundBody>() != null && other.GetHashCode() < _rb.GetHashCode()) return;
         var at = c.GetContact(0);
         float v = Mathf.Abs(Vector3.Dot(c.relativeVelocity, at.normal));
         if (v < MinSpeed) return;
