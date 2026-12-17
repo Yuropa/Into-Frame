@@ -333,6 +333,19 @@ public class BundlePhysics : MonoBehaviour
         }
     }
 
+    readonly Dictionary<int, IFBoat> _boats = new Dictionary<int, IFBoat>();
+
+    /// <summary>Move a boat by what acts on it (IFBoat) for dt seconds; path null: it is moored at
+    /// rest. GL frame, radians. Null: the water does not float this mover.</summary>
+    public IFBoat Sail(int moverIndex, List<Vector2> path, List<float> cum, float speed, Vector3 restGL, float restYaw, float dt)
+    {
+        if (Water == null || !Water.Ready || !Water.simulate || !_moverBodies.TryGetValue(moverIndex, out var b)) return null;
+        if (!_boats.TryGetValue(moverIndex, out var boat))
+            _boats[moverIndex] = boat = new IFBoat(b, Water, path, cum, speed, new Vector2(restGL.x, restGL.z), restYaw - b.headingOffsetRad);
+        boat.Advance(dt);
+        return boat;
+    }
+
     // ── the boats ─────────────────────────────────────────────────────────────
     /// <summary>Tell the water where a mover is this frame (GL frame; heading NaN: its yaw less
     /// the body's own offset) and take its heave and tilt back. False: keep the bundle's bob.</summary>
@@ -370,6 +383,9 @@ public class BundlePhysics : MonoBehaviour
         b.wp += (impulse.y * along - jAlong * up) / Ip;
         b.wr += (impulse.y * across - jAcross * up) / Ir;
         b.vy += impulse.y / b.mass;
+        if (!b.sailed) return;
+        b.vx += jx / b.mass; b.vz += jz / b.mass;
+        b.r += (jAcross * along - jAlong * across) / (b.mass * (b.length * b.length + b.beam * b.beam) / 12f);
     }
 
     void Update() => IFPlantTouch.Upload();

@@ -1031,7 +1031,29 @@ public class BundleSceneLoader : MonoBehaviour
             float x = mv.basePos.x, z = mv.basePos.z, yaw = mv.baseRotRad.y;
             float heading = float.NaN;      // the hull's heading where a course gives it (GL, radians)
             bool visible = true;
-            if (mv.path != null)
+            // With the water simulated a boat moves as a hull does (IFBoat), keeping to its course or
+            // its moorings; without it, the course is sailed exactly, as in the web viewer.
+            var boat = _physics != null ? _physics.Sail(mv.index, mv.path, mv.cum, BundleJson.F(mv.motion, "speedMs", 0f),
+                                                        mv.basePos, mv.baseRotRad.y, animate ? Time.deltaTime * timeScale : 0f) : null;
+            if (boat != null)
+            {
+                x = boat.Position.x; z = boat.Position.y;
+                visible = boat.Visible;
+                yaw += boat.Heading - boat.RestHeading;
+                heading = boat.Heading;
+                if (mv.path != null)
+                {
+                    yaw = heading + BundleJson.F(mv.motion, "yawOffsetDeg", 0f) * Mathf.Deg2Rad;
+                    if (visible && wakes < 4)
+                    {
+                        float len = BundleJson.F(mv.motion, "lengthM", 0f), beam = BundleJson.F(mv.motion, "beamM", 0f);
+                        A.SetRow(wakes, new Vector4(x, z, Mathf.Sin(heading), Mathf.Cos(heading)));
+                        B.SetRow(wakes, new Vector4(len > 0f ? len : 10f, beam > 0f ? beam : 3f, Mathf.Max(boat.Velocity.magnitude, 0.1f), 1f));
+                        wakes++;
+                    }
+                }
+            }
+            else if (mv.path != null)
             {
                 float L = mv.cum[mv.cum.Count - 1];
                 float spd = BundleJson.F(mv.motion, "speedMs", 0f);

@@ -36,6 +36,10 @@ public class WaterGrid : MonoBehaviour
         public float y, vy, pitch, roll, wp, wr;
         public bool posed, simulated = true;   // simulated false: a free rigid body, Unity integrates it
         public float head;                  // its weight as a head of water on its footprint (m)
+        // over the water (IFBoat): velocity (GL x, z) and turning rate; what it does to the lean (N m)
+        public bool sailed;
+        public float vx, vz, r, heel;
+        public float slopeAlong, slopeAcross;   // the water's slope under the hull
         public float Area => length * beam;
         public float Draft => mass / (RhoW * Mathf.Max(Area, 1e-3f));
     }
@@ -252,10 +256,11 @@ public class WaterGrid : MonoBehaviour
             for (int iz = z0; iz <= z1; iz++)
                 for (int ix = x0; ix <= x1; ix++)
                     wsum += Weight(b, ix, iz, fx, fz, out _, out _);
-            if (wsum * cell < 0.5f * b.Area) { b.head = 0f; continue; }      // aground
+            if (wsum * cell < 0.5f * b.Area) { b.head = 0f; b.slopeAlong = b.slopeAcross = 0f; continue; }      // aground
             b.head = b.mass / (RhoW * wsum * cell);
             if (!b.simulated) continue;
-            float Fy = 0f, Tp = 0f, Tr = 0f;
+            float Fy = 0f, Tp = 0f, Tr = b.heel;
+            float sa = 0f, sc = 0f, aa = 0f, cc = 0f;
             for (int iz = z0; iz <= z1; iz++)
                 for (int ix = x0; ix <= x1; ix++)
                 {
@@ -267,7 +272,10 @@ public class WaterGrid : MonoBehaviour
                     float sub = Mathf.Clamp(surf + b.head - keel, 0f, b.height) * w;
                     float F = RhoW * G * cell * sub;
                     Fy += F; Tp += F * along; Tr += F * across;
+                    sa += w * _cpuSurf[i] * along; aa += w * along * along;
+                    sc += w * _cpuSurf[i] * across; cc += w * across * across;
                 }
+            b.slopeAlong = sa / Mathf.Max(aa, 1e-3f); b.slopeAcross = sc / Mathf.Max(cc, 1e-3f);
             float kh = RhoW * G * wsum * cell;
             float ch = 2f * b.dampingRatio * Mathf.Sqrt(kh * b.mass);
             b.vy += dt * ((Fy - ch * b.vy) / b.mass - G);
@@ -301,6 +309,8 @@ public class WaterGrid : MonoBehaviour
         Vector3 p = world - (_root != null ? _root.position : Vector3.zero);
         return new Vector2(-p.x, p.z);
     }
+
+    public Vector3 GLToWorld(Vector2 gl, float y) => new Vector3(-gl.x, y, gl.y) + (_root != null ? _root.position : Vector3.zero);
 
     /// <summary>The still water at a GL point: its depth (m) and the current (m/s).</summary>
     public void SampleStill(Vector2 gl, out float depth, out Vector2 current)
