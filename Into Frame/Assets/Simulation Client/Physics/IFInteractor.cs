@@ -36,6 +36,9 @@ public class IFInteractor : MonoBehaviour
     /// <summary>True while a body is being carried (the right button is then not the camera's).</summary>
     public bool Holding => _held != null;
 
+    /// <summary>Set by an on-screen UI while the pointer is on it: its clicks are not the hand's.</summary>
+    [HideInInspector] public bool pointerOnUi;
+
     bool _onWater;
     Rigidbody _held;
     PhysicsMaterial _rockMaterial;
@@ -56,7 +59,7 @@ public class IFInteractor : MonoBehaviour
     void Update()
     {
         if (view == null) return;
-        var mouse = Mouse.current; var pad = Gamepad.current; var kb = Keyboard.current;
+        var mouse = pointerOnUi ? null : Mouse.current; var pad = Gamepad.current; var kb = Keyboard.current;
         bool padPush = pad != null && pad.rightTrigger.wasPressedThisFrame;
         bool push = (mouse != null && mouse.leftButton.wasPressedThisFrame) || padPush;
         bool pokeHeld = (mouse != null && mouse.leftButton.isPressed) || (pad != null && pad.rightTrigger.isPressed);

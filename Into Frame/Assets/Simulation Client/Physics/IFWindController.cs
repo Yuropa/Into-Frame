@@ -52,6 +52,16 @@ public class IFWindController : MonoBehaviour
 
     public void Gust() { if (_gustT < 0f) _gustT = 0f; }
 
+    /// <summary>True while calmed by ToggleCalm, until restored or set to another speed.</summary>
+    public bool Calmed => _restore >= 0f;
+
+    public void SetSpeed(float ms)
+    {
+        if (Mathf.Abs(ms - speedMs) < 1e-4f) return;
+        speedMs = Mathf.Clamp(ms, 0f, 28f);
+        _restore = -1f;
+    }
+
     public void ToggleCalm()
     {
         if (_restore < 0f) { _restore = speedMs; speedMs = 0f; }
@@ -79,7 +89,7 @@ public class IFWindController : MonoBehaviour
             if (pad.rightShoulder.wasPressedThisFrame) Gust();
             if (pad.leftShoulder.wasPressedThisFrame) ToggleCalm();
         }
-        speedMs = Mathf.Clamp(speedMs + faster * speedStepMs * dt, 0f, 28f);
+        if (faster != 0f) SetSpeed(speedMs + faster * speedStepMs * dt);
         directionOffsetDeg = Mathf.Repeat(directionOffsetDeg + turn * turnDegPerS * dt + 180f, 360f) - 180f;
 
         // the gust's envelope: 0 -> 1 -> 0
@@ -109,7 +119,7 @@ public class IFWindController : MonoBehaviour
         GUI.Label(new Rect(12, Screen.height - 26, 620, 20), "[ ] speed   , . direction   G gust   H calm     pad: D-pad, RB gust, LB calm");
     }
 
-    static string Beaufort(float v)
+    public static string Beaufort(float v)
     {
         string[] names = { "calm", "light air", "light breeze", "gentle breeze", "moderate breeze", "fresh breeze", "strong breeze",
                            "near gale", "gale", "strong gale", "storm" };

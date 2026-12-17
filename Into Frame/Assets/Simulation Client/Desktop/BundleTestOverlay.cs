@@ -6,6 +6,7 @@ using UnityEngine.InputSystem;
 /// The test bed's on-screen overlay (IMGUI): a scene picker (Tab) with the published bundles
 /// and a field for a local folder or URL, a controls help page (F1), and a status line (top
 /// right) with the bundle, the walk / fly mode, the wind and the physics version.
+/// Buttons (top left) open the picker, the help and a wind panel (speed, direction, gust, calm).
 /// While a bundle loads, a cover with a spinner and how much has arrived hides the half-built
 /// scene, and the controls wait; it fades once everything is in place.
 /// Gamepad: Start loads the next published bundle, Select shows the help.
@@ -19,7 +20,7 @@ public class BundleTestOverlay : MonoBehaviour
     public string[] slugs = { "paris", "impressionist-paris", "irises", "mount-rainier", "san-francisco", "shark-fin", "iceland" };
     public bool showStatus = true;
 
-    bool _picker, _help;
+    bool _picker, _help, _windPanel, _onUi;
     bool _useRepoCopy;
     string _custom = "";
     string _current = "";
@@ -112,6 +113,7 @@ public class BundleTestOverlay : MonoBehaviour
         else _cover = Mathf.Max(_cover - Mathf.Min(Time.unscaledDeltaTime, 0.05f) / 0.5f, 0f);
         bool block = _picker || _cover >= 1f;
         if (block || _blocked) BlockInput(block);
+        TrackPointer();
         var kb = Keyboard.current; var pad = Gamepad.current;
         if (kb != null)
         {
@@ -123,6 +125,25 @@ public class BundleTestOverlay : MonoBehaviour
             if (pad.selectButton.wasPressedThisFrame) _help = !_help;
             if (pad.startButton.wasPressedThisFrame) LoadNext();
         }
+    }
+
+    // A press belongs to what it began on until every button is up: a slider dragged off its panel
+    // does not poke the scene, and a look begun in the scene does not stop at a button.
+    void TrackPointer()
+    {
+        var mouse = Mouse.current;
+        if (mouse == null) return;
+        bool held = mouse.leftButton.isPressed || mouse.rightButton.isPressed;
+        bool began = mouse.leftButton.wasPressedThisFrame || mouse.rightButton.wasPressedThisFrame;
+        if (!held || began)
+        {
+            Vector2 at = mouse.position.ReadValue();
+            at.y = Screen.height - at.y;                       // IMGUI counts down from the top
+            bool free = rig == null || !rig.Captured;
+            _onUi = free && _cover < 1f && (BarRect.Contains(at) || (_windPanel && WindRect.Contains(at)));
+        }
+        var hand = loader != null && loader.Root != null ? loader.Root.GetComponent<IFInteractor>() : null;
+        if (hand != null) hand.pointerOnUi = _onUi;
     }
 
     void LoadNext()
@@ -145,6 +166,12 @@ public class BundleTestOverlay : MonoBehaviour
         }
         if (_cover > 0f) DrawCover();
         if (showStatus && _cover < 1f) DrawStatus();
+        // with the mouse captured there is no pointer to press them with (Esc frees it)
+        if (_cover < 1f && (rig == null || !rig.Captured))
+        {
+            DrawBar();
+            if (_windPanel) DrawWind();
+        }
         if (_picker) DrawPicker();
         if (_help && !_picker) DrawHelp();
         if (rig != null && rig.Captured && !_picker && _cover <= 0f)
@@ -153,6 +180,49 @@ public class BundleTestOverlay : MonoBehaviour
             float cx = Screen.width * 0.5f, cy = Screen.height * 0.5f;
             GUI.Label(new Rect(cx - 6f, cy - 11f, 20f, 20f), "+");
         }
+    }
+
+    static readonly Rect BarRect = new Rect(10f, 10f, 264f, 28f), WindRect = new Rect(10f, 44f, 264f, 156f);
+
+    void DrawBar()
+    {
+        if (GUI.Button(new Rect(BarRect.x, BarRect.y, 84f, BarRect.height), "Scenes")) SetPicker(!_picker);
+        _windPanel = GUI.Toggle(new Rect(BarRect.x + 90f, BarRect.y, 84f, BarRect.height), _windPanel, "Wind", GUI.skin.button);
+        _help = GUI.Toggle(new Rect(BarRect.x + 180f, BarRect.y, 84f, BarRect.height), _help, "Controls", GUI.skin.button);
+    }
+
+    void DrawWind()
+    {
+        var root = loader != null ? loader.Root : null;
+        var wind = root != null ? root.GetComponent<IFWindController>() : null;
+        GUILayout.BeginArea(WindRect, GUI.skin.box);
+        if (wind == null) GUILayout.Label("This scene has no wind to control.");
+        else
+        {
+            GUILayout.Label($"Speed  {wind.CurrentSpeedMs:F1} m/s, {IFWindController.Beaufort(wind.CurrentSpeedMs)}");
+            wind.SetSpeed(GUILayout.HorizontalSlider(wind.speedMs, 0f, 28f));
+            GUILayout.Label($"Direction  {Blowing(wind)}");
+            wind.directionOffsetDeg = GUILayout.HorizontalSlider(wind.directionOffsetDeg, -180f, 180f);
+            GUILayout.FlexibleSpace();
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button(wind.Gusting ? "Gusting..." : "Gust", GUILayout.Height(26f))) wind.Gust();
+            if (GUILayout.Button(wind.Calmed ? "Restore" : "Calm", GUILayout.Height(26f))) wind.ToggleCalm();
+            GUILayout.EndHorizontal();
+        }
+        GUILayout.EndArea();
+    }
+
+    // Where the wind is going as the viewer faces now: the bundle's heading plus the user's turn
+    // (WindGrid turns GL +x toward +z, which is clockwise from above in Unity's mirrored frame).
+    string Blowing(IFWindController wind)
+    {
+        var dir = BundleJson.Floats(BundleJson.Obj(BundleJson.Obj(loader.Manifest, "motion"), "wind"), "dir");
+        if (dir == null || dir.Length < 2 || rig == null) return $"turned {wind.directionOffsetDeg:F0} deg";
+        Vector3 w = BundleGlb.ToUnity(new Vector3(dir[0], 0f, dir[1]));
+        float rel = Mathf.Repeat(Mathf.Atan2(w.x, w.z) * Mathf.Rad2Deg + wind.directionOffsetDeg - rig.transform.eulerAngles.y, 360f);
+        string[] names = { "away from you", "away, to the right", "to your right", "toward you, to the right",
+                           "toward you", "toward you, to the left", "to your left", "away, to the left" };
+        return names[Mathf.RoundToInt(rel / 45f) % 8];
     }
 
     void DrawCover()
@@ -269,6 +339,7 @@ public class BundleTestOverlay : MonoBehaviour
         "  H ........................ calm / restore                 pad: left shoulder\n" +
         "\n" +
         "SCENES\n" +
+        "  Buttons (top left): Scenes, Wind, Controls\n" +
         "  Tab ...................... scene picker (published bundles, or a folder / URL)\n" +
         "  F1 ....................... this help                      pad: Select;  Start: next scene";
 

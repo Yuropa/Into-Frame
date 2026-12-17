@@ -30,6 +30,9 @@ Uncompiled when written (no Unity on the machine it was written on).
 | scene picker | Tab | Start: next scene |
 | help | F1 | Select |
 
+Buttons at the top left do the same with the mouse: **Scenes** (the picker), **Wind** (sliders for
+speed and direction, a gust, calm) and **Controls** (the help). They hide while the mouse is captured.
+
 The status box (top right) shows the bundle, walk / fly, the physics version and counts, and
 the wind's speed and turn; the wind controller's own line is at the bottom left.
 
