@@ -62,7 +62,11 @@ public class WindGrid : MonoBehaviour
     static readonly int IdWindTex = Shader.PropertyToID("_IF_WindTex"), IdSwayTex = Shader.PropertyToID("_IF_SwayTex"),
         IdWindRect = Shader.PropertyToID("_IF_WindRect"), IdPhysSway = Shader.PropertyToID("_IF_PhysSway"),
         IdCrownA = Shader.PropertyToID("_IF_SliceCrown"), IdCrownB = Shader.PropertyToID("_IF_SliceCrownB"),
-        IdLiveWind = Shader.PropertyToID("_IF_LiveWind"), IdWindTexel = Shader.PropertyToID("_IF_WindTexel");
+        IdLiveWind = Shader.PropertyToID("_IF_LiveWind"), IdWindTexel = Shader.PropertyToID("_IF_WindTexel"),
+        IdClouds = Shader.PropertyToID("_IF_Clouds");
+    const float CloudHeightM = 1200f, WindAloft = 2f;   // fair-weather cloud; the wind up there against 10 m's
+    Vector2 _aloft;                                     // Unity x, z; turns slowly, as a sky does
+    float _cloudPhase = 0.5f;                           // 0.5: the sky as photographed
 
     [Tooltip("Multiplies how far the boughs (the crown level) swing. 1 is the physical estimate, which is subtle below 5 m/s.")]
     [Range(0f, 8f)] public float crownGain = 1f;
@@ -208,6 +212,11 @@ public class WindGrid : MonoBehaviour
         Shader.SetGlobalVector(IdWindRect, new Vector4(_origin.x, _origin.y, 1f / _sizeM, on ? 1f : 0f));
         Vector2 blowing = Direction();
         Shader.SetGlobalVector(IdLiveWind, new Vector4(blowing.x, blowing.y, BaseSpeed, 1f));
+        // the clouds (Sky.shader): which way they go, and how far through a stretch of 0.25 of their height
+        Vector2 up = new Vector2(-blowing.x, blowing.y);
+        _aloft = _aloft == Vector2.zero ? up : Vector2.Lerp(_aloft, up, 1f - Mathf.Exp(-Time.deltaTime / 4f));
+        _cloudPhase = Mathf.Repeat(_cloudPhase + Time.deltaTime * WindAloft * BaseSpeed / CloudHeightM / 0.25f, 1f);
+        Shader.SetGlobalVector(IdClouds, new Vector4(_aloft.x, _aloft.y, _cloudPhase, 1f));
         // z: the number of slices, which is also the layer offset of a slice's crown; w: the crown's gain
         Shader.SetGlobalVector(IdPhysSway, new Vector4(swayGain * _jsonGain, Mathf.Max(BaseSpeed, 0.1f), _sliceCount, crownGain * _jsonGain));
         Shader.SetGlobalFloat(IdWindTexel, 1f / Mathf.Max(_n, 1));
@@ -378,6 +387,7 @@ public class WindGrid : MonoBehaviour
             Active = null;
             Shader.SetGlobalVector(IdWindRect, Vector4.zero);
             Shader.SetGlobalVector(IdLiveWind, Vector4.zero);
+            Shader.SetGlobalVector(IdClouds, Vector4.zero);
         }
         foreach (var rt in new[] { _velA, _velB, _pressA, _pressB, _div, _swayA, _swayB })
             if (rt != null) { rt.Release(); Destroy(rt); }
