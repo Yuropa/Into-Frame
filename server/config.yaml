@@ -3014,6 +3014,24 @@ stages:
     max_objects: 3           # objects probed, the most numerous first
     num_frames: 97           # 8k+1; 97 = 4 s at 24 fps
 
+  - name: Soundscape
+    stage: SoundscapeStage
+    enabled: true
+    # What the scene sounds like, and the sounds (pipeline/soundscape/). An agent reads the
+    # photograph and the list of what was built (one call, about $0.02): a quiet bed of
+    # ambience, sounds that sit on objects, how loud each is and what drives it (wind, water,
+    # speed). Impacts of the materials that are there, splashes and breaking plants follow from
+    # Physics Blocks. Each sound is generated, cut and measured; one that does not measure as it
+    # should is tried on another seed, then (impacts, cracks, splashes) synthesised, then listed
+    # as missing. About a GPU minute or two a take; takes are cached by prompt and seed
+    # (cache/soundscape), so scenes share them. The bundle carries the result (FORMAT.md
+    # "sounds"). scripts/soundscape.py runs the same on a built scene.
+    use_api: true            # false: rules alone say what is heard
+    model: anthropic:claude-sonnet-5-5
+    max_usd: 0.5
+    audio_model: ltx2        # generator.MODELS: ltx2 (LTX-2.3's own sound track) | none (synthesis and cached takes)
+    max_seeds: 3             # takes tried for a sound before it is given up
+
   - name: Report
     stage: ReportGenerationStage
     enabled: false

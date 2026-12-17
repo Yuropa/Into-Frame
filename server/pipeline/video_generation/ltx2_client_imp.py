@@ -76,7 +76,7 @@ class LTX2Server(RemoteServer):
         raise ValueError(f"Unknown action: {action}")
 
     def _generate(self, temp_path: Path, input: dict) -> str:
-        image: PILImage.Image = input["image"]
+        image: PILImage.Image | None = input["image"]     # None: from the words alone
         prompt = str(input["prompt"])
         negative_prompt = str(input.get("negative_prompt", ""))
         seed = int(input.get("seed", 0))
@@ -86,8 +86,11 @@ class LTX2Server(RemoteServer):
         frame_rate = float(input.get("frame_rate", LTX_2_3_PARAMS.frame_rate))
         num_inference_steps = int(input.get("num_inference_steps", LTX_2_3_PARAMS.num_inference_steps))
 
-        image_path = temp_path / "condition.png"
-        image.convert("RGB").save(str(image_path))
+        images = []
+        if image is not None:
+            image_path = temp_path / "condition.png"
+            image.convert("RGB").save(str(image_path))
+            images = [ImageConditioningInput(path=str(image_path), frame_idx=0, strength=1.0)]
 
         tiling_config = TilingConfig.default()
         video_chunks_number = get_video_chunks_number(num_frames, tiling_config)
@@ -105,7 +108,7 @@ class LTX2Server(RemoteServer):
                 num_inference_steps=num_inference_steps,
                 video_guider_params=LTX_2_3_PARAMS.video_guider_params,
                 audio_guider_params=LTX_2_3_PARAMS.audio_guider_params,
-                images=[ImageConditioningInput(path=str(image_path), frame_idx=0, strength=1.0)],
+                images=images,
                 tiling_config=tiling_config,
             )
 

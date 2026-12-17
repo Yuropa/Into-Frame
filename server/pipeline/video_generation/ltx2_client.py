@@ -31,7 +31,7 @@ class LTX2VideoGenerator(RemoteClient):
 
     def generate(
         self,
-        image: PILImage.Image,
+        image: Optional[PILImage.Image],
         prompt: str,
         negative_prompt: str,
         temp_path: Path,

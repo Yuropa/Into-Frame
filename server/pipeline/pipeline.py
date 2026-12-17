@@ -81,6 +81,7 @@ from pipeline.scene_graph.scene_graph_stage import SceneGraphStage
 from pipeline.scene_graph.graph_build import GraphBuildStage
 from pipeline.dynamics.dynamics_fit import DynamicsFitStage
 from pipeline.physics_blocks.physics_blocks import PhysicsBlocksStage
+from pipeline.soundscape.soundscape import SoundscapeStage
 from pipeline.scene_motion.scene_motion import SceneMotionStage
 from pipeline.skybox_inpainting.skybox_inpainting import SkyboxInpaintingStage
 from pipeline.report.report import ReportGenerationStage
@@ -419,6 +420,7 @@ STAGE_REGISTRY: dict[str, type[PipelineStage]] = {
     "GraphBuildStage": GraphBuildStage,
     "DynamicsFitStage": DynamicsFitStage,
     "PhysicsBlocksStage": PhysicsBlocksStage,
+    "SoundscapeStage": SoundscapeStage,
     "SceneMotionStage": SceneMotionStage,
     "SkyboxInpaintingStage": SkyboxInpaintingStage,
     "ReportGenerationStage": ReportGenerationStage,

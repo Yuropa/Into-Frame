@@ -372,6 +372,7 @@ def main() -> int:
     ap.add_argument("--budget-mb", type=float, default=40.0)
     ap.add_argument("--no-physics", dest="physics", action="store_false",
                     help="leave out the physics section (wind and water grids, skeletons, rigid bodies)")
+    ap.add_argument("--no-sounds", dest="sounds", action="store_false", help="leave out the sounds section")
     ap.add_argument("--walk-radius", type=float, default=3.0)
     ap.add_argument("--material", type=Path, default=None, help="a splat material dir to use for the terrain (render-scene --material)")
     args = ap.parse_args()
@@ -804,6 +805,16 @@ def main() -> int:
             total = sum(f.stat().st_size for f in out.rglob("*") if f.is_file() and f.name != "manifest.json")
         except Exception as exc:  # noqa: BLE001 -- a bundle without physics still plays
             log(f"physics: not written ({type(exc).__name__}: {exc})")
+    if args.sounds:
+        # The sounds (FORMAT "sounds"): the run's Soundscape stage, set on this bundle's objects.
+        try:
+            sys.path.insert(0, str(ROOT / "server"))
+            from pipeline.soundscape import bundle as _snd
+            if _snd.build(out, args.run_dir / "Soundscape", log=log) is None:
+                log("sounds: none (the run has no Soundscape)")
+            total = sum(f.stat().st_size for f in out.rglob("*") if f.is_file() and f.name != "manifest.json")
+        except Exception as exc:  # noqa: BLE001 -- a silent bundle still plays
+            log(f"sounds: not written ({type(exc).__name__}: {exc})")
     mb = (total + (out / "manifest.json").stat().st_size) / 2 ** 20
     log(f"bundle: {mb:.1f} MB ({len(models)} models, {sum(len(v['matrices']) for v in static.values())} instances, "
         f"{len(movers)} movers, {len(overlays)} terrain overlays) -> {out} in {time.time() - t0:.0f} s")
