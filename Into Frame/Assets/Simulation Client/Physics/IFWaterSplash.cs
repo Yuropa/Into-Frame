@@ -1,7 +1,8 @@
 using UnityEngine;
 
 /// <summary>
-/// The spray a body throws up as it enters the water, sized by its speed and width. Only the
+/// The spray a body throws up as it enters the water: as much as its energy pays for, leaving
+/// far slower than the body came in, up and outward, and gone when it falls back. Only the
 /// droplets: the surface's own answer is the body's push on it (IFBuoyancy, WaterRipples).
 /// UNCOMPILED: written without Unity.
 /// </summary>
@@ -42,17 +43,20 @@ public class IFWaterSplash : MonoBehaviour
     {
         var ps = Spray();
         var emit = new ParticleSystem.EmitParams();
-        int n = Mathf.Clamp(Mathf.RoundToInt(40f * width * speed * sprayGain), 6, 400);
+        // each particle stands for a clump of drops; their number goes with the energy of the entry
+        float energy = 0.5f * _rb.mass * speed * speed;
+        int n = Mathf.Clamp(Mathf.RoundToInt(0.25f * energy * sprayGain), 0, 160);
         for (int i = 0; i < n; i++)
         {
-            // a crown: outward and up, faster for a faster entry
-            float a = Random.value * Mathf.PI * 2f, r = 0.5f * width * Mathf.Sqrt(Random.value);
+            // most of the crown is slow, a little of it quick: 8 to 33 % of the entry's speed
+            float a = Random.value * Mathf.PI * 2f, q = Random.value, rise = Random.Range(50f, 80f) * Mathf.Deg2Rad;
+            float v = speed * (0.08f + 0.25f * q * q), up = v * Mathf.Sin(rise);
             Vector3 radial = new Vector3(Mathf.Cos(a), 0f, Mathf.Sin(a));
-            emit.position = at + radial * r;
-            emit.velocity = radial * (0.25f + 0.35f * Random.value) * speed + Vector3.up * (0.35f + 0.5f * Random.value) * speed;
-            emit.startSize = Mathf.Clamp(0.04f * width + 0.02f, 0.02f, 0.25f) * (0.6f + 0.8f * Random.value);
-            emit.startLifetime = 0.5f + 0.25f * speed * Random.value;
-            emit.startColor = new Color(0.92f, 0.96f, 1f, 0.75f);
+            emit.position = at + radial * (0.5f * width);
+            emit.velocity = radial * (v * Mathf.Cos(rise)) + Vector3.up * up;
+            emit.startSize = Random.Range(0.006f, 0.02f);
+            emit.startLifetime = Mathf.Max(2f * up / Mathf.Abs(Physics.gravity.y), 0.05f);     // back at the surface
+            emit.startColor = new Color(0.92f, 0.96f, 1f, Random.Range(0.3f, 0.6f));
             ps.Emit(emit, 1);
         }
     }
@@ -70,7 +74,27 @@ public class IFWaterSplash : MonoBehaviour
         var sh = _spray.shape; sh.enabled = false;
         var r = go.GetComponent<ParticleSystemRenderer>();
         var shader = Shader.Find("Universal Render Pipeline/Particles/Unlit") ?? Shader.Find("Particles/Standard Unlit") ?? Shader.Find("Sprites/Default");
-        if (shader != null) r.sharedMaterial = new Material(shader);
+        if (shader != null)
+        {
+            // soft round drops, blended over the scene (the shader's default is an opaque square)
+            const int size = 32;
+            var dot = new Texture2D(size, size, TextureFormat.RGBA32, true) { name = "drop", wrapMode = TextureWrapMode.Clamp };
+            for (int y = 0; y < size; y++)
+                for (int x = 0; x < size; x++)
+                {
+                    float d = new Vector2(x + 0.5f - 0.5f * size, y + 0.5f - 0.5f * size).magnitude / (0.5f * size);
+                    dot.SetPixel(x, y, new Color(1f, 1f, 1f, Mathf.SmoothStep(1f, 0f, d)));
+                }
+            dot.Apply();
+            var m = new Material(shader) { name = "water spray", mainTexture = dot, renderQueue = (int)UnityEngine.Rendering.RenderQueue.Transparent };
+            m.SetOverrideTag("RenderType", "Transparent");
+            m.SetFloat("_Surface", 1f);
+            m.SetFloat("_SrcBlend", (float)UnityEngine.Rendering.BlendMode.SrcAlpha);
+            m.SetFloat("_DstBlend", (float)UnityEngine.Rendering.BlendMode.OneMinusSrcAlpha);
+            m.SetFloat("_ZWrite", 0f);
+            m.EnableKeyword("_SURFACE_TYPE_TRANSPARENT");
+            r.sharedMaterial = m;
+        }
         return _spray;
     }
 }
