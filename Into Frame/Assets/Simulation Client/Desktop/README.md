@@ -29,15 +29,16 @@ Uncompiled when written (no Unity on the machine it was written on).
 | gust, calm / restore | G, H | right / left shoulder |
 | scene picker | Tab | Start: next scene |
 | the original picture over the scene | P | |
+| sound off / on | M | |
 | help | F1 | Select |
 
-Buttons at the top left do the same with the mouse: **Scenes** (the picker), **Wind** (sliders for
-speed and direction, a gust, calm), **Controls** (the help)
-and **Original** (the photograph the scene was made from, laid over it from where it was taken,
-with a slider to fade it). They hide while the mouse is captured.
-
-The status box (top right) shows the bundle, walk / fly, the physics version and counts, and
-the wind's speed and turn; the wind controller's own line is at the bottom left.
+The controls are drawn in the website's style (`SiteGui.cs`), each with its key beside it; the key
+lights while it is pressed. The bar at the top has **Scenes**, **Original** (the photograph the scene
+was made from, laid over it from where it was taken, with a slider to fade it), **Sound** with its
+volume, and **Help**. The wind's card is at the bottom left: drag the dial's arrow to where the wind
+should blow (up is the way you face), the slider for its speed, then **Gust** and **Calm**.
+The keys work the same controls. While the mouse is captured (C) they show but do not answer it; Esc frees it.
+Help also shows walk / fly and the physics version and counts.
 
 ## A local bundle
 

@@ -3,11 +3,10 @@ using UnityEngine;
 using UnityEngine.InputSystem;
 
 /// <summary>
-/// The test bed's on-screen overlay (IMGUI): a scene picker (Tab) with the published bundles
-/// and a field for a local folder or URL, a controls help page (F1), and a status line (top
-/// right) with the bundle, the walk / fly mode, the wind and the physics version.
-/// Buttons (top left) open the picker, the help and a wind panel (speed, direction, gust, calm),
-/// and lay the original picture over the scene (PhotoOverlay; also P).
+/// The test bed's on-screen controls, drawn by SiteGui in the website's look: a bar with the
+/// scenes (Tab), the original picture (PhotoOverlay, P), the sound (M) and the help (F1), and the
+/// wind's card: a dial whose arrow points where the wind goes as the viewer faces now, a slider for
+/// its speed, a gust and calm. Every control wears its key, which lights while it is pressed.
 /// While a bundle loads, a cover with a spinner and how much has arrived hides the half-built
 /// scene, and the controls wait; it fades once everything is in place.
 /// Gamepad: Start loads the next published bundle, Select shows the help.
@@ -19,22 +18,19 @@ public class BundleTestOverlay : MonoBehaviour
 
     public string publishedBase = "https://yuropa.github.io/Into-Frame/viewer/scenes/";
     public string[] slugs = { "paris", "impressionist-paris", "irises", "mount-rainier", "san-francisco", "shark-fin", "iceland" };
-    public bool showStatus = true;
 
-    bool _picker, _help, _windPanel, _onUi;
+    bool _picker, _help, _onUi;
     bool _useRepoCopy;
     string _custom = "";
     string _current = "";
     string _state = "";        // loading / loaded / failed
     string _repoScenes;        // <repo>/docs/viewer/scenes when it is on this disk, else null
-    Vector2 _scroll;
-    GUIStyle _box, _helpStyle;
 
     PhotoOverlay _photo;
     float _cover;              // 1: the scene is hidden, 0: shown
     int _settle;               // frames still to wait once loaded (the first ones compile shaders)
     bool _blocked;
-    GUIStyle _coverText;
+    bool _dialHeld;
 
     void Awake()
     {
@@ -124,6 +120,7 @@ public class BundleTestOverlay : MonoBehaviour
         {
             if (kb.tabKey.wasPressedThisFrame) SetPicker(!_picker);
             if (kb.f1Key.wasPressedThisFrame) _help = !_help;
+            if (kb.mKey.wasPressedThisFrame && !_picker) IFSound.Muted = !IFSound.Muted;
             if (kb.pKey.wasPressedThisFrame && !_picker && _cover < 1f) _photo.Show(!_photo.Shown);
         }
         if (pad != null)
@@ -143,10 +140,8 @@ public class BundleTestOverlay : MonoBehaviour
         bool began = mouse.leftButton.wasPressedThisFrame || mouse.rightButton.wasPressedThisFrame;
         if (!held || began)
         {
-            Vector2 at = mouse.position.ReadValue();
-            at.y = Screen.height - at.y;                       // IMGUI counts down from the top
             bool free = rig == null || !rig.Captured;
-            _onUi = free && _cover < 1f && (BarRect.Contains(at) || (_photo.Shown && PhotoRect.Contains(at)) || (_windPanel && WindRect.Contains(at)));
+            _onUi = free && _cover < 1f && SiteGui.Covers(mouse.position.ReadValue());
         }
         var hand = loader != null && loader.Root != null ? loader.Root.GetComponent<IFInteractor>() : null;
         if (hand != null) hand.pointerOnUi = _onUi;
@@ -162,206 +157,255 @@ public class BundleTestOverlay : MonoBehaviour
     }
 
     // ── drawing ───────────────────────────────────────────────────────────────
+    const float BarH = 48f, Pad = 12f;
+
     void OnGUI()
     {
-        if (_box == null)
-        {
-            _box = new GUIStyle(GUI.skin.box) { alignment = TextAnchor.UpperLeft, wordWrap = true, richText = false };
-            _box.normal.textColor = Color.white;
-            _helpStyle = new GUIStyle(_box) { fontSize = 13, padding = new RectOffset(14, 14, 12, 12) };
-        }
-        if (_cover > 0f) DrawCover();
-        if (showStatus && _cover < 1f) DrawStatus();
-        // with the mouse captured there is no pointer to press them with (Esc frees it)
-        if (_cover < 1f && (rig == null || !rig.Captured))
+        // with the mouse captured there is no pointer (Esc frees it): the controls show and do not answer
+        bool free = rig == null || !rig.Captured;
+        SiteGui.Begin(free && _cover < 1f);
+        if (_cover < 1f)
         {
             DrawBar();
-            if (_windPanel) DrawWind();
+            if (!_picker && !_help) DrawWind();
+            if (!_picker && !_help && _cover <= 0f) SiteGui.Aim();
+            if (_state.StartsWith("FAILED") && !_picker) DrawFailure();
         }
+        if (_cover > 0f) DrawCover();
         if (_picker) DrawPicker();
-        if (_help && !_picker) DrawHelp();
-        if (!_picker && _cover <= 0f)
-        {
-            // where a throw goes; with the mouse captured, where the hand is too
-            float cx = Screen.width * 0.5f, cy = Screen.height * 0.5f;
-            GUI.Label(new Rect(cx - 6f, cy - 11f, 20f, 20f), "+");
-        }
+        else if (_help && _cover < 1f) DrawHelp();
+        SiteGui.End();
     }
-
-    static readonly Rect BarRect = new Rect(10f, 10f, 354f, 28f), PhotoRect = new Rect(370f, 10f, 190f, 28f), WindRect = new Rect(10f, 44f, 264f, 190f);
 
     void DrawBar()
     {
-        if (GUI.Button(new Rect(BarRect.x, BarRect.y, 84f, BarRect.height), "Scenes")) SetPicker(!_picker);
-        _windPanel = GUI.Toggle(new Rect(BarRect.x + 90f, BarRect.y, 84f, BarRect.height), _windPanel, "Wind", GUI.skin.button);
-        _help = GUI.Toggle(new Rect(BarRect.x + 180f, BarRect.y, 84f, BarRect.height), _help, "Controls", GUI.skin.button);
-        bool photo = GUI.Toggle(new Rect(BarRect.x + 270f, BarRect.y, 84f, BarRect.height), _photo.Shown, "Original", GUI.skin.button);
-        if (photo != _photo.Shown) _photo.Show(photo);
-        if (!_photo.Shown) return;
-        GUI.Box(PhotoRect, GUIContent.none);
-        if (_photo.Note != "") GUI.Label(new Rect(PhotoRect.x + 8f, PhotoRect.y + 4f, PhotoRect.width - 12f, 22f), _photo.Note);
-        else _photo.opacity = GUI.HorizontalSlider(new Rect(PhotoRect.x + 10f, PhotoRect.y + 9f, PhotoRect.width - 20f, 14f), _photo.opacity, 0f, 1f);
+        float W = SiteGui.Width;
+        var bar = new Rect(0f, 0f, W, BarH);
+        SiteGui.Bar(bar);
+        float x = 16f;
+        x += SiteGui.Text(new Rect(x, 0f, 200f, BarH), "Into Frame", 16, true) + 8f;
+        x += SiteGui.Text(new Rect(x, 0f, 20f, BarH), "/", 14, false, SiteGui.Rule) + 8f;
+        SiteGui.Text(new Rect(x, 0f, 300f, BarH), SceneName(), 14, false, SiteGui.Muted);
+
+        float y = 9f, h = 30f;
+        x = W - 16f;
+        var r = Right(ref x, SiteGui.ButtonWidth("Help", "F1"), y, h);
+        if (SiteGui.Button(r, "Help", "F1", Key.F1, _help)) _help = !_help;
+        r = Right(ref x, 84f, y, h);
+        IFSound.Volume = SiteGui.Slider(r, IFSound.Volume, 0f, 1f, 11, IFSound.Muted);
+        r = Right(ref x, SiteGui.ButtonWidth("Sound", "M"), y, h);
+        if (SiteGui.Button(r, "Sound", "M", Key.M, !IFSound.Muted)) IFSound.Muted = !IFSound.Muted;
+        r = Right(ref x, SiteGui.ButtonWidth("Original", "P"), y, h);
+        if (SiteGui.Button(r, "Original", "P", Key.P, _photo.Shown)) _photo.Show(!_photo.Shown);
+        var under = new Rect(r.x, BarH + 8f, 190f, 38f);
+        r = Right(ref x, SiteGui.ButtonWidth("Scenes", "Tab"), y, h);
+        if (SiteGui.Button(r, "Scenes", "Tab", Key.Tab, _picker)) SetPicker(!_picker);
+
+        if (!_photo.Shown || _picker || _help) return;
+        SiteGui.Card(under);
+        if (_photo.Note != "") SiteGui.Text(new Rect(under.x + 12f, under.y, under.width - 24f, under.height), _photo.Note, 13, false, SiteGui.Muted);
+        else
+        {
+            float tw = SiteGui.Text(new Rect(under.x + 12f, under.y, 60f, under.height), "Fade", 13, false, SiteGui.Muted);
+            _photo.opacity = SiteGui.Slider(new Rect(under.x + 22f + tw, under.y, under.width - 34f - tw, under.height), _photo.opacity, 0f, 1f, 12);
+        }
     }
 
+    static Rect Right(ref float x, float w, float y, float h)
+    {
+        x -= w;
+        var r = new Rect(x, y, w, h);
+        x -= 6f;
+        return r;
+    }
+
+    string SceneName()
+    {
+        if (loader == null || loader.Manifest == null) return "no scene";
+        return BundleJson.S(loader.Manifest, "title", null) ?? Pretty(BundleJson.S(loader.Manifest, "name", "scene"));
+    }
+
+    static string Pretty(string slug) =>
+        System.Globalization.CultureInfo.InvariantCulture.TextInfo.ToTitleCase(slug.Replace('-', ' '));
+
+    // The wind's card, bottom left: the dial, the speed beside it, then a gust and calm.
     void DrawWind()
     {
         var root = loader != null ? loader.Root : null;
         var wind = root != null ? root.GetComponent<IFWindController>() : null;
-        GUILayout.BeginArea(WindRect, GUI.skin.box);
-        if (wind == null) GUILayout.Label("This scene has no wind to control.");
-        else
-        {
-            GUILayout.Label($"Speed  {wind.CurrentSpeedMs:F1} m/s, {IFWindController.Beaufort(wind.CurrentSpeedMs)}");
-            wind.SetSpeed(GUILayout.HorizontalSlider(wind.speedMs, 0f, 28f));
-            GUILayout.Label($"Direction  {Blowing(wind)}");
-            wind.directionOffsetDeg = GUILayout.HorizontalSlider(wind.directionOffsetDeg, -180f, 180f);
-            GUILayout.FlexibleSpace();
-            GUILayout.BeginHorizontal();
-            if (GUILayout.Button(wind.Gusting ? "Gusting..." : "Gust", GUILayout.Height(26f))) wind.Gust();
-            if (GUILayout.Button(wind.Calmed ? "Restore" : "Calm", GUILayout.Height(26f))) wind.ToggleCalm();
-            GUILayout.EndHorizontal();
-            var breaks = loader.Physics != null ? loader.Physics.Breaks : null;
-            if (breaks != null && GUILayout.Button(breaks.BrokenCount > 0 ? $"Regrow {breaks.BrokenCount} broken plants" : "No broken plants", GUILayout.Height(26f))) breaks.Regrow();
-        }
-        GUILayout.EndArea();
+        if (wind == null) return;
+        wind.showHud = false;                                  // this card says it
+        var breaks = loader.Physics != null ? loader.Physics.Breaks : null;
+        bool broken = breaks != null && breaks.BrokenCount > 0;
+        float w = 316f, h = broken ? 224f : 186f;
+        var card = new Rect(16f, SiteGui.Height - 16f - h, w, h);
+        SiteGui.Card(card);
+        float x = card.x + 16f, y = card.y + 12f;
+        SiteGui.Text(new Rect(x, y, 80f, 20f), "Wind", 15, true);
+        SiteGui.Text(new Rect(x, y, w - 32f, 20f), wind.Gusting ? "gust" : IFWindController.Beaufort(wind.CurrentSpeedMs), 13, false,
+                     wind.Gusting ? SiteGui.Accent : SiteGui.Muted, TextAnchor.MiddleRight);
+
+        // the dial: up is the way the viewer faces
+        var dial = new Rect(x, y + 28f, 84f, 84f);
+        float yaw = WindYaw() - (rig != null ? rig.transform.eulerAngles.y : 0f);
+        float to = SiteGui.Dial(dial, yaw + wind.directionOffsetDeg, 21, ref _dialHeld);
+        if (_dialHeld) wind.directionOffsetDeg = Mathf.DeltaAngle(0f, to - yaw);
+
+        float sx = dial.xMax + 20f, sw = card.xMax - 16f - sx;
+        float nw = SiteGui.Text(new Rect(sx, dial.y, sw, 30f), wind.CurrentSpeedMs.ToString("F1"), 24, true);
+        SiteGui.Text(new Rect(sx + nw + 5f, dial.y + 4f, 40f, 26f), "m/s", 13, false, SiteGui.Muted);
+        float was = wind.speedMs, now = SiteGui.Slider(new Rect(sx, dial.y + 32f, sw, 24f), was, 0f, 28f, 22);
+        if (!Mathf.Approximately(now, was)) wind.SetSpeed(now);
+        float ky = dial.y + 62f, kx = sx;
+        kx += SiteGui.Cap(kx, ky, "[", Key.LeftBracket) + 4f;
+        kx += SiteGui.Cap(kx, ky, "]", Key.RightBracket) + 6f;
+        kx += SiteGui.Text(new Rect(kx, ky, 60f, 18f), "speed", 12, false, SiteGui.Muted) + 12f;
+        kx += SiteGui.Cap(kx, ky, ",", Key.Comma) + 4f;
+        kx += SiteGui.Cap(kx, ky, ".", Key.Period) + 6f;
+        SiteGui.Text(new Rect(kx, ky, 60f, 18f), "turn", 12, false, SiteGui.Muted);
+
+        float by = dial.yMax + 14f, half = (w - 32f - 8f) * 0.5f;
+        if (SiteGui.Button(new Rect(x, by, half, 32f), "Gust", "G", Key.G, wind.Gusting, true)) wind.Gust();
+        if (SiteGui.Button(new Rect(x + half + 8f, by, half, 32f), wind.Calmed ? "Restore" : "Calm", "H", Key.H, wind.Calmed)) wind.ToggleCalm();
+        if (broken && SiteGui.Button(new Rect(x, by + 38f, w - 32f, 30f), $"Regrow {breaks.BrokenCount} broken plants")) breaks.Regrow();
     }
 
-    // Where the wind is going as the viewer faces now: the bundle's heading plus the user's turn
-    // (WindGrid turns GL +x toward +z, which is clockwise from above in Unity's mirrored frame).
-    string Blowing(IFWindController wind)
+    // The bundle's wind in Unity's yaw (WindGrid turns GL +x toward +z by the user's offset, which is
+    // clockwise from above in Unity's mirrored frame, as yaw is).
+    float WindYaw()
     {
         var dir = BundleJson.Floats(BundleJson.Obj(BundleJson.Obj(loader.Manifest, "motion"), "wind"), "dir");
-        if (dir == null || dir.Length < 2 || rig == null) return $"turned {wind.directionOffsetDeg:F0} deg";
+        if (dir == null || dir.Length < 2) return 0f;
         Vector3 w = BundleGlb.ToUnity(new Vector3(dir[0], 0f, dir[1]));
-        float rel = Mathf.Repeat(Mathf.Atan2(w.x, w.z) * Mathf.Rad2Deg + wind.directionOffsetDeg - rig.transform.eulerAngles.y, 360f);
-        string[] names = { "away from you", "away, to the right", "to your right", "toward you, to the right",
-                           "toward you", "toward you, to the left", "to your left", "away, to the left" };
-        return names[Mathf.RoundToInt(rel / 45f) % 8];
+        return Mathf.Atan2(w.x, w.z) * Mathf.Rad2Deg;
     }
 
     void DrawCover()
     {
-        _coverText ??= new GUIStyle(GUI.skin.label) { alignment = TextAnchor.MiddleCenter, fontSize = 18 };
-        Color was = GUI.color;
-        GUI.color = new Color(0.05f, 0.06f, 0.08f, _cover);
-        GUI.DrawTexture(new Rect(0f, 0f, Screen.width, Screen.height), Texture2D.whiteTexture);
-        float cx = Screen.width * 0.5f, cy = Screen.height * 0.5f;
+        SiteGui.Fill(new Rect(0f, 0f, SiteGui.Width, SiteGui.Height), SiteGui.Fade(SiteGui.Behind, _cover));
+        float cx = SiteGui.Width * 0.5f, cy = SiteGui.Height * 0.5f;
         // twelve dots round a circle, the brightest one running round it once a second
         const int dots = 12;
         float head = Time.unscaledTime * dots % dots;
         for (int i = 0; i < dots; i++)
         {
             float behind = (head - i + dots) % dots / dots, a = i * 2f * Mathf.PI / dots;
-            GUI.color = new Color(1f, 1f, 1f, _cover * Mathf.Lerp(1f, 0.12f, behind));
-            GUI.DrawTexture(new Rect(cx + Mathf.Sin(a) * 26f - 3f, cy - 40f - Mathf.Cos(a) * 26f - 3f, 6f, 6f), Texture2D.whiteTexture);
+            SiteGui.Fill(new Rect(cx + Mathf.Sin(a) * 24f - 3f, cy - 44f - Mathf.Cos(a) * 24f - 3f, 6f, 6f),
+                         SiteGui.Fade(SiteGui.Accent, _cover * Mathf.Lerp(1f, 0.15f, behind)), 3f);
         }
-        GUI.color = new Color(1f, 1f, 1f, _cover);
-        string name = loader != null && loader.Manifest != null ? BundleJson.S(loader.Manifest, "name", "scene") : "scene";
-        float got = loader != null ? loader.Progress : 0f;
-        string how = loader != null && loader.Loading && got > 0f && got < 0.995f ? $"   {got * 100f:F0}%" : "";
-        GUI.Label(new Rect(cx - 300f, cy + 10f, 600f, 30f), $"Loading {name}{how}", _coverText);
-        GUI.color = was;
+        float got = loader != null && loader.Loading ? loader.Progress : 1f;
+        SiteGui.Text(new Rect(cx - 300f, cy, 600f, 26f), $"Loading {SceneName()}", 15, false, SiteGui.Fade(SiteGui.Ink, _cover), TextAnchor.MiddleCenter);
+        SiteGui.Fill(new Rect(cx - 160f, cy + 36f, 320f, 3f), SiteGui.Fade(Color.white, 0.18f * _cover), 1.5f);
+        SiteGui.Fill(new Rect(cx - 160f, cy + 36f, 320f * Mathf.Clamp01(got), 3f), SiteGui.Fade(SiteGui.Accent, _cover), 1.5f);
     }
 
-    void DrawStatus()
+    void DrawFailure()
     {
-        string name = loader != null && loader.Manifest != null ? BundleJson.S(loader.Manifest, "name", "scene") : "(no bundle)";
-        string mode = rig == null ? "" : rig.walk ? (rig.HasGround ? $"walk, eye {rig.EyeAboveM:F1} m above ground" : "walk (no ground found: flying)") : "fly";
-        string speed = rig != null && Mathf.Abs(rig.SpeedScale - 1f) > 0.01f ? $"  speed x{rig.SpeedScale:F2}" : "";
-        string lines = $"{name}   {_state}\n{mode}{speed}\n{PhysicsLine()}\n{WindLine()}\nTab: scenes    F1: controls";
-        var size = new Vector2(380f, 96f);
-        GUI.Box(new Rect(Screen.width - size.x - 10f, 10f, size.x, size.y), lines, _box);
-    }
-
-    string PhysicsLine()
-    {
-        if (loader == null || loader.Manifest == null) return "physics: -";
-        var entry = BundleJson.Obj(loader.Manifest, "physics");
-        if (entry == null) return "physics: none in this bundle";
-        int version = BundleJson.I(entry, "version", 1);
-        var bp = loader.Physics;
-        if (!loader.physics) return $"physics: version {version} (off on the loader)";
-        if (bp == null) return $"physics: version {version} (not built yet, or failed: see the console)";
-        string water = bp.Water != null ? $", water {bp.Water.bodies.Count} floating" : "";
-        return $"physics: version {version}, {bp.DynamicCount} dynamic, {bp.ColliderCount} colliders{water}";
-    }
-
-    string WindLine()
-    {
-        var root = loader != null ? loader.Root : null;
-        var wc = root != null ? root.GetComponent<IFWindController>() : null;
-        if (wc == null) return "wind: -";
-        // The wind's heading relative to the camera's (0 = blowing away from you, + to the right).
-        string rel = "";
-        var dirGL = BundleJson.Floats(BundleJson.Obj(BundleJson.Obj(loader.Manifest, "motion"), "wind"), "dir");
-        if (dirGL != null && dirGL.Length >= 2 && rig != null)
-        {
-            Vector3 w = BundleGlb.ToUnity(new Vector3(dirGL[0], 0f, dirGL[1]));
-            // WindGrid turns the bundle's wind by directionOffsetDeg; the sense of the turn is
-            // WindGrid's, so this is shown as the bundle's heading and the offset separately.
-            float windYaw = Mathf.Atan2(w.x, w.z) * Mathf.Rad2Deg;
-            float rd = Mathf.DeltaAngle(rig.transform.eulerAngles.y, windYaw);
-            rel = $", bundle's wind {rd:+0;-0} deg from your view";
-        }
-        return $"wind {wc.CurrentSpeedMs:F1} m/s{(wc.Gusting ? " GUST" : "")}, turned {wc.directionOffsetDeg:+0;-0} deg{rel}";
+        var r = new Rect((SiteGui.Width - 460f) * 0.5f, SiteGui.Height * 0.4f, 460f, 92f);
+        SiteGui.Card(r);
+        SiteGui.Text(new Rect(r.x + 16f, r.y + 12f, 428f, 22f), "The scene did not load", 15, true, SiteGui.Error);
+        SiteGui.Wrapped(new Rect(r.x + 16f, r.y + 36f, 428f, 48f), _state.Substring(7).Trim(), 13, SiteGui.Muted);
     }
 
     void DrawPicker()
     {
-        float w = 460f, h = 140f + 28f * slugs.Length + (_repoScenes != null ? 26f : 0f);
-        var r = new Rect((Screen.width - w) * 0.5f, (Screen.height - h) * 0.5f, w, h);
-        GUILayout.BeginArea(r, GUI.skin.window);
-        GUILayout.Label("Load a scene bundle (Tab closes)");
-        if (_repoScenes != null)
-            _useRepoCopy = GUILayout.Toggle(_useRepoCopy, " use the repo's copy (docs/viewer/scenes) instead of GitHub Pages");
+        bool repo = _repoScenes != null;
+        float w = 420f, h = 196f + 36f * slugs.Length + (repo ? 38f : 0f);
+        var r = new Rect((SiteGui.Width - w) * 0.5f, Mathf.Max((SiteGui.Height - h) * 0.5f, BarH + 8f), w, h);
+        SiteGui.Card(r);
+        float x = r.x + 16f, y = r.y + 14f, iw = w - 32f;
+        SiteGui.Text(new Rect(x, y, iw, 22f), "Scenes", 16, true);
+        SiteGui.Cap(r.xMax - 16f - SiteGui.CapWidth("Tab"), y + 2f, "Tab", Key.Tab);
+        y += 34f;
         foreach (var slug in slugs)
         {
             string src = SlugSource(slug);
-            if (GUILayout.Button(src == _current ? $"{slug}  (current)" : slug, GUILayout.Height(24f))) LoadBundle(src);
+            if (SiteGui.Button(new Rect(x, y, iw, 32f), Pretty(slug), null, Key.None, src == _current)) LoadBundle(src);
+            y += 36f;
         }
-        GUILayout.Space(6f);
-        GUILayout.Label("Folder path or URL (the directory holding manifest.json):");
-        GUI.SetNextControlName("bundlePath");
-        _custom = GUILayout.TextField(_custom ?? "", GUILayout.Height(22f));
-        GUILayout.BeginHorizontal();
-        if (GUILayout.Button("Load", GUILayout.Height(24f))) LoadBundle(_custom);
-        if (GUILayout.Button("Reload current", GUILayout.Height(24f))) LoadBundle(_current);
-        if (GUILayout.Button("Unload", GUILayout.Height(24f))) { loader.Unload(); _current = ""; _state = "unloaded"; }
-        GUILayout.EndHorizontal();
-        GUILayout.EndArea();
+        if (repo)
+        {
+            if (SiteGui.Button(new Rect(x, y, iw, 32f), _useRepoCopy ? "From this computer's copy" : "From the website", null, Key.None, _useRepoCopy)) _useRepoCopy = !_useRepoCopy;
+            y += 38f;
+        }
+        y += 8f;
+        SiteGui.Text(new Rect(x, y, iw, 18f), "Or a folder or address that holds a manifest.json", 13, false, SiteGui.Muted);
+        y += 24f;
+        _custom = SiteGui.Field(new Rect(x, y, iw, 30f), _custom ?? "");
+        y += 38f;
+        float third = (iw - 16f) / 3f;
+        if (SiteGui.Button(new Rect(x, y, third, 32f), "Load", null, Key.None, false, true)) LoadBundle(_custom);
+        if (SiteGui.Button(new Rect(x + third + 8f, y, third, 32f), "Reload")) LoadBundle(_current);
+        if (SiteGui.Button(new Rect(x + 2f * (third + 8f), y, third, 32f), "Unload")) { loader.Unload(); _current = ""; _state = "unloaded"; }
     }
 
-    const string HelpText =
-        "MOVE (DesktopFlyController)\n" +
-        "  WASD ..................... move, within 2.5 m of the start   pad: left stick\n" +
-        "  arrow keys / right-drag .. look (middle-drag too)            pad: right stick\n" +
-        "  C ........................ capture mouse to look (Esc frees it)\n" +
-        "  E or Space / Q or Ctrl ... up / down (walking: eye height)   pad: A / B\n" +
-        "  Shift .................... fast; mouse wheel scales speed   pad: left stick press\n" +
-        "  F ........................ walk (follow the ground) / fly   pad: right stick press\n" +
-        "  R ........................ back to the capture camera;  V photo / walk field of view\n" +
-        "\n" +
-        "HAND (IFInteractor; with the mouse captured it acts at the crosshair)\n" +
-        "  left click ............... push a body, boat or plant / poke the water   pad: right trigger\n" +
-        "  hold right click on it ... grab and carry a loose body    pad: left trigger\n" +
-        "  T / Shift+T .............. throw a rock / throw it harder   pad: Y / left stick pressed + Y\n" +
-        "\n" +
-        "WIND (IFWindController)\n" +
-        "  [ / ] .................... slower / faster                pad: D-pad down / up\n" +
-        "  , / . .................... turn the wind                  pad: D-pad left / right\n" +
-        "  G ........................ a gust                         pad: right shoulder\n" +
-        "  H ........................ calm / restore                 pad: left shoulder\n" +
-        "\n" +
-        "SCENES\n" +
-        "  Buttons (top left): Scenes, Wind, Controls, Original\n" +
-        "  P ........................ lay the original picture over the scene (slider: fade it)\n" +
-        "  Tab ...................... scene picker (published bundles, or a folder / URL)\n" +
-        "  F1 ....................... this help                      pad: Select;  Start: next scene";
+    // what the keys and the pad do: a heading has no keys
+    static readonly string[][] Help =
+    {
+        new[] { "Look and move" },
+        new[] { "W A S D", "move, within 2.5 m of the start", "left stick" },
+        new[] { "Right drag", "look round (or the arrow keys)", "right stick" },
+        new[] { "C", "hold the mouse to look; Esc lets go", "" },
+        new[] { "E Q", "eye height up, down", "A, B" },
+        new[] { "Shift", "faster; the wheel sets the speed", "left stick press" },
+        new[] { "F", "walk or fly", "right stick press" },
+        new[] { "R V", "back to the start; the photo's zoom", "" },
+        new[] { "Touch" },
+        new[] { "Click", "push, or poke the water", "right trigger" },
+        new[] { "Right hold", "pick up a loose thing", "left trigger" },
+        new[] { "T", "throw a rock; with Shift, harder", "Y" },
+        new[] { "Wind" },
+        new[] { "[ ]", "slower, faster", "D-pad down, up" },
+        new[] { ", .", "turn it", "D-pad left, right" },
+        new[] { "G H", "a gust; calm", "shoulders" },
+    };
 
     void DrawHelp()
     {
-        float w = 640f, h = 480f;
-        var r = new Rect((Screen.width - w) * 0.5f, (Screen.height - h) * 0.5f, w, h);
-        GUI.Box(r, HelpText, _helpStyle);
+        float w = 560f, h = 122f;
+        foreach (var row in Help) h += row.Length == 1 ? 34f : 25f;
+        var r = new Rect((SiteGui.Width - w) * 0.5f, Mathf.Max((SiteGui.Height - h) * 0.5f, BarH + 8f), w, h);
+        SiteGui.Card(r);
+        float x = r.x + 18f, y = r.y + 14f;
+        SiteGui.Text(new Rect(x, y, 200f, 22f), "Help", 16, true);
+        SiteGui.Text(new Rect(x, y, w - 36f, 22f), "Gamepad", 12, false, SiteGui.Muted, TextAnchor.MiddleRight);
+        y += 24f;
+        foreach (var row in Help)
+        {
+            if (row.Length == 1)
+            {
+                SiteGui.Text(new Rect(x, y + 8f, 200f, 22f), row[0], 13, true, SiteGui.Accent);
+                y += 34f;
+                continue;
+            }
+            float kx = x;
+            // single keys each get a cap, a phrase ("Right drag") gets one
+            string[] caps = System.Array.TrueForAll(row[0].Split(' '), c => c.Length == 1) ? row[0].Split(' ') : new[] { row[0] };
+            foreach (var c in caps) kx += SiteGui.Cap(kx, y + 2f, c, Key.None) + 4f;
+            SiteGui.Text(new Rect(x + 120f, y, 280f, 22f), row[1], 13);
+            SiteGui.Text(new Rect(x, y, w - 36f, 22f), row[2], 12, false, SiteGui.Muted, TextAnchor.MiddleRight);
+            y += 25f;
+        }
+        SiteGui.Fill(new Rect(x, y + 10f, w - 36f, 1f), SiteGui.Rule);
+        SiteGui.Wrapped(new Rect(x, y + 18f, w - 36f, 44f), $"{ModeLine()}.  {PhysicsLine()}", 12, SiteGui.Muted);
+    }
+
+    string ModeLine()
+    {
+        if (rig == null) return "";
+        string mode = !rig.walk ? "Flying" : rig.HasGround ? $"Walking, eye {rig.EyeAboveM:F1} m above the ground" : "No ground found here: flying";
+        return Mathf.Abs(rig.SpeedScale - 1f) > 0.01f ? $"{mode}, speed x{rig.SpeedScale:F2}" : mode;
+    }
+
+    string PhysicsLine()
+    {
+        if (loader == null || loader.Manifest == null) return "";
+        var entry = BundleJson.Obj(loader.Manifest, "physics");
+        if (entry == null) return "This scene has no physics";
+        var bp = loader.Physics;
+        if (!loader.physics) return "Physics is off on the loader";
+        if (bp == null) return "The physics is not built (see the Console)";
+        string water = bp.Water != null ? $", {bp.Water.bodies.Count} afloat" : "";
+        return $"Physics {BundleJson.I(entry, "version", 1)}: {bp.DynamicCount} loose, {bp.ColliderCount} solid{water}";
     }
 }
