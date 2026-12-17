@@ -6,6 +6,8 @@ using UnityEngine.InputSystem;
 /// The test bed's on-screen overlay (IMGUI): a scene picker (Tab) with the published bundles
 /// and a field for a local folder or URL, a controls help page (F1), and a status line (top
 /// right) with the bundle, the walk / fly mode, the wind and the physics version.
+/// While a bundle loads, a cover with a spinner and how much has arrived hides the half-built
+/// scene, and the controls wait; it fades once everything is in place.
 /// Gamepad: Start loads the next published bundle, Select shows the help.
 /// </summary>
 public class BundleTestOverlay : MonoBehaviour
@@ -25,6 +27,11 @@ public class BundleTestOverlay : MonoBehaviour
     string _repoScenes;        // <repo>/docs/viewer/scenes when it is on this disk, else null
     Vector2 _scroll;
     GUIStyle _box, _helpStyle;
+
+    float _cover;              // 1: the scene is hidden, 0: shown
+    int _settle;               // frames still to wait once loaded (the first ones compile shaders)
+    bool _blocked;
+    GUIStyle _coverText;
 
     void Awake()
     {
@@ -63,6 +70,7 @@ public class BundleTestOverlay : MonoBehaviour
         pathOrUrl = pathOrUrl.Trim();
         _current = pathOrUrl;
         _state = "loading...";
+        _cover = 1f; _settle = 3;
         loader.Unload();           // drop the old one now, not when the new manifest arrives
         loader.Load(pathOrUrl);
         SetPicker(false);
@@ -77,12 +85,16 @@ public class BundleTestOverlay : MonoBehaviour
     void SetPicker(bool on)
     {
         _picker = on;
-        if (rig != null)
-        {
-            rig.inputBlocked = on;
-            if (on) rig.SetCaptured(false);
-        }
-        // The bundle's own controls (on its root) read the same keys and clicks: off while picking.
+        if (on && rig != null) rig.SetCaptured(false);
+        BlockInput(on || _cover >= 1f);
+    }
+
+    // The walk, and the bundle's own controls (on its root, made during the load), which read the
+    // same keys and clicks: off while picking and while the scene is hidden.
+    void BlockInput(bool on)
+    {
+        _blocked = on;
+        if (rig != null) rig.inputBlocked = on;
         var root = loader != null ? loader.Root : null;
         if (root != null)
         {
@@ -95,6 +107,11 @@ public class BundleTestOverlay : MonoBehaviour
 
     void Update()
     {
+        if (loader != null && loader.Loading) { _cover = 1f; _settle = 3; }
+        else if (_cover > 0f && _settle > 0) _settle--;
+        else _cover = Mathf.Max(_cover - Mathf.Min(Time.unscaledDeltaTime, 0.05f) / 0.5f, 0f);
+        bool block = _picker || _cover >= 1f;
+        if (block || _blocked) BlockInput(block);
         var kb = Keyboard.current; var pad = Gamepad.current;
         if (kb != null)
         {
@@ -126,15 +143,40 @@ public class BundleTestOverlay : MonoBehaviour
             _box.normal.textColor = Color.white;
             _helpStyle = new GUIStyle(_box) { fontSize = 13, padding = new RectOffset(14, 14, 12, 12) };
         }
-        if (showStatus) DrawStatus();
+        if (_cover > 0f) DrawCover();
+        if (showStatus && _cover < 1f) DrawStatus();
         if (_picker) DrawPicker();
         if (_help && !_picker) DrawHelp();
-        if (rig != null && rig.Captured && !_picker)
+        if (rig != null && rig.Captured && !_picker && _cover <= 0f)
         {
             // a crosshair: the interactor's ray goes through the screen's centre with the mouse captured
             float cx = Screen.width * 0.5f, cy = Screen.height * 0.5f;
             GUI.Label(new Rect(cx - 6f, cy - 11f, 20f, 20f), "+");
         }
+    }
+
+    void DrawCover()
+    {
+        _coverText ??= new GUIStyle(GUI.skin.label) { alignment = TextAnchor.MiddleCenter, fontSize = 18 };
+        Color was = GUI.color;
+        GUI.color = new Color(0.05f, 0.06f, 0.08f, _cover);
+        GUI.DrawTexture(new Rect(0f, 0f, Screen.width, Screen.height), Texture2D.whiteTexture);
+        float cx = Screen.width * 0.5f, cy = Screen.height * 0.5f;
+        // twelve dots round a circle, the brightest one running round it once a second
+        const int dots = 12;
+        float head = Time.unscaledTime * dots % dots;
+        for (int i = 0; i < dots; i++)
+        {
+            float behind = (head - i + dots) % dots / dots, a = i * 2f * Mathf.PI / dots;
+            GUI.color = new Color(1f, 1f, 1f, _cover * Mathf.Lerp(1f, 0.12f, behind));
+            GUI.DrawTexture(new Rect(cx + Mathf.Sin(a) * 26f - 3f, cy - 40f - Mathf.Cos(a) * 26f - 3f, 6f, 6f), Texture2D.whiteTexture);
+        }
+        GUI.color = new Color(1f, 1f, 1f, _cover);
+        string name = loader != null && loader.Manifest != null ? BundleJson.S(loader.Manifest, "name", "scene") : "scene";
+        float got = loader != null ? loader.Progress : 0f;
+        string how = loader != null && loader.Loading && got > 0f && got < 0.995f ? $"   {got * 100f:F0}%" : "";
+        GUI.Label(new Rect(cx - 300f, cy + 10f, 600f, 30f), $"Loading {name}{how}", _coverText);
+        GUI.color = was;
     }
 
     void DrawStatus()

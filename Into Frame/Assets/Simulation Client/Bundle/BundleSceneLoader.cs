@@ -75,6 +75,10 @@ public class BundleSceneLoader : MonoBehaviour
     public object Manifest { get; private set; }
     /// <summary>The bundle's root (the capture point sits at Root.position + the GL camera position, x negated), or null.</summary>
     public Transform Root => _root != null ? _root.transform : null;
+    /// <summary>True from Load until the whole scene is in place (or the load fails or is dropped).</summary>
+    public bool Loading { get; private set; }
+    /// <summary>How much of the bundle has arrived, 0..1, by the size its manifest gives.</summary>
+    public float Progress => _bytesTotal > 0f ? Mathf.Clamp01((_bytesDone + (_request != null ? _request.downloadedBytes : 0UL)) / _bytesTotal) : 0f;
     public event Action<string> OnLoaded;
     public event Action<string> OnFailed;
 
@@ -114,6 +118,8 @@ public class BundleSceneLoader : MonoBehaviour
     bool _hidden;
     float _time;
     int _loadToken;
+    float _bytesDone, _bytesTotal;
+    UnityWebRequest _request;      // the download under way
     BundlePhysics _physics;
 
     static readonly int IdTime = Shader.PropertyToID("_IF_Time"), IdWind = Shader.PropertyToID("_IF_Wind"),
@@ -137,12 +143,15 @@ public class BundleSceneLoader : MonoBehaviour
     public void Load(string url)
     {
         bundleUrl = url;
+        Loading = true;
+        _bytesDone = _bytesTotal = 0f;
         StartCoroutine(LoadRoutine(url, ++_loadToken));
     }
 
     public void Unload()
     {
         _loadToken++;
+        Loading = false;
         if (_root != null) Destroy(_root);
         _root = null;
         Manifest = null;
@@ -180,9 +189,13 @@ public class BundleSceneLoader : MonoBehaviour
     IEnumerator Fetch(string url, Action<byte[]> done)
     {
         using var req = UnityWebRequest.Get(url);
+        _request = req;
         yield return req.SendWebRequest();
+        if (_request == req) _request = null;      // a newer load may have its own by now
         if (req.result != UnityWebRequest.Result.Success) throw new IOException($"{url}: {req.error}");
-        done(req.downloadHandler.data);
+        byte[] data = req.downloadHandler.data;
+        _bytesDone += data != null ? data.Length : 0;
+        done(data);
     }
 
     // A download that may fail without failing the load (the physics files).
@@ -240,6 +253,8 @@ public class BundleSceneLoader : MonoBehaviour
 
         Unload();
         _loadToken = token;   // Unload bumped it; this load is still the current one
+        Loading = true;
+        _bytesTotal = BundleJson.F(manifest, "bytes", 0f);
         _root = new GameObject($"Bundle {BundleJson.S(manifest, "name", "scene")}");
         Manifest = manifest;
         _time = 0f;
@@ -454,6 +469,7 @@ public class BundleSceneLoader : MonoBehaviour
 
         Debug.Log($"[BundleSceneLoader] loaded {BundleJson.S(manifest, "name")} (round {BundleJson.S(manifest, "round")}): " +
                   $"{_batches.Count} instanced batches, {_movers.Count} movers");
+        Loading = false;
         OnLoaded?.Invoke(BundleJson.S(manifest, "name"));
     }
 
