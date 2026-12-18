@@ -119,6 +119,22 @@ def test_far_versions():
         a, b = glb.Reader(src), glb.Reader(d / "native" / "tree_far.glb")
         assert b.triangles < 0.6 * a.triangles and abs(b.bounds()[0][1] - a.bounds()[0][1]) < 0.5      # the trunk still reaches the ground
 
+
+
+def test_species_stay_apart():
+    """Plants of the same class and shape are one model unless an earlier stage named them different species; the
+    scene's triangles for one model count its far copies at the far version's share."""
+    from pipeline.object_modelling.selection import Candidate, _group, choose
+    def C(i, sp, copies=100, near=10):
+        return Candidate(id=i, cls="flower", kind="object", keys=[i], size_m=[0.3, 0.3, 0.5], copies=copies, nearest_m=1.0, px=400.0,
+                         weight=1.0, eye=[0, 0, 0], species=sp, near_copies=near)
+    assert len(_group([C("a", "lupine"), C("b", "paintbrush")])) == 2
+    g = _group([C("a", "lupine"), C("b", "lupine")])
+    assert len(g) == 1 and g[0].copies == 200 and g[0].near_copies == 20
+    assert len(_group([C("a", ""), C("b", "")])) == 1
+    take, _ = choose([C("a", "x", copies=2000, near=20)], 10.0, scene_triangles=400000, far_ratio=0.15)
+    assert take[0].triangles == 1300, take[0].triangles     # 400000 / (20 + 0.15 * 1980)
+
 if __name__ == "__main__":
     for k, v in list(globals().items()):
         if k.startswith("test_"):

@@ -42,19 +42,37 @@ def foliage(photo: np.ndarray) -> np.ndarray:
     return (hue >= 45) & (hue <= 170) & ((mx - mn) / np.maximum(mx, 1e-3) >= 0.25) & (mx >= 0.08)
 
 
-def gains(photo: np.ndarray, p: dict, groups: dict, now: dict, common: float = 1.0, min_px: int = 400) -> dict:
+def keep_hue(g: np.ndarray, least: float, most: float) -> np.ndarray:
+    """g held to [least, most] a channel. Where only one side is passed, the three channels are scaled together
+    first, so that the hue the photograph asks for survives (a sunset-red rock stays red, only less dark);
+    where both are, each channel is clipped on its own."""
+    g = np.asarray(g, float)
+    lo, hi = g.min() < least, g.max() > most
+    if lo and not hi:
+        g = g * (least / g.min())
+    elif hi and not lo:
+        g = g * (most / g.max())
+    return np.clip(g, least, most)
+
+
+def gains(photo: np.ndarray, p: dict, groups: dict, now: dict, common: float = 1.0, min_px: int = 400, min_leaf_share: float = 0.7) -> dict:
     """{group: {"gain", "photo", "built", "after", "n_px"}}: per channel, in linear light, the photograph's median over
     the built one, on top of the gain a group has `now` ({mesh key: gain}, else `common`). groups: name -> (mesh keys,
-    leafy?, (least, most) change); a leafy group is measured on photographed leaves, any other on what is not."""
+    leafy?, (least, most) change); a leafy group is measured on photographed leaves, any other on what is not, and one
+    whose leafy is None on all its pixels (a flowering plant: blooms and leaves together). A leafy group is only
+    measured where it stands on the photograph's leaves: when less than `min_leaf_share` of the photographed pixels
+    under it are leaves (dark conifers against a sunlit meadow, trees placed where the photograph has none), what
+    shows between its models is not its colour, and it is left as it is."""
     leaves, want, built, out = foliage(photo), np.clip(photo, 0, 1) ** 2.2, np.clip(p["built"], 0, 1) ** 2.2, {}
     index = {k[1]: i for i, k in enumerate(p["keys"], 1) if isinstance(k, (list, tuple)) and len(k) == 2 and k[0] == "mesh"}
     for name, (keys, leafy, (least, most)) in groups.items():
         here = [k for k in keys if k in index]
-        m = np.isin(p["ids"], [index[k] for k in here]) & (leaves if leafy else ~leaves)
-        if not here or int(m.sum()) < min_px:
+        under = np.isin(p["ids"], [index[k] for k in here]) if here else np.zeros_like(leaves)
+        m = under & (np.ones_like(leaves) if leafy is None else leaves if leafy else ~leaves)
+        if not here or int(m.sum()) < min_px or (leafy and m.sum() < min_leaf_share * under.sum()):
             continue
         a, b = np.median(want[m], axis=0), np.median(built[m], axis=0)
-        g = np.clip(a / np.maximum(b, 1e-4), least, most)
+        g = keep_hue(a / np.maximum(b, 1e-4), least, most)
         back = lambda x: [round(float(v), 3) for v in np.clip(x, 0, 1) ** (1 / 2.2)]  # noqa: E731
         was = np.median([now.get(k) or [common] * 3 for k in here], axis=0)
         out[name] = {"gain": [round(float(v), 3) for v in g * was], "photo": back(a), "built": back(b), "after": back(b * g), "n_px": int(m.sum())}

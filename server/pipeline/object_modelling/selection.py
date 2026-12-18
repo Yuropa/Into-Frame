@@ -101,6 +101,8 @@ class Candidate:
     model: str = ""
     triangles: int = 0
     note: str = ""
+    near_copies: int = -1             # copies seen larger than FAR_SCREEN of the view's height (the rest draw a far version); -1: all
+    species: str = ""                 # what an earlier stage named it (Species Assets): plants of two species are never one model
 
     @property
     def plant(self):
@@ -229,8 +231,14 @@ def _key_frame(tm, M, cls, motion, water_y, forward=None):
     return frame, [round(float(v), 3) for v in (e[0], e[2], e[1])], float(floor - lo[1])
 
 
-def find(scene: dict, mesh_for: Callable, eye, cam=None, log=print) -> tuple[list[Candidate], list[dict]]:
-    """(candidates, what was left out and why). `scene` is the encoded scene; `mesh_for(key)` a pipeline Mesh."""
+FAR_SCREEN = 0.1             # lod.py's default: a copy smaller than this share of the view's height draws the far version
+
+
+def find(scene: dict, mesh_for: Callable, eye, cam=None, log=print, species: Optional[dict] = None,
+         far_screen: float = FAR_SCREEN) -> tuple[list[Candidate], list[dict]]:
+    """(candidates, what was left out and why). `scene` is the encoded scene; `mesh_for(key)` a pipeline Mesh.
+    species: {model key: {"species": name, ...}} from Species Assets, where a scene has it."""
+    species = species or {}
     eye_gl = np.asarray(eye, float) * [-1, 1, 1]
     placed: dict[str, list] = {}
     left: dict[str, str] = {}
@@ -289,7 +297,9 @@ def find(scene: dict, mesh_for: Callable, eye, cam=None, log=print) -> tuple[lis
         frame, sz, under = _key_frame(tm, M, cls, ps[k][1].get("motion"), water_y, forwards.get(key, forwards.get(base_key(key))))
         e = np.linalg.inv(M @ frame) @ [*eye_gl, 1]
         c = Candidate(id=base_key(key), cls=cls, kind="object", keys=[Key(key, frame, sz, [p[0] for p in ps], sum(w), under)], size_m=sz, copies=len(ps),
-                      nearest_m=min(s[0] for s in seen), px=max(s[1] / s[0] for s in seen) * PX, weight=sum(w), eye=to_agent(e[:3])[0].tolist(), photo_box=boxes[k])
+                      nearest_m=min(s[0] for s in seen), px=max(s[1] / s[0] for s in seen) * PX, weight=sum(w), eye=to_agent(e[:3])[0].tolist(), photo_box=boxes[k],
+                      near_copies=sum(1 for s in seen if s[1] / max(s[0], 1e-6) * PX / 1080.0 >= far_screen),
+                      species=str(((species.get(key) or species.get(base_key(key)) or {}).get("species")) or ""))
         if c.floats:
             c.axes = f"x runs to the bow, y to port, z up. Origin amidships on the centre line at the WATERLINE: the hull goes down to about z = {-under:.2f}, and that depth is part of the height given."
         elif c.plant:
@@ -347,9 +357,10 @@ def _group(cands: list[Candidate]) -> list[Candidate]:
         shape = max(c.size_m[:2]) / max(c.size_m[2], 1e-6)
         for g in out:
             gs = max(g.size_m[:2]) / max(g.size_m[2], 1e-6)
-            if c.kind == g.kind == "object" and (c.id == g.id or (c.plant and c.cls == g.cls and 0.65 < shape / gs < 1.55)):
+            if c.kind == g.kind == "object" and (c.id == g.id or (c.plant and c.cls == g.cls and c.species == g.species and 0.65 < shape / gs < 1.55)):
                 g.keys += c.keys
                 g.copies += c.copies
+                g.near_copies = -1 if min(g.near_copies, c.near_copies) < 0 else g.near_copies + c.near_copies
                 g.weight += c.weight
                 g.nearest_m, g.px = min(g.nearest_m, c.nearest_m), max(g.px, c.px)
                 break
@@ -359,14 +370,17 @@ def _group(cands: list[Candidate]) -> list[Candidate]:
 
 
 def choose(cands: list[Candidate], budget_usd: float, max_objects: int = 12, close_px: float = 350.0, min_px: float = 12.0,
-           scene_triangles: int = 400000, max_triangles: int = 18000, near_model: str = OPUS, far_model: str = SONNET, ready=()) -> tuple[list[Candidate], list[dict]]:
+           scene_triangles: int = 400000, max_triangles: int = 18000, near_model: str = OPUS, far_model: str = SONNET, ready=(),
+           far_ratio: float = 0.35, **_) -> tuple[list[Candidate], list[dict]]:
     """The ones to model, best first, with `model` and `triangles` set; and the rest with the reason. `ready`: ids
-    already modelled (this run's work, or an earlier run's to take): they cost nothing."""
+    already modelled (this run's work, or an earlier run's to take): they cost nothing. The scene's triangles for one
+    object count its far copies at `far_ratio` (they draw lod.py's far version)."""
     take, rest, money = [], [], float(budget_usd)
     for c in cands:
         fine = c.plant or c.kind == "run"             # leaves and openwork: the pilot's far model was not good enough
         c.model = near_model if c.px >= (60 if fine else close_px) else far_model
-        c.triangles = int(round(np.clip(min(35 * c.px, scene_triangles / c.copies), 300, max_triangles), -2))
+        drawn = c.copies if c.near_copies < 0 else c.near_copies + far_ratio * (c.copies - c.near_copies)
+        c.triangles = int(round(np.clip(min(35 * c.px, scene_triangles / max(drawn, 1.0)), 300, max_triangles), -2))
         cost = 0.0 if c.id in ready else COST.get(c.model, 1.0)
         why = (f"only {c.px:.0f} px at its nearest" if c.px < min_px else f"a sheet is enough at {c.px:.0f} px" if c.kind == "run" and c.px < 60 else f"past the {max_objects} most visible" if len(take) >= max_objects
                else f"past the budget (about ${cost:.2f}, ${money:.2f} left)" if cost > money else "")

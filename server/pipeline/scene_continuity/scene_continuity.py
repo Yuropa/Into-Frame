@@ -8,7 +8,10 @@ modules, and modules, moored boats and the trees that stand apart are modelled b
 under one shared style. The photograph itself stays for what is far: the skyline, the landmark, the sky.
 
 Runs after Object Modelling (its models are used and kept) and before Scene Graph. Decided from the scene's data:
-it needs a river with two dressed banks (the urban_riverbank record); any other scene is left exactly as it is.
+building the banks needs a river with two dressed banks (the urban_riverbank record). Any other scene (a coast, a
+meadow) keeps its geometry, and only the colours are held: every built model the photograph shows takes the
+photograph's colours, one gain per model (grade.py), so that a rock or a flower is the same colour inside the
+picture and out of it.
 
 Reads:  SCENE, TERRAIN_MESH, WATER_MESH, the photograph and its cone, TERRAIN_PLAN, SCENE_PLAN, urban_riverbank
 Writes: SCENE, continuity_* strips, module_* meshes, the terrain, its physics mesh and the water fitted to the
@@ -190,8 +193,10 @@ class SceneContinuityStage(PipelineStage):
         cfg: SceneContinuityConfiguration = self.config
         got, why = self._ready(context)
         if got is None:
-            self.log_info(f"Scene Continuity: left as it is ({why})")
             rec["why"] = why
+            if why.startswith("no river") and cfg.grade and self._colours_only(context, rec):
+                return
+            self.log_info(f"Scene Continuity: left as it is ({why})")
             return
         from pipeline.object_modelling.budget import Budget
         from pipeline.scene_continuity import anchor as anc
@@ -456,8 +461,44 @@ class SceneContinuityStage(PipelineStage):
         at = leaves[np.clip((y * H).astype(int), 0, H - 1), np.clip((np.broadcast_to(x, y.shape) * W).astype(int), 0, W - 1)]
         return np.where(ok.all(axis=1), at.mean(axis=1), 0.0)
 
-    def _grade(self, context, scene, photo, rec):
-        """Trees and stone take the photograph's colours (grade.py)."""
+    @staticmethod
+    def model_groups(scene) -> dict:
+        """Every built model a photograph could show, by its base key: name -> (keys, leafy, (least, most) change).
+        Trees and bushes are measured on photographed leaves, the rest on what is not leaves. Flowers and other small
+        plants are left out: their copies are scattered where the photograph's own are not, so the pixels under them
+        are mostly leaves and ground, and their colours are their species' (Species Assets, Object Modelling). Cut-outs
+        and shells that wear the photograph themselves, terrain and water are left out too."""
+        from pipeline.object_modelling.selection import ENV, base_key, class_of
+        groups: dict = {}
+        for o in scene.objects:
+            k = o.mesh or ""
+            if not k or o.name in ENV or str(o.name).startswith("formation") or k.startswith("structure_") or "_card" in k or getattr(o, "unlit", False):
+                continue
+            cls = class_of(k, o.name)
+            if any(w in cls for w in ("flower", "plant", "reed", "grass")):
+                continue
+            leafy = any(w in cls for w in ("tree", "bush", "shrub", "palm", "fern", "conifer"))
+            g = groups.setdefault(base_key(k), (set(), leafy, (0.35, 2.5) if leafy else (0.6, 1.6)))
+            g[0].add(k)
+        return groups
+
+    def _colours_only(self, context, rec) -> bool:
+        """No banks to build: the built models take the photograph's colours (grade.py). False: nothing to do."""
+        scene, photo = context.input_scene(ContextKey.SCENE), context.input_image(ContextKey.INPUT)
+        light = getattr(scene, "lighting", None)
+        if self.output is None or scene is None or photo is None or light is None or getattr(light, "fit", None) is None:
+            return False
+        groups = self.model_groups(scene)
+        if not groups:
+            return False
+        self._grade(context, scene, photo.image.convert("RGB"), rec, groups, vary=False)
+        context.add_scene(ContextKey.SCENE, scene)
+        rec["mode"] = "colours"
+        self.log_info(f"Scene Continuity: no banks to build; the colours of {len(rec.get('grade') or {})} of {len(groups)} model(s) held to the photograph's")
+        return True
+
+    def _grade(self, context, scene, photo, rec, groups=None, vary=True):
+        """Trees and stone take the photograph's colours (grade.py); groups: as model_groups gives, else the banks'."""
         from pipeline.scene_continuity import grade
         run = getattr(context, "loaded_from", None) or self.output.parent
         context.add_scene(ContextKey.SCENE, scene)
@@ -467,16 +508,18 @@ class SceneContinuityStage(PipelineStage):
         trees = {k for k in keys if k.startswith("category_mesh_tree")}
         apart = {k for k in keys if k.startswith("module_tree_")}
         leaf, stone = (0.35, 2.5), (0.8, 1.25)
-        groups = {"trees": (trees, True, leaf), "stone": ({lay.QUAY, lay.WALL}, False, stone), **{k: ({k}, True, leaf) for k in apart}}
+        if groups is None:
+            groups = {"trees": (trees, True, leaf), "stone": ({lay.QUAY, lay.WALL}, False, stone), **{k: ({k}, True, leaf) for k in apart}}
         p = grade.photo_view(Path(run), json.loads(json.dumps(scene.encode(), default=lambda v: v.tolist() if hasattr(v, "tolist") else str(v))), self.output / "build" / "grade")
         img = np.asarray(photo.resize(p["ids"].shape[::-1]), np.float32) / 255.0
         got = grade.gains(img, p, groups, fit.get("object_gains") or {}, float(fit.get("object_gain") or 1.0))
         rec["grade"] = got
+        varied = vary
         for name, g in got.items():
             members = groups[name][0]
             # One tree model is a little darker, another more olive or bluer; none brighter than the photograph's leaves.
             vary = np.random.default_rng(self.config.seed + 5)
-            tint = {k: np.clip(np.array(g["gain"]) * (vary.uniform(0.68, 1.0) * np.array([vary.uniform(0.85, 1.06), 1.0, vary.uniform(0.9, 1.45)]) if name == "trees" else 1.0), 0.05, 4.0)
+            tint = {k: np.clip(np.array(g["gain"]) * (vary.uniform(0.68, 1.0) * np.array([vary.uniform(0.85, 1.06), 1.0, vary.uniform(0.9, 1.45)]) if name == "trees" and varied else 1.0), 0.05, 4.0)
                     for k in sorted(members)}
             fit["object_gains"] = dict(fit.get("object_gains") or {}, **{k: [round(float(v), 3) for v in t] for k, t in tint.items()})
             self.log_info(f"  colour of {name}: x{g['gain']} on {g['n_px']} px (photograph {g['photo']}, built {g['built']} -> {g['after']})")

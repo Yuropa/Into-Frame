@@ -200,13 +200,25 @@ def top_up(work: Path, seeds: int) -> None:
 
 def model_scene(scene: dict, mesh_for: Callable, photo: Image.Image, cam, eye, out: Path, budget: Budget, place: str = "", max_objects: int = 12,
                 per_object_usd: float = 2.0, far_usd: float = 0.7, builds: int = 8, effort: str = "high", jobs: int = 4, variants_max: int = 4,
-                only=None, rework=None, plan_only: bool = False, hints: Optional[dict] = None, style: str = "", prior=None, log=print, progress=lambda f: None, **rules) -> dict:
+                only=None, rework=None, plan_only: bool = False, hints: Optional[dict] = None, style: str = "", prior=None, log=print, progress=lambda f: None,
+                species: Optional[dict] = None, **rules) -> dict:
     """Runs everything and returns the record; what was kept is in out/native. The scene is not changed.
-    hints ({id: see spec_for}) and style: what a caller knows beyond the geometry (pipeline/scene_continuity)."""
+    hints ({id: see spec_for}) and style: what a caller knows beyond the geometry (pipeline/scene_continuity).
+    species: Species Assets' records by model key: each species is its own object, and the brief is told which it is."""
     out = Path(out)
     prior = Path(prior) if prior else None
     prior_kept = kept_ids(prior) - set(rework or [])
-    cands, left = find(scene, mesh_for, eye, cam, log)
+    cands, left = find(scene, mesh_for, eye, cam, log, species=species, **({"far_screen": rules["far_screen"]} if rules.get("far_screen") else {}))
+    hints = dict(hints or {})
+    for c in cands:                                                 # what Species Assets learnt of it, for the brief and the modeller
+        r = (species or {}).get(c.keys[0].key) or (species or {}).get(c.id) or {}
+        if c.species and not (hints.get(c.id) or {}).get("text"):
+            m = r.get("measured") or {}
+            pal = "; ".join(f"{part} {', '.join('#%02x%02x%02x' % tuple(int(v) for v in col) for col in cols)}" for part, cols in (r.get("palette") or {}).items() if cols)
+            hints[c.id] = {**(hints.get(c.id) or {}), "text": " ".join(x for x in (
+                f"It is {c.species}" + (f", a {r['form']}" if r.get("form") else "") + ".",
+                f"In the photograph: {m['look']}." if m.get("look") else "",
+                f"Colours read from the photograph: {pal}." if pal else "") if x)}
     if only:
         left += [dict(key=k.key, why="not asked for") for c in cands if c.id not in only for k in c.keys]
         cands = [c for c in cands if c.id in only]

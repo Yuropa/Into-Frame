@@ -123,6 +123,8 @@ def test_grade():
     p = dict(built=built, ids=ids, keys=[["mesh", "tree"]])
     got = grade.gains(photo, p, {"trees": (["tree", "unseen"], True, (0.4, 4.0)), "stone": (["tree"], False, (0.4, 4.0))}, {"tree": [1.0, 2.0, 1.0]})
     assert np.allclose(got["trees"]["gain"], [2.0, 3.0, 0.6], atol=0.01) and "stone" not in got
+    photo[:, :25] = 0.5                                                  # most of what is under the trees is grey, not leaves
+    assert "trees" not in grade.gains(photo, p, {"trees": (["tree"], True, (0.4, 4.0))}, {})
 
 
 def test_bend():
@@ -240,6 +242,28 @@ def test_house_fronts_vary():
     bare = lay.dress(left, lay.Sizes(house_variants=6), WATER, np.random.default_rng(3), clear=lambda x, z, r: True)
     assert len(d.surfaces["flagstones"].f) > len(bare.surfaces["flagstones"].f)          # a flight of stairs down to the low quay
 
+
+
+
+def test_model_groups():
+    """With no banks to build, every built model is graded by its base key; shells, cards, terrain and flowers are not."""
+    from pipeline.scene_continuity.scene_continuity import SceneContinuityStage
+    O = lambda name, mesh, unlit=False: NS(name=name, mesh=mesh, unlit=unlit)  # noqa: E731
+    scene = NS(objects=[O("flower", "category_mesh_flower_0"), O("flower", "category_mesh_flower_0_v1"), O("tree", "category_mesh_tree_0"), O("tree", "category_mesh_tree_0_v2"),
+                        O("rock", "category_mesh_rock_1"), O("terrain", "terrain"), O("backdrop", "backdrop"), O("flower", "category_mesh_flower_0_card"),
+                        O("rock", "structure_rock_2"), O("sign", "category_mesh_sign_0", unlit=True)])
+    g = SceneContinuityStage.model_groups(scene)
+    assert set(g) == {"category_mesh_tree_0", "category_mesh_rock_1"}, g      # flowers keep their species' colours
+    assert g["category_mesh_tree_0"][1] is True and g["category_mesh_rock_1"][1] is False
+
+
+
+def test_grade_keeps_hue():
+    from pipeline.scene_continuity.grade import keep_hue
+    g = keep_hue(np.array([0.64, 0.49, 0.56]), 0.6, 1.6)
+    assert abs(g.min() - 0.6) < 1e-9 and g[0] > g[2] > g[1], g         # darker, still red
+    assert np.allclose(keep_hue(np.array([0.9, 1.0, 1.1]), 0.6, 1.6), [0.9, 1.0, 1.1])
+    assert np.allclose(keep_hue(np.array([3.0, 3.0, 0.1]), 0.35, 2.5), [2.5, 2.5, 0.35])   # both sides: a channel each
 
 if __name__ == "__main__":
     for name, f in list(globals().items()):
