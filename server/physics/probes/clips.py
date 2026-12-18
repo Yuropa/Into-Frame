@@ -1,4 +1,4 @@
-"""Clips for probes: image-to-video with a named backend (`ltx2` | `wan22_5b`), one generator
+"""Clips for probes: image-to-video with a named backend (`ltx2` | `wan22_5b` | `cogvideox_5b`), one generator
 kept open across clips, each clip cached by what was asked and by which model made it."""
 from __future__ import annotations
 
@@ -21,6 +21,9 @@ class ClipMaker:
         self.cache_dir, self.temp_dir = Path(cache_dir), Path(temp_dir)
         self.frames, self.fps, self.steps, self.device, self.log = frames, fps, steps, device, log
         self.video_model = video_model or "ltx2"
+        if self.video_model == "cogvideox_5b":       # the model's own length and rate: 49 frames at 8 fps, 50 steps
+            from pipeline.video_generation.cogvideox_client import FPS, FRAMES
+            self.frames, self.fps, self.steps = FRAMES, FPS, max(int(steps), 50)
         self._gen = None
         self.seconds = 0.0
         self.made = 0

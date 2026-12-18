@@ -3075,7 +3075,7 @@ stages:
     use_api: true
     model: anthropic:claude-sonnet-5-5
     probes: false
-    video_model: ltx2        # the probes' clips: ltx2 | wan22_5b
+    video_model: ltx2        # the probes' clips: ltx2 | wan22_5b | cogvideox_5b
     max_objects: 3           # objects probed: the agent's questions first, then the most numerous
     num_frames: 97           # 8k+1; 97 = 4 s at 24 fps
     # every probed object also gets its kind's probes (physics/probes/library.py DEFAULT_BY_KIND):

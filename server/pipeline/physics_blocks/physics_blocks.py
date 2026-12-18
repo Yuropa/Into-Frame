@@ -48,7 +48,7 @@ class PhysicsBlocksConfiguration(PipelineStageConfiguration):
         self.probe_names = list(probe_names) if probe_names else None
         self.num_frames = int(num_frames)            # 8k+1; 97 = 4 s at 24 fps
         self.num_inference_steps = int(num_inference_steps)
-        self.video_model = video_model or "ltx2"     # the probes' clips: ltx2 | wan22_5b
+        self.video_model = video_model or "ltx2"     # the probes' clips: ltx2 | wan22_5b | cogvideox_5b
         self.time_scale = float(time_scale) if time_scale else None   # clip seconds per real second, only if a calibration found one
         self.seeds = [int(x) for x in seeds] if seeds else None      # None: each probe's own count (a combined probe asks several)
         self.max_usd = float(max_usd) if max_usd is not None else None   # the reviews' spend cap
