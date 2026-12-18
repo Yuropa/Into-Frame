@@ -17,7 +17,8 @@ public class BundleTestOverlay : MonoBehaviour
     public DesktopFlyController rig;
 
     public string publishedBase = "https://yuropa.github.io/Into-Frame/viewer/scenes/";
-    public string[] slugs = { "paris", "impressionist-paris", "irises", "mount-rainier", "san-francisco", "shark-fin", "iceland" };
+    // For now only these three; the other bundles stay on disk (impressionist-paris, irises, san-francisco, iceland).
+    public string[] slugs = { "paris", "shark-fin", "mount-rainier" };
 
     bool _picker, _help, _onUi;
     bool _useRepoCopy;
