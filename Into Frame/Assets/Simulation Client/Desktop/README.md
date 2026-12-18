@@ -33,7 +33,8 @@ Uncompiled when written (no Unity on the machine it was written on).
 | help | F1 | Select |
 
 The controls are drawn in the website's style (`SiteGui.cs`), each with its key beside it; the key
-lights while it is pressed. The bar at the top has **Scenes**, **Original** (the photograph the scene
+lights while it is pressed. The bar at the top has **Scenes**, **Reset boats** (B; shown when the water
+moves boats: each goes back to its moorings or the start of its course), **Original** (the photograph the scene
 was made from, laid over it from where it was taken, with a slider to fade it), **Sound** with its
 volume, and **Help**. The wind's card is at the bottom left: drag the dial's arrow to where the wind
 should blow (up is the way you face), the slider for its speed, then **Gust** and **Calm**.

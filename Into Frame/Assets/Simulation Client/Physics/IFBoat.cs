@@ -42,6 +42,15 @@ public class IFBoat
         Begin();
     }
 
+    /// <summary>Back where the scene put it: at its moorings, or at the start of its course,
+    /// still, level and on an even keel.</summary>
+    public void Reset()
+    {
+        _acc = 0f;
+        _b.y = _b.vy = _b.pitch = _b.roll = _b.wp = _b.wr = _b.heel = 0f;
+        Begin();
+    }
+
     void Begin()
     {
         _s = 0f; _rudder = 0f; _thrust = 0f; _wait = 0f; _b.r = 0f;

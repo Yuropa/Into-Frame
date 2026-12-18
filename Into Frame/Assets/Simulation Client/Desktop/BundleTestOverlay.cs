@@ -124,6 +124,7 @@ public class BundleTestOverlay : MonoBehaviour
             if (kb.f1Key.wasPressedThisFrame) _help = !_help;
             if (kb.mKey.wasPressedThisFrame && !_picker) IFSound.Muted = !IFSound.Muted;
             if (kb.pKey.wasPressedThisFrame && !_picker && _cover < 1f) _photo.Show(!_photo.Shown);
+            if (kb.bKey.wasPressedThisFrame && !_picker && Boats > 0) loader.Physics.ResetBoats();
         }
         if (pad != null)
         {
@@ -202,6 +203,11 @@ public class BundleTestOverlay : MonoBehaviour
         var under = new Rect(r.x, BarH + 8f, 190f, 38f);
         r = Right(ref x, SiteGui.ButtonWidth("Scenes", "Tab"), y, h);
         if (SiteGui.Button(r, "Scenes", "Tab", Key.Tab, _picker)) SetPicker(!_picker);
+        if (Boats > 0)
+        {
+            r = Right(ref x, SiteGui.ButtonWidth("Reset boats", "B"), y, h);
+            if (SiteGui.Button(r, "Reset boats", "B", Key.B)) loader.Physics.ResetBoats();
+        }
 
         if (!_photo.Shown || _picker || _help) return;
         SiteGui.Card(under);
@@ -356,11 +362,14 @@ public class BundleTestOverlay : MonoBehaviour
         new[] { "Click", "push, or poke the water", "right trigger" },
         new[] { "Right hold", "pick up a loose thing", "left trigger" },
         new[] { "T", "throw a rock; with Shift, harder", "Y" },
+        new[] { "B", "boats back where they started", "" },
         new[] { "Wind" },
         new[] { "[ ]", "slower, faster", "D-pad down, up" },
         new[] { ", .", "turn it", "D-pad left, right" },
         new[] { "G H", "a gust; calm", "shoulders" },
     };
+
+    int Boats => loader != null && loader.Physics != null ? loader.Physics.BoatCount : 0;
 
     void DrawHelp()
     {
