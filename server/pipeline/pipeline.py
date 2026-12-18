@@ -79,6 +79,7 @@ from pipeline.material_maps.material_maps import MaterialMapsStage
 from pipeline.motion_classification.scene_animation import SceneAnimationStage
 from pipeline.object_modelling.object_modelling import ObjectModellingStage
 from pipeline.scene_continuity.scene_continuity import SceneContinuityStage
+from pipeline.scene_review.scene_review import SceneReviewStage
 from pipeline.scene_graph.scene_graph_stage import SceneGraphStage
 from pipeline.scene_graph.graph_build import GraphBuildStage
 from pipeline.dynamics.dynamics_fit import DynamicsFitStage
@@ -420,6 +421,7 @@ STAGE_REGISTRY: dict[str, type[PipelineStage]] = {
     "SceneAnimationStage": SceneAnimationStage,
     "ObjectModellingStage": ObjectModellingStage,
     "SceneContinuityStage": SceneContinuityStage,
+    "SceneReviewStage": SceneReviewStage,
     "SceneGraphStage": SceneGraphStage,
     "GraphBuildStage": GraphBuildStage,
     "DynamicsFitStage": DynamicsFitStage,

@@ -452,7 +452,7 @@ def vec(v, default=(0.0, 0.0, 0.0)):
 
 def kind_key(mesh_key: str) -> str:
     """One kind of plant across its variants and LODs (as pipeline.scene_motion.scene_motion.kind_key)."""
-    return re.sub(r"(_v\d+|_card)+$", "", str(mesh_key or ""))
+    return re.sub(r"(_v\d+|_card|_far)+$", "", str(mesh_key or ""))
 
 
 def quad() -> trimesh.Trimesh:
@@ -3069,6 +3069,7 @@ def main() -> int:
     ap.add_argument("--wireframe", action="store_true",
                     help="also write each frame with the triangle edges over it (<view>_wire.png; --orbit: wire_NNNN.png and orbit_wire.mp4)")
     ap.add_argument("--sun-az-el", default=None, help="debug: aim the sun at 'az,el' degrees instead of the scene's direction")
+    ap.add_argument("--ids", action="store_true", help="also write <view>_object_ids.npy/.json: which placed model each pixel shows")
     ap.add_argument("--save-depth", action="store_true", help="also write <view>_depth.npy (metres, 0 where only sky)")
     ap.add_argument("--pano-uv", choices=["baked", "analytic"], default="baked",
                     help="terrain panorama layer through the mesh's baked TEXCOORD_1 (what Unity samples) or the analytic projection")
@@ -3283,6 +3284,25 @@ def main() -> int:
             depth = renderer.render(ps, flags=pyrender.RenderFlags.DEPTH_ONLY)
         img = PILImage.fromarray(colour, "RGB")
         img.save(out / f"{fname}.png")
+        if args.ids:
+            # Which placed model each pixel shows, in every view (pipeline/scene_review points at them).
+            try:
+                keys = sorted({kk for kk in builder.key_nodes.values()})
+                index = {kk: i + 1 for i, kk in enumerate(keys)}
+                colours = {node: (0, 0, 0) for node in ps.mesh_nodes}
+                for node, kk in builder.key_nodes.items():
+                    if node in colours:
+                        colours[node] = (index[kk] & 255, (index[kk] >> 8) & 255, 255)
+                seg, _ = renderer.render(ps, flags=pyrender.RenderFlags.SEG, seg_node_map=colours)
+                seg = np.asarray(seg)[..., :3].astype(np.int64)
+                ids = np.where(seg[..., 2] == 255, seg[..., 0] + (seg[..., 1] << 8), 0)
+                ids[ids > len(keys)] = 0
+                np.save(out / f"{fname}_object_ids.npy", ids.astype(np.uint16))
+                (out / f"{fname}_object_ids.json").write_text(json.dumps([list(kk) for kk in keys]))
+                (out / f"{fname}_camera.json").write_text(json.dumps({"rotation": Rv.tolist(), "position": [float(v) for v in pos], "fx": float(fx), "fy": float(fy),
+                                                                      "cx": float(cx), "cy": float(cy), "width": int(colour.shape[1]), "height": int(colour.shape[0])}))
+            except Exception as exc:  # noqa: BLE001
+                log(f"{fname}: no object-id pass ({type(exc).__name__}: {exc})")
         if args.wireframe:
             seg, wire_depth = render_wire(renderer, ps, builder.wire_nodes)
             wname = f"wire_{vi:04d}" if view.startswith("orbit:") else f"{fname}_wire"

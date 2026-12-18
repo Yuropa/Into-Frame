@@ -56,7 +56,7 @@ def _v(d, one=False):
 
 
 def base_key(key: str) -> str:
-    return re.sub(r"(_v\d+|_hue\d+)+$", "", key)
+    return re.sub(r"(_v\d+|_hue\d+|_far)+$", "", key)
 
 
 def class_of(key: str, name: str = "", agent: Optional[dict] = None) -> str:
@@ -359,14 +359,15 @@ def _group(cands: list[Candidate]) -> list[Candidate]:
 
 
 def choose(cands: list[Candidate], budget_usd: float, max_objects: int = 12, close_px: float = 350.0, min_px: float = 12.0,
-           scene_triangles: int = 400000, max_triangles: int = 18000, near_model: str = OPUS, far_model: str = SONNET) -> tuple[list[Candidate], list[dict]]:
-    """The ones to model, best first, with `model` and `triangles` set; and the rest with the reason."""
+           scene_triangles: int = 400000, max_triangles: int = 18000, near_model: str = OPUS, far_model: str = SONNET, ready=()) -> tuple[list[Candidate], list[dict]]:
+    """The ones to model, best first, with `model` and `triangles` set; and the rest with the reason. `ready`: ids
+    already modelled (this run's work, or an earlier run's to take): they cost nothing."""
     take, rest, money = [], [], float(budget_usd)
     for c in cands:
         fine = c.plant or c.kind == "run"             # leaves and openwork: the pilot's far model was not good enough
         c.model = near_model if c.px >= (60 if fine else close_px) else far_model
         c.triangles = int(round(np.clip(min(35 * c.px, scene_triangles / c.copies), 300, max_triangles), -2))
-        cost = COST.get(c.model, 1.0)
+        cost = 0.0 if c.id in ready else COST.get(c.model, 1.0)
         why = (f"only {c.px:.0f} px at its nearest" if c.px < min_px else f"a sheet is enough at {c.px:.0f} px" if c.kind == "run" and c.px < 60 else f"past the {max_objects} most visible" if len(take) >= max_objects
                else f"past the budget (about ${cost:.2f}, ${money:.2f} left)" if cost > money else "")
         if why:

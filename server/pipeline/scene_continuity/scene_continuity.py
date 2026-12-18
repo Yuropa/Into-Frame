@@ -43,14 +43,33 @@ class SceneContinuityConfiguration(PipelineStageConfiguration):
     def __init__(self, name: str, device, torch_dtype: Any, log: Logger, keys=None, seed: int = 0, reach_m: float = 250.0, max_usd: float = 10.0,
                  model_parts: bool = True, only: Any = None, rework: Any = None, max_new_boats: int = 3, per_object_usd: float = 2.0,
                  max_builds: int = 7, jobs: int = 3, scene_triangles: int = 250000, shadow_radius_m: float = 150.0, ledger: str = "",
-                 grade: bool = True):
+                 grade: bool = True, parts_from: str = "", variants: int = 6, far_screen: float = 0.1, far_ratio: float = 0.25):
         super().__init__(name, device, torch_dtype, log, keys, seed=seed)
         self.reach_m, self.max_usd, self.ledger = float(reach_m), float(max_usd), str(ledger or "")
         self.model_parts = bool(model_parts)                # False: plain placeholders stand where modules go (no money beyond the reading)
         self.only = [only] if isinstance(only, str) else only
         self.rework = [rework] if isinstance(rework, str) else rework
         self.max_new_boats, self.shadow_radius_m, self.grade = int(max_new_boats), float(shadow_radius_m), bool(grade)
-        self.options = dict(per_object_usd=float(per_object_usd), builds=int(max_builds), jobs=int(jobs), scene_triangles=int(scene_triangles))
+        self.options = dict(per_object_usd=float(per_object_usd), builds=int(max_builds), jobs=int(jobs), scene_triangles=int(scene_triangles), variants_max=int(variants))
+        self.far_screen, self.far_ratio = float(far_screen), float(far_ratio)     # lod.py: copies smaller than this share of the view draw a far version
+        self.parts_from = str(parts_from or "")            # an earlier run (its folder, or its Scene Continuity folder): the parts it made are used again
+
+
+def prior_models(where: str):
+    """The models folder of an earlier run of this stage, given the run, the stage's folder or the folder itself."""
+    if not where:
+        return None
+    p = Path(where).expanduser()
+    for q in (p / "Scene Continuity" / "models", p / "models", p):
+        if (q / "record.json").is_file():
+            return q
+    return None
+
+
+def boat_key(what: str) -> str:
+    """A new moored boat's model key, from what it is: the same boat read again keeps its key."""
+    import hashlib
+    return "module_boat_" + hashlib.sha1(" ".join(str(what).lower().split()).encode()).hexdigest()[:8]
 
 
 def box_mesh(lo, hi, material, tile: float = 3.0, front: tuple | None = None):
@@ -181,7 +200,7 @@ class SceneContinuityStage(PipelineStage):
         place = str((((plan.get("plan") or plan).get("place")) or {}).get("name") or "")
         budget = Budget(Path(cfg.ledger) if cfg.ledger else self.output / "spend.jsonl", cfg.max_usd)
         reading = anc.read(photo, place, budget, self.output / "anchor.json", log=self.log_info)
-        sz = lay.Sizes(reach=cfg.reach_m)
+        sz = lay.Sizes(reach=cfg.reach_m, house_variants=max(1, int(cfg.options["variants_max"])))
         banks = self._banks(context, scene, reading, sz)
         if banks is None:
             rec["why"] = "the photographed banks could not be joined to the built ones"
@@ -200,8 +219,8 @@ class SceneContinuityStage(PipelineStage):
             cam, eye = ObjectModellingStage._camera(context, scene)
             style = json.dumps(reading.get("style") or {}, ensure_ascii=False)
             ids = [i for i in hints if cfg.only is None or i in cfg.only]
-            m = model_scene(scene.encode(), context.mesh, photo, cam, eye, self.output / "models", budget, place, max_objects=20, only=ids, rework=cfg.rework,
-                            hints=hints, style=style, log=self.log_info, progress=lambda f: progress(0.2 + 0.75 * f), **cfg.options)
+            m = model_scene(scene.encode(), context.mesh, photo, cam, eye, self.output / "models", budget, place, max_objects=24, only=ids, rework=cfg.rework,
+                            hints=hints, style=style, prior=prior_models(cfg.parts_from), log=self.log_info, progress=lambda f: progress(0.2 + 0.75 * f), **cfg.options)
             apply(context, scene, m, self.output / "models")
             rec["models"] = [{k: o.get(k) for k in ("id", "keys", "copies", "model", "triangles", "made_triangles", "usd", "kept", "why")} for o in m["objects"]]
         if scene.lighting is not None and scene.lighting.fit is not None:
@@ -211,6 +230,13 @@ class SceneContinuityStage(PipelineStage):
                     self._grade(context, scene, photo, rec)
                 except Exception as e:  # noqa: BLE001
                     self.log_warning(f"Scene Continuity: the colours stay as they are ({type(e).__name__}: {e})")
+        if cfg.far_screen > 0:
+            try:
+                from pipeline.object_modelling import lod
+                rec["far"] = lod.for_scene(context, scene, self.output / "models", [self.output / "models", self.output.parent / "Object Modelling"],
+                                           cfg.far_screen, cfg.far_ratio, log=self.log_info)
+            except Exception as e:  # noqa: BLE001
+                self.log_warning(f"Scene Continuity: no far versions ({type(e).__name__}: {e})")
         context.add_scene(ContextKey.SCENE, scene)
         rec["usd"] = round(budget.spent(), 4)
 
@@ -289,7 +315,7 @@ class SceneContinuityStage(PipelineStage):
             scene.add_object(o)
             return o
         # the banks
-        sheets, counts = {}, {"modules": 0, "trees": 0, "props": 0}
+        sheets, counts, moorings = {}, {"modules": 0, "trees": 0, "props": 0}, []
         keys = _tree_keys(context, scene) or sorted({o.mesh for o in keep if re.match(r"category_mesh_tree", o.mesh or "")})
         keys = [k for k in keys if "photo" not in k]
         plain = context.mesh_of("urban_lamp", "Urban Riverbank")
@@ -306,6 +332,13 @@ class SceneContinuityStage(PipelineStage):
                 sy = h / e[1]
                 sw = float(np.clip(w / (0.5 * (e[0] + e[2])), 0.75 * sy, 1.45 * sy))
                 add(k, x, y, z, float(rng.uniform(0, 360)), (sw, sy, sw))
+            for x, y, z, h, w in d.shrubs:                          # a crown alone: the stem is under the paving
+                k = keys[int(rng.integers(len(keys)))]
+                e = ext[k]
+                sy = h / (0.7 * e[1])
+                sw = w / (0.5 * (e[0] + e[2]))
+                add(k, x, y - 0.3 * e[1] * sy, z, float(rng.uniform(0, 360)), (sw, sy, sw))
+            moorings += [(b, m) for m in d.moorings]
             for kind, x, y, z, h, sc in d.props:
                 # A modelled lamp has some 10,000 triangles: past 45 m the dressing's own plain one does.
                 far = kind == "lamp" and plain is not None and math.hypot(x, z) > 45.0
@@ -332,17 +365,84 @@ class SceneContinuityStage(PipelineStage):
         hints = self._hints(sz, left, water_y)
         # boats and trees as photographed
         boats = [m for b in reading["boats"] if (m := lay.moored(b, rays, water_y, cfg.reach_m)) is not None and not m.update(box=b["box"])]
-        briefs = self.output.parent / "Object Modelling" / "briefs.json"
-        told = json.loads(briefs.read_text()) if briefs.is_file() else {}
-        have = {k: v["what"] for k, v in told.items() if re.match(r"category_mesh_(boat|ship|barge)", k) and context.mesh(k) is not None}
-        models = anc.assign(boats, have, cfg.max_new_boats, budget, self.output / "boats.json", log=self.log_info)
+        have = self._boat_library(context)
+        models = anc.assign(boats, have, cfg.max_new_boats, budget, self.output / "boats.json", photo=photo, log=self.log_info)
+        models = self._neighbours(context, models)
+        rec["boat_models"] = models
         for i, (b, model) in enumerate(zip(boats, models)):
             hints.update(self._boat(context, add, b, model, boats, left, right, water_y, bobs, rng, i))
+        # More boats lie moored along the built banks, of the models there are (not new ones), neighbours unlike.
+        pool = [m for m in dict.fromkeys(models) if not m.startswith("new_")] or list(have)
+        extra = []
+        for j, (bank, (x, z, head, at)) in enumerate(moorings):
+            if not pool:
+                break
+            key = pool[j % len(pool)]
+            e = np.asarray(context.mesh(key).mesh.extents, float)
+            L = float(np.clip(max(e[0], e[2]), 12.0, 38.0))
+            h = math.radians(head)
+            extra.append(dict(x=x, z=z, length=L, height=float(e[1]), dir=[math.sin(h), math.cos(h)], what="", near_m=float(math.hypot(x, z)), box=None))
+            self._boat(context, add, extra[-1], self._neighbours(context, [key, key])[1] if j % 2 else key, extra, left, right, water_y, bobs, rng, len(boats) + j)
+        rec["moored_along"] = len(extra)
         for i, t in enumerate(reading["trees"]):
             hints.update(self._tree(context, scene, add, t, i, left, right, rays))
         rec["banks"] = dict(counts, boats=len(boats), trees_apart=len(reading["trees"]), length_m={b.side: round(float(b.s[-1])) for b in (left, right)},
                             photographed_m={b.side: int(b.photo.sum()) for b in (left, right)})
         return hints
+
+    def _boat_library(self, context) -> dict:
+        """The boat models there are to choose from: the scene's own (Object Modelling) and those an earlier run of this
+        stage made (`parts_from`), each {"what", "image"}. An earlier run's boats are carried into this one."""
+        out = {}
+        om = self.output.parent / "Object Modelling"
+        told = json.loads((om / "briefs.json").read_text()) if (om / "briefs.json").is_file() else {}
+        for k, v in told.items():
+            if re.match(r"category_mesh_(boat|ship|barge)", k) and context.mesh(k) is not None:
+                out[k] = {"what": v["what"], "image": str(om / "work" / k / "after.png"),
+                          "variants": 1 + sum(context.mesh(f"{k}{s}{j}") is not None for s in ("_hue", "_v") for j in range(6))}
+        prior = prior_models(self.config.parts_from)
+        if prior is None:
+            return out
+        import shutil
+        from pipeline.object_modelling import glb
+        from scene.mesh import Mesh
+        rows = json.loads((prior / "record.json").read_text()).get("objects") or []
+        mine = self.output / "models"
+        for r in rows:
+            if not (r.get("kept") and str(r["id"]).startswith("module_boat_")):
+                continue
+            what = re.search(r"A moored boat of the photograph: (.*?)\. The picture's depth", str((r.get("spec") or {}).get("facts") or ""))
+            for key in r.get("keys") or [r["id"]]:
+                src = prior / "native" / f"{key}.glb"
+                if not src.is_file() or (key != r["id"] and key in out):
+                    continue
+                for sub in ("native", "collision"):
+                    if (prior / sub / f"{key}.glb").is_file():
+                        (mine / sub).mkdir(parents=True, exist_ok=True)
+                        shutil.copy(prior / sub / f"{key}.glb", mine / sub / f"{key}.glb")
+                m = glb.single(mine / "native" / f"{key}.glb")
+                context.add_mesh(key, m)
+                col = mine / "collision" / f"{key}.glb"
+                context.add_mesh(f"{key}_physics", glb.single(col, 64) if col.is_file() else Mesh(m.mesh.convex_hull))
+                if key == r["id"]:
+                    out[key] = {"what": what.group(1) if what else "a moored boat", "image": str(prior / "work" / r["id"] / "after.png")}
+        return out
+
+    @staticmethod
+    def _neighbours(context, models: list) -> list:
+        """Two neighbours that share a model take two of its variants: the scene's colour variants of it (<key>_hue<n>,
+        <key>_v<n>), or for a new one the further seeds of its program (new_<i>_v<n>)."""
+        out, n = [], {}
+        for i, m in enumerate(models):
+            if i and models[i - 1] == m:
+                n[m] = n.get(m, 0) + 1
+                if m.startswith("new_"):
+                    m = f"{m}_v{n[m]}"
+                else:
+                    alt = [k for k in (f"{m}_hue{j}" for j in range(4)) if context.mesh(k) is not None] + [k for k in (f"{m}_v{j}" for j in range(1, 4)) if context.mesh(k) is not None]
+                    m = alt[(n[m] - 1) % len(alt)] if alt else m
+            out.append(m)
+        return out
 
     @staticmethod
     def _leafy(photo, rays, b):
@@ -374,8 +474,9 @@ class SceneContinuityStage(PipelineStage):
         rec["grade"] = got
         for name, g in got.items():
             members = groups[name][0]
-            vary = np.random.default_rng(self.config.seed + 5)           # one tree model is a little darker, another yellower
-            tint = {k: np.clip(np.array(g["gain"]) * (vary.uniform(0.72, 1.2) * np.array([vary.uniform(0.86, 1.08), 1.0, vary.uniform(0.85, 1.3)]) if name == "trees" else 1.0), 0.05, 4.0)
+            # One tree model is a little darker, another more olive or bluer; none brighter than the photograph's leaves.
+            vary = np.random.default_rng(self.config.seed + 5)
+            tint = {k: np.clip(np.array(g["gain"]) * (vary.uniform(0.68, 1.0) * np.array([vary.uniform(0.85, 1.06), 1.0, vary.uniform(0.9, 1.45)]) if name == "trees" else 1.0), 0.05, 4.0)
                     for k in sorted(members)}
             fit["object_gains"] = dict(fit.get("object_gains") or {}, **{k: [round(float(v), 3) for v in t] for k, t in tint.items()})
             self.log_info(f"  colour of {name}: x{g['gain']} on {g['n_px']} px (photograph {g['photo']}, built {g['built']} -> {g['after']})")
@@ -399,7 +500,7 @@ class SceneContinuityStage(PipelineStage):
         h_q = float(np.median(b.low)) + 0.12 - (water_y - 0.6)
         parts = {lay.QUAY: ((-sz.quay_len / 2, 0, -(sz.quay_t - 0.1)), (sz.quay_len / 2, h_q, 0.1), stone, None),
                  lay.WALL: ((-sz.wall_len / 2, 0, -(sz.wall_t - 0.2)), (sz.wall_len / 2, lay.wall_height(b, sz), 0.2), stone, None)}
-        for v in ("", "_v1", "_v2"):
+        for v in [""] + [f"_v{i}" for i in range(1, sz.house_variants)]:
             parts[lay.HOUSE + v] = ((-sz.house_len / 2, 0, -sz.house_depth), (sz.house_len / 2, sz.house_h, 0.7), face, (1.0, 1.0))
         for key, (lo, hi, m, front) in parts.items():
             box = box_mesh(lo, hi, m.mesh.visual.material, 1.0 / max(uv_per_metre(m.mesh), 1e-3), front)
@@ -460,8 +561,8 @@ class SceneContinuityStage(PipelineStage):
         bank = min((left, right), key=lambda k: float(np.min(np.linalg.norm(k.P - mid, axis=1))))
         n = bank.N[int(np.argmin(np.linalg.norm(bank.P - mid, axis=1)))]
         new = model.startswith("new_")
-        key = f"module_boat_{model[4:]}" if new else model
-        src = boats[int(model[4:])] if new else None
+        src = boats[int(model[4:].split("_v")[0])] if new else None
+        key = boat_key(src["what"]) + ("_v" + model.split("_v")[1] if "_v" in model[4:] else "") if new else model
         if new and context.mesh(key) is None:
             L, B, H = src["length"], src["length"] / 5.5, src["height"]
             m = (context.mesh("urban_quaywall") or context.mesh("urban_ashlar")).mesh.visual.material
@@ -480,7 +581,7 @@ class SceneContinuityStage(PipelineStage):
         head += 180.0 if rng.random() < 0.5 and not new else 0.0
         lo = float(context.mesh(key).mesh.bounds[0][1])
         add(key, p[0], water_y - (0.0 if new else lo * k + 0.1 * e[1] * k), p[1], head, (k, k, k), physics_mesh=f"{key}_physics", motion=motion, agent={"who": RECORD, "class": "boat"})
-        if not new or src is not b:
+        if not new or src is not b or key != boat_key(b["what"]):
             return {}
         return {key: {"fixed_size": True, "photo_box": b["box"],
                       "text": f"A moored boat of the photograph: {b['what']}. The picture's depth is foreshortened, so it is built at about {b['length'] / 32:.2f} of a real one's size (a river barge "

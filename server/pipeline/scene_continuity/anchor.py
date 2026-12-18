@@ -133,24 +133,46 @@ ASSIGN = {"type": "object", "required": ["boats"], "properties": {"boats": {"typ
     "type": "object", "required": ["index", "model"], "properties": {"index": {"type": "integer"}, "model": {"type": "string"}}}}}}
 
 
-def assign(boats: list, existing: dict, most_new: int, budget, cache: Path, model: str = "claude-sonnet-5-5", log=print) -> list:
-    """Which model each moored boat takes: the id of one the scene already has (`existing`: id -> what it is),
-    or "new_<i>", i the index of the boat it is modelled after. One short call; kept in `cache`."""
+def assign(boats: list, existing: dict, most_new: int, budget, cache: Path, photo=None, model: str = MODEL, log=print) -> list:
+    """Which model each moored boat takes: the id of one the scene already has (`existing`: id -> {"what", "image"
+    (a render of it, or None)}), or "new_<i>", i the index of the boat it is modelled after. The agent sees each boat
+    cut from the photograph and each model rendered; one call, kept in `cache`."""
     if not boats:
         return []
     cache = Path(cache)
     if cache.is_file() and len(old := json.loads(cache.read_text())) == len(boats):
         return old
     import anthropic
+    from PIL import Image
+    from pipeline.object_modelling.modeller import _jpeg
     from pipeline.scene_plan.client import resolve_anthropic_key
-    text = ("Boats moored in a photograph, nearest first in each row of the list:\n" + "\n".join(f"{i}: {b['what']}; {b['length']:.0f} m long as placed, {b['near_m']:.0f} m from the camera" for i, b in enumerate(boats))
-            + "\n\n3D boat models the scene has:\n" + "\n".join(f"{k}: {v}" for k, v in existing.items())
-            + f"\n\nGive every boat a model: one the scene has only where a visitor would take it for this very vessel (the same hull colour, the same height over the water, the same deckhouses), else a new one, "
-              f"written new_<i> where i is the index of the boat it is to be modelled on; boats alike share a new one. A row of copies of one model is what must not be seen. At most {most_new} new ones: use them for the "
-              "nearest and for the type most of the others are. Call the tool.")
+    existing = {k: (v if isinstance(v, dict) else {"what": str(v)}) for k, v in existing.items()}
+    con = [{"type": "text", "text": "Boats moored in a photograph, numbered in the order they lie along the banks (neighbours have neighbouring numbers on one bank):"}]
+    for i, b in enumerate(boats):
+        x0, y0, x1, y1 = b["box"]
+        line = f"{i}: {b['what']}; {100 * (x1 - x0):.0f} % of the picture wide; {b['length']:.0f} m long as placed, {b['near_m']:.0f} m from the camera"
+        con.append({"type": "text", "text": line})
+        if photo is not None:
+            W, H = photo.size
+            m = 0.1 * (x1 - x0)
+            c = photo.crop((int(max(x0 - m, 0) * W), int(max(y0 - 2 * m, 0) * H), int(min(x1 + m, 1) * W), int(min(y1 + 2 * m, 1) * H)))
+            if min(c.size) >= 8:
+                con.append(_jpeg(c, 700))
+    con.append({"type": "text", "text": "3D boat models the scene has, each rendered from three sides:"})
+    for k, v in existing.items():
+        n = int(v.get("variants") or 1)
+        con.append({"type": "text", "text": f"{k}: {v['what']} ({f'{n} colour variants' if n > 1 else 'one only, no variants'})"})
+        if v.get("image") and Path(v["image"]).is_file():
+            con.append(_jpeg(Image.open(v["image"]), 1000))
+    con.append({"type": "text", "text": (
+        "Give every boat a model. Take one the scene has where it is the same kind of vessel (a tour boat for a tour boat, a houseboat for a houseboat, a barge for a barge) and "
+        "near enough in build and colour that nobody would notice at that size; else a new one, written new_<i>, where i is the boat it is modelled on, and boats alike share it. "
+        f"A new model costs about a dollar: at most {most_new}, and only for a kind of vessel no model the scene has is; among those, for the boats that fill most of the picture "
+        "and for the type most of the others are. Neighbours on one bank may share a model that has colour variants (the stage gives them different ones), "
+        "or a new one (its program gives each copy other paint); one with no variants never stands twice side by side, or the row of copies shows. Call the tool.")})
     client = anthropic.Anthropic(api_key=resolve_anthropic_key(), timeout=300, max_retries=1)
-    rid = budget.reserve("anchor:boats", 0.05)
-    m = client.messages.create(model=model, max_tokens=2500, messages=[{"role": "user", "content": text}],
+    rid = budget.reserve("anchor:boats", 0.3)
+    m = client.messages.create(model=model, max_tokens=3000, messages=[{"role": "user", "content": con}],
                                tools=[{"name": "assign", "description": "Record the models.", "input_schema": ASSIGN}])
     budget.settle(rid, "anchor:boats", model, m.usage)
     got = next((b.input for b in m.content if b.type == "tool_use"), None) or {}

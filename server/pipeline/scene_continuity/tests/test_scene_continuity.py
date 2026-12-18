@@ -5,6 +5,7 @@ import tempfile
 from logging import getLogger
 from pathlib import Path
 from types import SimpleNamespace
+from types import SimpleNamespace as NS
 
 import numpy as np
 
@@ -192,6 +193,52 @@ def test_other_scenes_stay():
             st.run(ctx)
             assert not (Path(d) / "spend.jsonl").exists()
         assert list(wrote) == [RECORD] and not wrote[RECORD]["built"] and "river" in wrote[RECORD]["why"] and scene.objects == ["a", "b"]
+
+
+def test_earlier_parts_and_models():
+    """An earlier run's kept part is taken as it is; a remake that loses gives the earlier model back; neighbours vary."""
+    import json
+    from pipeline.object_modelling import build
+    from pipeline.scene_continuity.scene_continuity import SceneContinuityStage, boat_key
+    with tempfile.TemporaryDirectory() as d:
+        prior, mine = Path(d) / "prior", Path(d) / "mine"
+        w = prior / "work" / "module_wall"
+        w.mkdir(parents=True)
+        for f in ("model.glb", "object.json", "model.py", "verdict.json"):
+            (w / f).write_text("{}")
+        (prior / "record.json").write_text(json.dumps({"objects": [{"id": "module_wall", "kept": True}, {"id": "module_lost", "kept": False}]}))
+        assert build.kept_ids(prior) == {"module_wall"}
+        build.adopt(w, mine / "work" / "module_wall", "stamp1")
+        assert (mine / "work" / "module_wall" / "spec.sha1").read_text() == "stamp1"
+        assert json.loads((mine / "work" / "module_wall" / "verdict.json").read_text())["spec"] == "stamp1"
+        k = mine / "work" / "module_wall"
+        (k / "model.glb").write_text("kept")
+        (k / "verdict.json").write_text(json.dumps({"realism": {"new": 6.0, "old": 3.0}, "likeness": None}))
+        build.keep_earlier(k)
+        (k / "model.glb").write_text("remake")
+        row = {"why": "realism 3 against 3"}
+        assert build.restore_earlier(k, row, "stamp2") and (k / "model.glb").read_text() == "kept" and row["kept"] and not (k / "earlier").exists()
+    assert boat_key("A  Red barge") == boat_key("a red barge") != boat_key("a blue barge")
+    ctx = NS(mesh=lambda k: object() if k in ("boat_a_hue0", "boat_a_hue1") else None)
+    assert SceneContinuityStage._neighbours(ctx, ["boat_a", "boat_a", "boat_a", "new_2", "new_2", "boat_b", "boat_b"]) == \
+        ["boat_a", "boat_a_hue0", "boat_a_hue1", "new_2", "new_2_v1", "boat_b", "boat_b"]
+
+
+def test_house_fronts_vary():
+    """No two neighbouring buildings are the same house front, and their roof lines step."""
+    left, _ = banks()
+    d = lay.dress(left, lay.Sizes(house_variants=6), WATER, np.random.default_rng(3))
+    houses = [m for m in d.modules if m[0].startswith(lay.HOUSE)]
+    keys = {m[0] for m in houses}
+    assert len(keys) >= 4
+    runs = []
+    for m in houses:
+        if not runs or runs[-1][0] != m[0]:
+            runs.append([m[0], m[6][1]])
+    assert len(runs) > 3
+    assert d.shrubs and d.moorings                                    # shrubs over the parapet, places to moor along the built bank
+    bare = lay.dress(left, lay.Sizes(house_variants=6), WATER, np.random.default_rng(3), clear=lambda x, z, r: True)
+    assert len(d.surfaces["flagstones"].f) > len(bare.surfaces["flagstones"].f)          # a flight of stairs down to the low quay
 
 
 if __name__ == "__main__":

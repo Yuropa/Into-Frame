@@ -2969,6 +2969,7 @@ stages:
     max_variants: 4          # individuals one program gives, shared out over a kind's model keys
     scene_triangles: 400000  # for all copies of one object together
     plan_only: false         # true: say what would be modelled, spend nothing
+    far_screen: 0.1          # copies smaller than this share of the view's height draw a far version (lod.py)
 
   - name: Scene Continuity
     stage: SceneContinuityStage
@@ -2989,6 +2990,27 @@ stages:
     scene_triangles: 250000  # for all copies of one module together
     shadow_radius_m: 150.0   # the sun's shadow map round the viewer reaches the built banks
     grade: true              # the built parts' colours held to the photograph's, part by part
+    parts_from: ""           # an earlier run of this stage (its folder): the parts it modelled are taken as they are, its boats join the choice
+    variants: 6              # individuals of one modelled module (the seeds of its program); no two neighbouring house fronts alike
+    far_screen: 0.1          # copies smaller than this share of the view's height draw a far version (fewer triangles; object_modelling/lod.py)
+    far_ratio: 0.25          # of the triangles
+
+  - name: Scene Review
+    stage: SceneReviewStage
+    enabled: false
+    # An agent looks at the finished scene as a visitor would and fixes the gross faults it can
+    # (pipeline/scene_review/): the scene is drawn from the photograph's place and round it, the things
+    # each view shows carry numbered labels, and a judge names what floats, is sunk, faces the wrong
+    # way, is far too big or small or broken, each with a remedy (turn round, set down, resize, take
+    # away). The changed views are judged blind against the earlier ones: a round that makes them worse
+    # is undone. What no remedy here can fix is listed in review.json. Any scene. Off by default because
+    # it costs money (about $0.1-0.3 a round); scripts/model-scene-objects.py <run> --review runs it.
+    max_usd: 1.0             # the most this stage may ever spend on a run (spend.jsonl)
+    rounds: 2                # look, fix, look again; it stops sooner when nothing is found or a round is undone
+    views: [photo, "orbit:40", "orbit:-40", "orbit:90", "orbit:-90", "orbit:180"]
+    width: 1100
+    model: claude-opus-5-5
+    max_fixes: 12            # remedies applied in one round
 
   - name: Scene Graph
     stage: SceneGraphStage

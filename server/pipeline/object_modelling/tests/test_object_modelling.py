@@ -85,6 +85,40 @@ def test_loop():
         del os.environ["ANTHROPIC_API_KEY"]
 
 
+
+def test_far_versions():
+    """Copies seen small draw a far version with fewer triangles: solid parts decimated, cut-out cards thinned."""
+    import numpy as np
+    import trimesh
+    from PIL import Image
+    from pipeline.object_modelling import glb, lod
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        trunk = trimesh.creation.cylinder(radius=0.3, height=6.0, sections=64)
+        trunk = trimesh.Trimesh(*trimesh.remesh.subdivide(trunk.vertices, trunk.faces))
+        trunk.apply_translation([0, 0, 3.0])
+        trunk.visual = trimesh.visual.TextureVisuals(uv=np.zeros((len(trunk.vertices), 2)), material=trimesh.visual.material.PBRMaterial(name="bark", baseColorFactor=[90, 70, 50, 255]))
+        rng = np.random.default_rng(0)
+        cards = []
+        for _ in range(300):
+            c = trimesh.creation.box([0.6, 0.01, 0.6])
+            c.apply_translation(rng.uniform([-2, -2, 5], [2, 2, 9]))
+            cards.append(c)
+        leaves = trimesh.util.concatenate(cards)
+        leaves.visual = trimesh.visual.TextureVisuals(uv=rng.uniform(0, 1, (len(leaves.vertices), 2)), material=trimesh.visual.material.PBRMaterial(
+            name="leaf", baseColorTexture=Image.new("RGBA", (64, 64), (60, 120, 40, 255)), alphaMode="MASK", alphaCutoff=0.5))
+        src = d / "native" / "tree.glb"
+        src.parent.mkdir()
+        trimesh.Scene({"trunk": trunk, "leaves": leaves}).export(str(src))
+        objs = [NS(mesh="tree", lods=[], position={"x": 0.0, "y": 0.0, "z": z}, scale={"x": 1.0, "y": 1.0, "z": 1.0}) for z in (10.0, 400.0)]
+        added = {}
+        gains = {"tree": [1.0, 1.2, 0.8]}
+        done = lod.far_versions(objs, lambda k: src if k == "tree" else None, d, [0, 1.6, 0], 40.0, added.__setitem__, gains, min_triangles=100, screen=0.05, ratio=0.3)
+        assert "tree_far" in added and gains["tree_far"] == gains["tree"] and done["tree"]["far_copies"] == 1
+        assert objs[0].lods == [] and objs[1].lods[1]["mesh"] == "tree_far"
+        a, b = glb.Reader(src), glb.Reader(d / "native" / "tree_far.glb")
+        assert b.triangles < 0.6 * a.triangles and abs(b.bounds()[0][1] - a.bounds()[0][1]) < 0.5      # the trunk still reaches the ground
+
 if __name__ == "__main__":
     for k, v in list(globals().items()):
         if k.startswith("test_"):

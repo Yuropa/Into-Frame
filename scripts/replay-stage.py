@@ -107,7 +107,11 @@ def main() -> int:
     # before the target, exactly as in a run.
     if args.after is not None and args.after not in enabled:
         raise SystemExit(f"--after {args.after!r} is not an enabled stage")
-    for name in enabled:
+    # A stage the config has off but that was run on this scene on purpose (by_hand) has its place in the
+    # order too: replaying one before it must not read what it wrote.
+    from pipeline.pipeline_context import BY_HAND_FILE
+    walk = [n for n in names if n in enabled or n == args.stage or (run_dir / n / BY_HAND_FILE).is_file()]
+    for name in walk:
         if name == args.stage and args.after is None:
             break
         context.push_stage(name)

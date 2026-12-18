@@ -6,13 +6,16 @@ Files in `out`:
     collision/<key>.glb     its convex collision shapes, in the same frame
     work/<id>/              the agent's code, builds and renders; before.png and after.png, as judged, and the verdict
     spend.jsonl             the ledger (budget.py)
-What is in work/ is used again by a second run with the same spec, without paying for it.
+What is in work/ is used again by a second run with the same spec, without paying for it. `prior`: the folder of an
+earlier run (its own `out`); a part it modelled and kept is taken from there as it is, without paying for it again.
+A model kept before stands unless a remake beats it in a blind comparison of the two (work/<id>/earlier/).
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import math
+import shutil
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable, Optional
@@ -160,17 +163,55 @@ def stamp_of(hint: Optional[dict], style: str, spec: dict, model: str, builds: i
     return hashlib.sha1(json.dumps(told, sort_keys=True).encode()).hexdigest()
 
 
+ADOPT = ("model.glb", "object.json", "model.py", "collision.glb", "verdict.json", "after.png", "before.png")
+EARLIER = ADOPT + tuple(f"model_s{i}.glb" for i in range(1, 12))
+
+
+def kept_ids(folder) -> set:
+    """The parts an earlier run (its `out`) modelled and kept."""
+    f = Path(folder) / RECORD if folder else None
+    if f is None or not f.is_file():
+        return set()
+    return {o["id"] for o in json.loads(f.read_text()).get("objects") or [] if o.get("kept")}
+
+
+def adopt(src: Path, work: Path, stamp: str) -> None:
+    """An earlier run's finished part taken as this run's own, answering to this run's words."""
+    work.mkdir(parents=True, exist_ok=True)
+    for f in ADOPT + tuple(p.name for p in src.glob("model_s*.glb")):
+        if (src / f).is_file():
+            shutil.copy(src / f, work / f)
+    if (src / "work" / "photo.png").is_file():                      # what variants() needs to build further seeds
+        (work / "work").mkdir(exist_ok=True)
+        shutil.copy(src / "work" / "photo.png", work / "work" / "photo.png")
+    (work / "spec.sha1").write_text(stamp)
+    if (work / "verdict.json").is_file():
+        (work / "verdict.json").write_text(json.dumps(dict(json.loads((work / "verdict.json").read_text()), spec=stamp, adopted_from=src.name), indent=1))
+
+
+def top_up(work: Path, seeds: int) -> None:
+    """The variants a part's program gives, as many as are asked for now (no paid call: its program run again)."""
+    if seeds > 1 and (work / "model.py").is_file() and not all((work / f"model_s{s}.glb").is_file() for s in range(1, seeds)):
+        try:
+            variants(work, seeds)
+        except Exception:  # noqa: BLE001 -- fewer variants; fitted() falls back to the first
+            pass
+
+
 def model_scene(scene: dict, mesh_for: Callable, photo: Image.Image, cam, eye, out: Path, budget: Budget, place: str = "", max_objects: int = 12,
                 per_object_usd: float = 2.0, far_usd: float = 0.7, builds: int = 8, effort: str = "high", jobs: int = 4, variants_max: int = 4,
-                only=None, rework=None, plan_only: bool = False, hints: Optional[dict] = None, style: str = "", log=print, progress=lambda f: None, **rules) -> dict:
+                only=None, rework=None, plan_only: bool = False, hints: Optional[dict] = None, style: str = "", prior=None, log=print, progress=lambda f: None, **rules) -> dict:
     """Runs everything and returns the record; what was kept is in out/native. The scene is not changed.
     hints ({id: see spec_for}) and style: what a caller knows beyond the geometry (pipeline/scene_continuity)."""
     out = Path(out)
+    prior = Path(prior) if prior else None
+    prior_kept = kept_ids(prior) - set(rework or [])
     cands, left = find(scene, mesh_for, eye, cam, log)
     if only:
         left += [dict(key=k.key, why="not asked for") for c in cands if c.id not in only for k in c.keys]
         cands = [c for c in cands if c.id in only]
-    take, rest = choose(cands, 0.9 * (budget.cap - (0 if plan_only else budget.spent())), max_objects, **rules)
+    ready = (prior_kept | {c.id for c in cands if (out / "work" / c.id / "spec.sha1").is_file() and (out / "work" / c.id / "model.glb").is_file()}) - set(rework or [])
+    take, rest = choose(cands, 0.9 * (budget.cap - (0 if plan_only else budget.spent())), max_objects, ready=ready, **rules)
     for c in take:
         c.model = ((hints or {}).get(c.id) or {}).get("model") or c.model
     rec = {"version": 1, "objects": [], "not_chosen": rest, "left_alone": left, "usd": 0.0}
@@ -228,26 +269,38 @@ def model_scene(scene: dict, mesh_for: Callable, photo: Image.Image, cam, eye, o
             row["spec"] = {f: spec[f] for f in ("class", "facts", "size_m", "in_photo", "triangles", "camera")} | {"seeds": spec.get("seeds", 1)}
             stamp = stamp_of((hints or {}).get(c.id), style, spec, c.model, builds, effort)
             mark = work / "spec.sha1"
-            if mark.is_file() and mark.read_text() == stamp and (work / "object.json").is_file() and (work / "model.glb").is_file():
+            done_here = mark.is_file() and mark.read_text() == stamp and (work / "object.json").is_file() and (work / "model.glb").is_file()
+            if not done_here and c.id in prior_kept and (prior / "work" / c.id / "model.glb").is_file() and (prior / "work" / c.id / "object.json").is_file():
+                adopt(prior / "work" / c.id, work, stamp)
+                row["adopted_from"] = str(prior.name)
+                log(f"object modelling: {c.id} taken as an earlier run made it")
+                done_here = True
+            if done_here:
                 got = json.loads((work / "object.json").read_text())
+                top_up(work, int(spec.get("seeds", 1)))
             else:
                 near = c.model.startswith("claude-opus")
-                earlier = (work / "object.json").read_text() if (work / "object.json").is_file() and (work / "model.glb").is_file() else None
+                keep_earlier(work)
                 got = Modeller(c.model, budget, per_object_usd if near else far_usd, builds, min_builds=min(5, builds), effort=effort, log=log).run(spec, work)
-                if not got.get("best_build") and earlier:              # the model of an earlier run is still there
-                    (work / "object.json").write_text(earlier)
                 if got.get("best_build"):
                     if spec.get("seeds", 1) > 1:
                         variants(work, spec["seeds"])
                     mark.write_text(stamp)
             row.update(builds=got.get("builds"), stopped=got.get("stopped"), remaining_faults=got.get("remaining_faults"), made_triangles=got.get("triangles"),
                        made_size_m=got.get("size_m"), mass_kg=got.get("mass_kg"), materials=got.get("materials"))
+            def earlier_leaf():
+                g = np.array((lfit.get("object_gains") or {}).get(k.key) or [common] * 3, float)
+                return round(leaf_scale(work / "old.glb", work / "model.glb", g / common), 3) if c.plant else 1.0
             if not got.get("best_build"):
                 row["why"] = f"no model came out ({got.get('stopped')})"
+                if restore_earlier(work, row, stamp):
+                    row["files"] = fitted(c, spec, work, out, earlier_leaf(), np.asarray(eye, float) * [-1, 1, 1])
                 return
             bad = gate.check(work / "model.glb", spec["size_m"], c.triangles, 0.2 if c.plant else 0.12)
             if bad:
                 row["why"] = "failed its checks: " + "; ".join(bad)
+                if restore_earlier(work, row, stamp):
+                    row["files"] = fitted(c, spec, work, out, earlier_leaf(), np.asarray(eye, float) * [-1, 1, 1])
                 return
             old_gain = np.array((lfit.get("object_gains") or {}).get(k.key) or [common] * 3, float)
             row["leaf_scale"] = round(leaf_scale(work / "old.glb", work / "model.glb", old_gain / common), 3) if c.plant else 1.0
@@ -265,6 +318,22 @@ def model_scene(scene: dict, mesh_for: Callable, photo: Image.Image, cam, eye, o
                 # the present model is a stand-in of another kind: being the right thing counts as much as looking real
                 new, old = (0.5 * (row["verdict"]["realism"][w] + like[w]) for w in ("new", "old"))
                 row["kept"], row["why"] = new >= old + 0.5, f"{row['why']}; with likeness {new:.2f} against {old:.2f}"
+            if (work / "earlier" / "model.glb").is_file() and row.get("verdict", {}).get("spec") == stamp and not row.get("earlier_judged"):
+                if not row["kept"]:
+                    restore_earlier(work, row, stamp)
+                    row["leaf_scale"] = earlier_leaf()
+                else:                                                   # a remake must beat the model it would replace, not the stand-in
+                    old_img = Image.open(work / "earlier" / "after.png") if (work / "earlier" / "after.png").is_file() else None
+                    if old_img is not None:
+                        v = gate.compare(spec, {"new": Image.open(work / "after.png"), "old": old_img}, budget, seed=1)
+                        row["earlier_judged"] = True
+                        win, why = gate.better(v)
+                        row["why"] += f"; against the earlier model: {why}"
+                        if not win:
+                            restore_earlier(work, row, stamp)
+                            row["leaf_scale"] = earlier_leaf()
+                        else:
+                            shutil.rmtree(work / "earlier", ignore_errors=True)
             if row["kept"]:
                 row["files"] = fitted(c, spec, work, out, row["leaf_scale"], np.asarray(eye, float) * [-1, 1, 1])
         except Exception as e:  # noqa: BLE001 -- the old model stands
@@ -281,6 +350,37 @@ def model_scene(scene: dict, mesh_for: Callable, photo: Image.Image, cam, eye, o
                    for c, row in zip(take, rec["objects"]) if row["kept"] and c.kind == "run"}
     (out / RECORD).write_text(json.dumps(rec, indent=1, default=str))
     return rec
+
+
+def keep_earlier(work: Path) -> None:
+    """Before a part is modelled again: the model kept before put aside, to stand if the new one loses."""
+    v = work / "verdict.json"
+    if not ((work / "model.glb").is_file() and v.is_file() and gate.better(json.loads(v.read_text()))[0]):
+        return
+    (work / "earlier").mkdir(exist_ok=True)
+    for f in EARLIER:
+        if (work / f).is_file():
+            shutil.copy(work / f, work / "earlier" / f)
+    if (work / "spec.sha1").is_file():
+        shutil.copy(work / "spec.sha1", work / "earlier" / "spec.sha1")
+
+
+def restore_earlier(work: Path, row: dict, stamp: str) -> bool:
+    """The model kept before back in its place, kept, when a remake did not beat it."""
+    e = work / "earlier"
+    if not (e / "model.glb").is_file():
+        return False
+    for f in EARLIER:
+        (work / f).unlink(missing_ok=True)
+        if (e / f).is_file():
+            shutil.copy(e / f, work / f)
+    (work / "spec.sha1").write_text(stamp)
+    v = json.loads((work / "verdict.json").read_text()) if (work / "verdict.json").is_file() else {}
+    (work / "verdict.json").write_text(json.dumps(dict(v, spec=stamp, earlier_stands=True), indent=1))
+    row["verdict"] = dict(v, spec=stamp)
+    row["kept"], row["why"] = True, f"the earlier model stands ({row.get('why')})"
+    shutil.rmtree(e, ignore_errors=True)
+    return True
 
 
 def fitted(c: Candidate, spec: dict, work: Path, out: Path, leaf: float, eye_gl) -> dict:

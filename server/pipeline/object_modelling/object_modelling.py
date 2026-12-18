@@ -35,10 +35,11 @@ class ObjectModellingConfiguration(PipelineStageConfiguration):
     def __init__(self, name: str, device, torch_dtype: Any, log: Logger, keys=None, seed: int = 0, max_usd: float = 10.0, max_objects: int = 12,
                  per_object_usd: float = 2.0, far_object_usd: float = 0.7, near_model: str = "claude-opus-5-5", far_model: str = "claude-sonnet-5-5",
                  close_px: float = 350.0, min_px: float = 12.0, max_builds: int = 8, effort: str = "high", jobs: int = 4, max_variants: int = 4,
-                 scene_triangles: int = 400000, only: Any = None, rework: Any = None, plan_only: bool = False, ledger: str = ""):
+                 scene_triangles: int = 400000, only: Any = None, rework: Any = None, plan_only: bool = False, ledger: str = "", far_screen: float = 0.1):
         super().__init__(name, device, torch_dtype, log, keys, seed=seed)
         self.max_usd, self.ledger = float(max_usd), str(ledger or "")         # everything the ledger holds counts
         self.plan_only = bool(plan_only)                                      # choose and say so; spend nothing
+        self.far_screen = float(far_screen)
         self.options = dict(max_objects=int(max_objects), per_object_usd=float(per_object_usd), far_usd=float(far_object_usd), builds=int(max_builds),
                             effort=str(effort), jobs=int(jobs), variants_max=int(max_variants), only=[only] if isinstance(only, str) else only, rework=[rework] if isinstance(rework, str) else rework, plan_only=self.plan_only,
                             close_px=float(close_px), min_px=float(min_px), scene_triangles=int(scene_triangles), near_model=str(near_model), far_model=str(far_model))
@@ -124,6 +125,10 @@ class ObjectModellingStage(PipelineStage):
                               progress=lambda f: self.update_progress(task, 0.99 * f), **cfg.options)
             if not cfg.plan_only:
                 apply(context, scene, rec, self.output)
+                if cfg.far_screen > 0:                                # copies seen small draw a far version (lod.py)
+                    from pipeline.object_modelling import lod
+                    lod.for_scene(context, scene, self.output, [self.output], cfg.far_screen, log=self.log_info)
+                    context.add_scene(ContextKey.SCENE, scene)
                 kept = [o["id"] for o in rec["objects"] if o["kept"]]
                 self.log_info(f"Object Modelling: {len(kept)} of {len(rec['objects'])} object(s) replaced ({', '.join(kept) or 'none'}), ${rec['usd']:.2f}")
         except Exception as e:  # noqa: BLE001

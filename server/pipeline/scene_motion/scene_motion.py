@@ -79,7 +79,7 @@ def _trs(position, rotation, scale) -> np.ndarray:
 
 def kind_key(mesh_key: str) -> str:
     """One kind of plant across its variants and LODs: category_mesh_tree_0_v1 / _card -> category_mesh_tree_0."""
-    return re.sub(r"(_v\d+|_card)+$", "", str(mesh_key or ""))
+    return re.sub(r"(_v\d+|_card|_far)+$", "", str(mesh_key or ""))
 
 
 class SceneMotionConfiguration(PipelineStageConfiguration):

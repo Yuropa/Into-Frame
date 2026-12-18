@@ -30,6 +30,7 @@ class Sizes:
     house_len: float = 9.6
     house_depth: float = 12.0
     house_h: float = 24.0
+    house_variants: int = 6           # house fronts of one program, its seeds; no two neighbours alike
     quay_t: float = 0.9
     wall_t: float = 0.8
     parapet: float = 1.0
@@ -64,6 +65,8 @@ class Dressed:
     surfaces: dict = field(default_factory=dict)      # name -> MeshBuilder
     modules: list = field(default_factory=list)       # (key, x, y, z, heading, roll about +z, (sx, sy, sz))
     trees: list = field(default_factory=list)         # (x, y, z, height, width)
+    shrubs: list = field(default_factory=list)        # (x, y, z, height, width): crowns only, the stem under the ground
+    moorings: list = field(default_factory=list)      # (x, z, heading along the bank, station): where a boat may lie moored
     props: list = field(default_factory=list)         # (kind, x, y, z, heading, scale)
 
 
@@ -274,10 +277,11 @@ def dress(b: BankLine, sz: Sizes, water_y: float, rng, houses: bool = True, clea
     stop = s[np.flatnonzero(b.share > 0.35)[0]] if (b.share > 0.35).any() else s[-1]
     if houses and stop > 3 * sz.house_len:
         row = [c for c in _chords(b, sz.house_len, d3, 0.0, stop)]
-        i = 0
+        i, v, hs = 0, -1, 1.0
         while i < len(row):                                           # a building is one to three fronts of one height
             n = int(rng.integers(1, 4))
-            v, hs = int(rng.integers(3)), float(rng.uniform(0.93, 1.06))
+            v = int(rng.choice([j for j in range(sz.house_variants) if j != v] or [0]))
+            hs = float(rng.choice([q for q in (0.92, 0.96, 1.0, 1.04, 1.08) if abs(q - hs) > 0.03]))   # roof lines step from building to building
             for (x, z), h, l, k in row[i:i + n]:
                 out.modules.append((HOUSE + ("" if v == 0 else f"_v{v}"), x, up[k] + 0.12, z, h, 0.0, (l / sz.house_len, hs, 1.0)))
             i += n
@@ -294,24 +298,26 @@ def dress(b: BankLine, sz: Sizes, water_y: float, rng, houses: bool = True, clea
             l = float(np.linalg.norm(d))
             if l > 0.3:
                 h = math.degrees(math.atan2(*(-N[k])))
-                v = int(rng.integers(3)) if rng.random() < 0.5 else v
+                v = int(rng.choice([j for j in range(sz.house_variants) if j != v] or [0]))
                 m = (A + B) / 2
                 out.modules.append((HOUSE + ("" if v == 0 else f"_v{v}"), float(m[0]), float(up[k] + 0.12), float(m[1]), h, 0.0, (l / sz.house_len * 1.01, f, f)))
             at += f * sz.house_len
     h_end = stop if houses else 0.0
 
     def tree_row(off, gap, squeeze=1.0, start=0.0, seen=True):
-        """Trees along an offset line: as tall as the photograph's outline where it shows one."""
+        """Trees along an offset line: as tall as the photograph's outline where it shows one. Planted by people but not
+        by a ruler: young and old, a gap where one was felled, a little off the line."""
         at = start + rng.uniform(0, 4.0)
         while at < s[-1]:
             k = min(int(np.searchsorted(s, at)), len(s) - 1)
-            inv = float(rng.uniform(*sz.tree_h))
+            free = 1.0 - b.share[k]                                   # outside the photograph the row is the stage's own
+            inv = float(rng.uniform(*sz.tree_h)) * float(rng.choice([0.6, 0.8, 1.0, 1.0, 1.1]) if free > 0.5 else 1.0)
             h = tree_height(k, inv, float(rng.uniform(0.82, 1.1))) * squeeze
-            q = P[k] + N[k] * (off[k] + rng.uniform(-0.4, 0.4))
+            q = P[k] + N[k] * (off[k] + rng.uniform(-0.4, 0.4) + free * rng.uniform(-1.0, 1.0))
             near = any((q[0] - t[0]) ** 2 + (q[1] - t[2]) ** 2 < (0.4 * gap * h) ** 2 for t in out.trees)
-            if not near and not clear(q[0], q[1], 3.0):
+            if not near and not clear(q[0], q[1], 3.0) and rng.random() > 0.1 * free:
                 out.trees.append((float(q[0]), float(up[k] + 0.15), float(q[1]), float(h), float(h * (0.8 + 0.35 * b.share[k] + rng.uniform(-0.1, 0.14)))))
-            at += max(gap * h * float(rng.uniform(0.75, 1.25)), 2.5)
+            at += max(gap * h * float(rng.uniform(0.75 - 0.1 * free, 1.25 + 0.35 * free)), 2.5)
     tree_row(d0 + 0.62 * sz.sidewalk, sz.tree_gap)
     tree_row(d2 + 0.5 * sz.far_walk, 0.62, 0.97, start=h_end)          # where no houses stand: two more rows
 
@@ -324,6 +330,42 @@ def dress(b: BankLine, sz: Sizes, water_y: float, rng, houses: bool = True, clea
             if leafy[k] > 0.3 and not clear(q[0], q[1], 2.0):
                 out.trees.append((float(q[0]), float(low[k] + 0.1), float(q[1]), h, h * float(rng.uniform(0.75, 0.95))))
             at += max(0.75 * h * float(rng.uniform(0.85, 1.4)), 2.0)
+
+    # Shrubs: planted along the parapet's street side, their crowns over it, and at the foot of the wall on the low quay,
+    # in clumps with gaps; only where the street is the stage's own (the photograph shows its own).
+    at = float(rng.uniform(3.0, 12.0))
+    while at < s[-1]:
+        k = min(int(np.searchsorted(s, at)), len(s) - 1)
+        if b.share[k] < 0.5:
+            for _ in range(int(rng.integers(2, 6))):
+                at2 = min(at + float(rng.uniform(-3.0, 3.0)), s[-1])
+                j = min(int(np.searchsorted(s, at2)), len(s) - 1)
+                h = float(rng.uniform(1.6, 3.2))
+                top = rng.random() < 0.6
+                q = P[j] + N[j] * ((d0[j] + 0.9) if top else (w[j] - 0.9)) + N[j] * float(rng.uniform(-0.3, 0.3))
+                if not clear(q[0], q[1], 1.5):
+                    out.shrubs.append((float(q[0]), float((up[j] + 0.15) if top else (low[j] + 0.1)), float(q[1]), h, h * float(rng.uniform(1.3, 2.0))))
+        at += float(rng.uniform(14.0, 40.0))
+
+    # Stairs down from the street to the low quay against the retaining wall, now and then where the street is the stage's own.
+    at = float(rng.uniform(30.0, 70.0))
+    while at < s[-1] - 20:
+        k = min(int(np.searchsorted(s, at)), len(s) - 1)
+        rise = float(up[k] - low[k])
+        if b.share[k] < 0.3 and rise > 1.5:
+            run_m = 1.6 * rise
+            stairs(mb("flagstones"), P, N, s, low, up, w, at, run_m, 2.6, clear)
+        at += float(rng.uniform(110.0, 190.0))
+
+    # Moorings: where a boat may lie at the low quay, outside the photograph (it has its own).
+    at = float(rng.uniform(20.0, 50.0))
+    while at < s[-1]:
+        k = min(int(np.searchsorted(s, at)), len(s) - 1)
+        if b.share[k] < 0.2 and rng.random() < 0.55:
+            q = P[k] - N[k] * 0.6
+            t = P[min(k + 3, len(P) - 1)] - P[max(k - 3, 0)]
+            out.moorings.append((float(q[0]), float(q[1]), math.degrees(math.atan2(t[0], t[1])), float(at)))
+        at += float(rng.uniform(45.0, 110.0))
 
     def along(step, first, fn, until=None):
         for at in np.arange(first, s[-1] if until is None else until, step):
@@ -339,6 +381,32 @@ def dress(b: BankLine, sz: Sizes, water_y: float, rng, houses: bool = True, clea
     along(30.0, 9.0, lambda k, h: prop("bench", k, w[k] - 1.3, low[k] + 0.1, h, small(k)))
     along(18.0, 9.0, lambda k, h: prop("bollard", k, 1.35, low[k] + 0.1, 0.0, small(k)))
     return out
+
+
+def stairs(mb, P, N, s, low, up, w, at: float, run_m: float, width: float, clear=lambda x, z, r: False) -> bool:
+    """A straight flight of stone steps against the retaining wall, from the street (at `at` along the bank) down to the
+    low quay `run_m` farther on: treads, risers and the side toward the river, into `mb`."""
+    k0, k1 = (min(int(np.searchsorted(s, a)), len(s) - 1) for a in (at, at + run_m))
+    if k1 - k0 < 3 or clear(*(P[k0] + N[k0] * w[k0]), 3.0):
+        return False
+    n = max(int(round((up[k0] - low[k1]) / 0.17)), 2)
+    top, foot = float(up[k0] + 0.15), float(low[k1] + 0.1)
+    for i in range(n):
+        a, c = at + run_m * i / n, at + run_m * (i + 1) / n
+        ka, kc = (min(int(np.searchsorted(s, x)), len(s) - 1) for x in (a, c))
+        y = top - (top - foot) * (i + 1) / n
+        inner = lambda k: P[k] + N[k] * (w[k] - 0.05)  # noqa: E731
+        outer = lambda k: P[k] + N[k] * (w[k] - width)  # noqa: E731
+        A, B, C, D = inner(ka), outer(ka), outer(kc), inner(kc)
+        q = lambda p, h: (float(p[0]), float(h), float(p[1]))  # noqa: E731
+        t, u = 0.25, width / 4.0                                     # the flagstones' texture repeats every 4 m
+        T = C - B
+        mb.quad(q(A, y), q(B, y), q(C, y), q(D, y), (0, 0), (u, 0), (u, t * 0.3), (0, t * 0.3), facing=(0, 1, 0))                 # tread
+        yp = y + (top - foot) / n
+        mb.quad(q(A, y), q(A, yp), q(B, yp), q(B, y), (0, 0), (0, t * 0.17), (u, t * 0.17), (u, 0), facing=(float(T[0]), 0.0, float(T[1])))  # riser
+        mb.quad(q(B, foot - 0.05), q(C, foot - 0.05), q(C, y), q(B, y), (0, 0), (t * 0.3, 0), (t * 0.3, t * (y - foot)), (0, t * (y - foot)),
+                facing=(float(-N[ka][0]), 0.0, float(-N[ka][1])))                                                                  # side
+    return True
 
 
 def wall_height(b: BankLine, sz: Sizes) -> float:
