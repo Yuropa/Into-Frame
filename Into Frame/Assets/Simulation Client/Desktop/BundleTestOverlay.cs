@@ -124,7 +124,7 @@ public class BundleTestOverlay : MonoBehaviour
             if (kb.f1Key.wasPressedThisFrame) _help = !_help;
             if (kb.mKey.wasPressedThisFrame && !_picker) IFSound.Muted = !IFSound.Muted;
             if (kb.pKey.wasPressedThisFrame && !_picker && _cover < 1f) _photo.Show(!_photo.Shown);
-            if (kb.f5Key.wasPressedThisFrame && !_picker) ResetScene();
+            if (kb.homeKey.wasPressedThisFrame && !_picker) ResetScene();
         }
         if (pad != null)
         {
@@ -205,8 +205,8 @@ public class BundleTestOverlay : MonoBehaviour
         if (SiteGui.Button(r, "Scenes", "Tab", Key.Tab, _picker)) SetPicker(!_picker);
         if (_current != "")
         {
-            r = Right(ref x, SiteGui.ButtonWidth("Reset", "F5"), y, h);
-            if (SiteGui.Button(r, "Reset", "F5", Key.F5)) ResetScene();
+            r = Right(ref x, SiteGui.ButtonWidth("Reset", "Home"), y, h);
+            if (SiteGui.Button(r, "Reset", "Home", Key.Home)) ResetScene();     // not F5: in a browser that reloads the page
         }
 
         if (!_photo.Shown || _picker || _help) return;
@@ -362,7 +362,7 @@ public class BundleTestOverlay : MonoBehaviour
         new[] { "Click", "push, or poke the water", "right trigger" },
         new[] { "Right hold", "pick up a loose thing", "left trigger" },
         new[] { "T", "throw a rock; with Shift, harder", "Y" },
-        new[] { "F5", "reset: the scene as it was when it opened", "" },
+        new[] { "Home", "reset: the scene as it was when it opened", "" },
         new[] { "Wind" },
         new[] { "[ ]", "slower, faster", "D-pad down, up" },
         new[] { ", .", "turn it", "D-pad left, right" },

@@ -79,12 +79,32 @@ public class BundleTestBootstrap : MonoBehaviour
 
     void Start()
     {
+        OnTheWeb();
         if (loadOnPlay && !string.IsNullOrEmpty(startBundle))
         {
             var overlay = GetComponent<BundleTestOverlay>();
             if (overlay != null) overlay.LoadBundle(startBundle);
             else Loader.Load(startBundle);
         }
+    }
+
+    /// <summary>In a Web player (the project site's unity/ page): the scenes come from the site's
+    /// own viewer/scenes/ beside the page, and a link ending #shark-fin opens that scene.</summary>
+    void OnTheWeb()
+    {
+        if (Application.platform != RuntimePlatform.WebGLPlayer || string.IsNullOrEmpty(Application.absoluteURL)) return;
+        try
+        {
+            var page = new System.Uri(Application.absoluteURL);
+            string scenes = new System.Uri(page, "../viewer/scenes/").AbsoluteUri;
+            var overlay = GetComponent<BundleTestOverlay>();
+            if (overlay != null) overlay.publishedBase = scenes;
+            string slug = page.Fragment.TrimStart('#').Trim().ToLowerInvariant();
+            if (!System.Text.RegularExpressions.Regex.IsMatch(slug, "^[a-z0-9-]{1,64}$"))
+                slug = overlay != null && overlay.slugs != null && overlay.slugs.Length > 0 ? overlay.slugs[0] : "paris";
+            startBundle = scenes + slug + "/";
+        }
+        catch (System.Exception e) { Debug.LogWarning($"[BundleTest] page address not read ({e.Message}); loading {startBundle}"); }
     }
 
     static Shader FindShader(Shader current, string name, bool required)
