@@ -3076,8 +3076,15 @@ stages:
     model: anthropic:claude-sonnet-5-5
     probes: false
     video_model: ltx2        # the probes' clips: ltx2 | wan22_5b
-    max_objects: 3           # objects probed, the most numerous first
+    max_objects: 3           # objects probed: the agent's questions first, then the most numerous
     num_frames: 97           # 8k+1; 97 = 4 s at 24 fps
+    # every probed object also gets its kind's probes (physics/probes/library.py DEFAULT_BY_KIND):
+    # floating float_depth (mass by Archimedes) + float_bob + impact_sound; rigid drop_bounce +
+    # collide_reference (mass against a known ball) + impact_sound; plants gust_response +
+    # gale_failure. probe_names: [..] keeps only those.
+    clock: true              # a red ball let go beside the object: periods read against its fall
+    seeds: null              # null: each probe's own count (float_depth 2, gale_failure 3, others 1)
+    max_usd: 1.0             # the clip reviews' spend cap
 
   - name: Soundscape
     stage: SoundscapeStage

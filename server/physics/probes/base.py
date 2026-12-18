@@ -28,7 +28,12 @@ from physics.probes import library, measure
 # hard limits on what a clip may set, whatever it shows
 BOUNDS = {("restitution",): (0.0, 0.95), ("friction", "static"): (0.02, 1.5), ("friction", "dynamic"): (0.01, 1.5), ("wind", "cd"): (0.05, 2.5),
           ("skeleton", "max_deflection_deg"): (1.0, 150.0), ("buoyancy", "heave_hz"): (0.02, 5.0),
-          ("failure", "snap_share"): (0.0, 1.0), ("failure", "snap_at"): (0.1, 0.75), ("failure", "lean_deg"): (3.0, 120.0)}
+          ("failure", "snap_share"): (0.0, 1.0), ("failure", "snap_at"): (0.1, 0.75), ("failure", "lean_deg"): (3.0, 120.0),
+          ("skeleton", "damping_ratio"): (0.005, 0.9), ("buoyancy", "damping_ratio"): (0.02, 0.9), ("skeleton", "freq_hz"): (0.02, 20.0),
+          ("skeleton", "bend_exponent"): (0.6, 3.2), ("skeleton", "crown_over_trunk"): (1.05, 4.0)}
+# a reading may move a number this far from what the block held, and no further (a factor): a
+# clip that says a boat weighs a hundredth of its estimate is a broken clip, not a discovery
+RELATIVE = {("mass_kg",): 5.0, ("buoyancy", "draft_m"): 5.0, ("buoyancy", "waterline_area_m2"): 3.0, ("skeleton", "freq_hz"): 3.0, ("buoyancy", "heave_hz"): 3.0}
 
 
 def probe_id(key: str, probe: str, prompt: str, seed: int) -> str:
@@ -60,6 +65,14 @@ def run_probe(probe: library.Probe, block: dict, ctx: dict, clips, out_dir: Path
         updates = probe.updates(block, reading, ctx) if reading.get("ok") else []
         frames = measure.decode(local, plan["shot"]["size"])
         sheet = measure.contact_sheet(frames, ctx["fps"])
+        if probe.sheet_extra is not None:
+            try:
+                extra = probe.sheet_extra(reading, local, sheet.size)
+                both = Image.new("RGB", (sheet.width, sheet.height + extra.height), (255, 255, 255))
+                both.paste(sheet, (0, 0)); both.paste(extra.resize((sheet.width, extra.height)), (0, sheet.height))
+                sheet = both
+            except Exception as exc:  # noqa: BLE001
+                log(f"  {block['key']} {probe.name}: no extra sheet ({type(exc).__name__}: {exc})")
         sheet.save(out_dir / f"{probe.name}_{attempt}.jpg", quality=85)
         rec = dict(id=pid, prompt=prompt, clip=local.name, sheet=f"{probe.name}_{attempt}.jpg", seconds=len(frames) / ctx["fps"],
                    reading={k: v for k, v in reading.items() if k != "track"}, updates=updates, probe=probe.name, question=result["question"])
@@ -113,11 +126,18 @@ def apply(block: dict, result: dict) -> list[dict]:
         if u.get("apply") is False or not agent_mod.allowed(u, reply):
             continue
         path = list(u["path"]); value = u["value"]
+        if u.get("per_size") and u.get("ref_size_y") and isinstance(value, (int, float)):
+            # read on the head model: a variant of another size takes it scaled (a mass with the volume)
+            value = float(value) * (float(block["size_m"][1]) / float(u["ref_size_y"])) ** float(u["per_size"])
         lim = BOUNDS.get(tuple(path))
         if lim and isinstance(value, (int, float)) and not lim[0] <= value <= lim[1]:
             continue
         cur = _get(block, path)
         cur_v = cur.get("v") if isinstance(cur, dict) else None
+        rel = RELATIVE.get(tuple(path))
+        if rel and isinstance(cur_v, (int, float)) and cur_v > 0 and isinstance(value, (int, float)) and u.get("bound") is None \
+                and not 1.0 / rel <= float(value) / float(cur_v) <= rel:
+            continue
         cur_conf = float(cur.get("conf", 0.0)) if isinstance(cur, dict) else 0.0
         cur_src = str(cur.get("src", "")) if isinstance(cur, dict) else ""
         if u.get("bound") == "min" and isinstance(cur_v, (int, float)) and cur_v >= value:
@@ -145,8 +165,19 @@ def apply(block: dict, result: dict) -> list[dict]:
                 m = float(p["v"]) * ((1 - float(f["snap_at"]["v"])) / max(1 - was, 0.05)) ** (2 if blocks_mod.woody(block) else 1)
                 f["piece_mass_kg"] = blocks_mod.V(min(m, float(block["mass_kg"]["v"])), "llm", min(p["conf"], 0.4), "kg",
                                                   f"the agent's {p['v']:g} kg, moved to the break a clip showed")
+        if path_touches(applied, "mass_kg"):
+            vol = block.get("volume_m3")
+            if isinstance(vol, dict) and vol.get("v"):
+                block["density_kg_m3"] = blocks_mod.V(float(block["mass_kg"]["v"]) / max(float(vol["v"]), 1e-9), "scaling", 0.4, "kg/m3", "the mass a clip gave over the model's volume")
+            for k in ("terminal_ms", "slides_at_ms", "tips_at_ms"):       # what follows from the mass is worked out again
+                w = block.get("wind") or {}
+                if k in w and not str(w[k].get("src", "")).startswith("probe"):
+                    w.pop(k)
         blocks_mod.fill_derived(block)
         sk = block.get("skeleton")
+        if sk and any(path_touches(applied, p) for p in ("skeleton.freq_hz", "skeleton.damping_ratio", "skeleton.bend_exponent", "mass_kg")):
+            blocks_mod.retune_skeleton(block)
+            sk = block.get("skeleton")
         if sk and path_touches(applied, "skeleton.max_deflection_deg") and sk.get("joints"):
             total = float(sk["max_deflection_deg"]["v"]); n = len(sk["joints"])
             for i, j in enumerate(sk["joints"]):
@@ -191,23 +222,53 @@ def context_for(block: dict, run_dir: Path, fps: float, time_scale: Optional[flo
     return dict(render=render, ref_scale=ref, fps=fps, time_scale=time_scale, path=str(path))
 
 
+def wanted(b: dict, probes=None) -> list[tuple[str, Optional[str]]]:
+    """The probes to run on one object: the agent's questions first, then what its kind always
+    gets (library.DEFAULT_BY_KIND), each once; `probes` (a list of names) keeps only those."""
+    asked = [(q["probe"], q.get("ask")) for q in (b.get("questions") or []) if q.get("probe") in library.PROBES]
+    for name in library.DEFAULT_BY_KIND.get(b["kind"], []):
+        if name not in [n for n, _ in asked]:
+            asked.append((name, None))
+    if probes:
+        asked = [(n, a) for n, a in asked if n in probes] + [(n, None) for n in probes if n not in [x for x, _ in asked]]
+    out = []
+    for name, ask in asked:
+        p = library.PROBES[name]
+        if not p.applies(b):
+            continue
+        if name == "gale_failure" and not blocks_mod.is_plant(b):
+            continue
+        out.append((name, ask))
+    return out
+
+
 def probe_run(run_dir: Path, out_dir: Path, cache_dir: Path, clips, only=None, probes=None, max_objects: int = 3, use_api: bool = True,
-              seeds=(0,), time_scale: Optional[float] = None, max_usd: Optional[float] = None, log: Callable[[str], None] = print) -> dict:
-    """Blocks for the run, then probes on the objects that move. Writes physics_objects.json
-    (blocks with probe values in) and probes.json (every result) to `out_dir`."""
+              seeds=None, time_scale: Optional[float] = None, max_usd: Optional[float] = None, clock: bool = True,
+              log: Callable[[str], None] = print) -> dict:
+    """Blocks for the run, then probes on the objects that matter most. Writes physics_objects.json
+    (blocks with probe values in) and probes.json (every result) to `out_dir`.
+
+    Which objects: those the agent posed questions about first, then by how many copies the scene
+    holds, never by name. `seeds`: the seeds for every probe (default: as many as each probe asks,
+    library.Probe.seeds). `max_usd`: the reviews' spend cap."""
     run_dir, out_dir = Path(run_dir), Path(out_dir)
     doc = blocks_mod.build_run(run_dir, out_dir, cache_dir, use_api=use_api, log=log)
     objs = doc["objects"]
     heads: dict[str, dict] = {}
     for key, b in objs.items():
-        if b["kind"] == "static" or "mass_kg" not in b or not b.get("file"):
+        if not b.get("file") or b.get("scene_kind") in blocks_mod.SKIP_KINDS or b.get("scene_kind") == "card":
+            continue
+        if b["kind"] != "static" and "mass_kg" not in b:
             continue
         if only and key not in only and b["base"] not in only:
+            continue
+        if not wanted(b, probes):
             continue
         h = heads.get(b["base"])
         if h is None or len(key) < len(h["key"]):
             heads[b["base"]] = b
-    order = sorted(heads.values(), key=lambda b: -(sum(o.get("instances", 0) for o in objs.values() if o["base"] == b["base"]) + (1000 if b.get("questions") else 0)))
+    count = {base: sum(o.get("instances", 0) for o in objs.values() if o["base"] == base) for base in heads}
+    order = sorted(heads.values(), key=lambda b: (-(1 if b.get("questions") else 0), b["kind"] == "static", -count[b["base"]]))
     results = []
     combined = []
     spent = float((doc.get("agent") or {}).get("usd") or 0.0) if not (doc.get("agent") or {}).get("cached") else 0.0
@@ -217,36 +278,36 @@ def probe_run(run_dir: Path, out_dir: Path, cache_dir: Path, clips, only=None, p
         if ctx is None:
             log(f"  {b['key']}: no model file, skipped")
             continue
-        asked = [(q["probe"], q.get("ask")) for q in (b.get("questions") or []) if q.get("probe") in library.PROBES]
-        if probes:
-            asked = [(p, None) for p in probes]
-        if not asked:
-            asked = [(p, None) for p in library.DEFAULT_BY_KIND.get(b["kind"], [])]
-        for name, ask in asked:
+        ctx["clock"] = clock
+        for name, ask in wanted(b, probes):
             p = library.PROBES[name]
-            if not p.applies(b) and not probes:
-                continue
             mine = []
-            for seed in seeds:
+            for seed in (seeds if seeds else range(p.seeds)):
                 if max_usd is not None and spent + 0.04 > max_usd:       # a clip and its retry
                     log(f"  {b['key']} {name}: stopped at seed {seed}, ${spent:.2f} of ${max_usd:.2f} spent")
                     break
                 # a retry runs on seed + 1: seeds read together must not share clips, and keep theirs apart on disk
                 ctx["seed"] = seed
-                where = out_dir / b["key"] / f"seed{seed}" if p.combine and len(seeds) > 1 else out_dir / b["key"]
-                r = run_probe(p, b, ctx, clips, where, seed=seed * 100 if p.combine else seed, question=ask, cache_dir=cache_dir, use_api=use_api, log=log)
+                multi = p.combine is not None
+                where = out_dir / b["key"] / f"{name}_seed{seed}" if multi else out_dir / b["key"]
+                try:
+                    r = run_probe(p, b, ctx, clips, where, seed=seed * 100 if multi else seed, question=ask, cache_dir=cache_dir, use_api=use_api, log=log)
+                except Exception as exc:  # noqa: BLE001 -- one probe failing leaves the others
+                    import traceback
+                    log(f"  {b['key']} {name} seed {seed}: failed ({type(exc).__name__}: {str(exc)[:200]})\n" + "".join(traceback.format_exc().splitlines(True)[-8:]))
+                    continue
                 spent += sum(float((t.get("review") or {}).get("usd") or 0.0) for t in r["attempts"] if not (t.get("review") or {}).get("cached"))
                 mine.append(r)
-                if r["accepted"] and not p.combine:
+                if r["accepted"] and not multi:
                     for key, o in objs.items():                    # every variant of the model takes the reading
                         if o["base"] == b["base"]:
-                            got = apply(o, json.loads(json.dumps(r))) if key != b["key"] else apply(o, r)
+                            apply(o, json.loads(json.dumps(r))) if key != b["key"] else apply(o, r)
                 results.append(r)
             if p.combine and mine:
                 c = combine_results(p, b, mine, ctx)
                 for key, o in objs.items():
                     if o["base"] == b["base"]:
-                        got = apply(o, json.loads(json.dumps(c))) if key != b["key"] else apply(o, c)
+                        apply(o, json.loads(json.dumps(c))) if key != b["key"] else apply(o, c)
                 combined.append(c)
                 log(f"  {b['key']} {name}: {sum(r['accepted'] for r in mine)} of {len(mine)} seeds accepted; applied {c['applied']}")
     doc["probes"] = results
@@ -254,7 +315,8 @@ def probe_run(run_dir: Path, out_dir: Path, cache_dir: Path, clips, only=None, p
     doc["spent_usd"] = round(spent, 4)
     doc["summary"] = blocks_mod.summary(objs, doc.get("agent"))
     doc["summary"]["probes"] = dict(run=len(results), accepted=sum(r["accepted"] for r in results),
-                                    changed=sum(bool(r["applied"]) for r in results) + sum(bool(c.get("applied")) for c in combined), time_scale=time_scale)
+                                    changed=sum(bool(r["applied"]) for r in results) + sum(bool(c.get("applied")) for c in combined), time_scale=time_scale,
+                                    objects=[b["key"] for b in order[:max_objects]])
     (out_dir / "physics_objects.json").write_text(json.dumps(blocks_mod.strip_tracks(doc), indent=1))
-    (out_dir / "probes.json").write_text(json.dumps(blocks_mod.strip_tracks(results), indent=1))
+    (out_dir / "probes.json").write_text(json.dumps(blocks_mod.strip_tracks(results + combined), indent=1, default=str))
     return doc

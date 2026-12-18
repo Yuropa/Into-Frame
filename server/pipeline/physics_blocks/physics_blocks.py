@@ -7,12 +7,16 @@ hangs or streams (physics/archetypes.py), every value with where it came from an
 far it is trusted. Priors and physical scaling first; one agent call over the distinct
 objects then corrects them and poses questions a generated clip could answer.
 
-With `probes` on, those questions are answered: a probe (physics/probes/) sets up a
-shot, the video model animates it, the clip is measured, the agent looks at frames and
-accepts, retries or rejects, and accepted readings replace values in the blocks. Off by
-default: about two GPU minutes a clip. What a clip may set is decided by the calibration
-(physics/probes/calibrate.py): ratios, poses and thresholds always; anything in seconds
-only with a `time_scale` the calibration found usable.
+With `probes` on, those questions are answered, and every object of the scene that matters
+most (the agent's questions first, then the most numerous; `max_objects` of them) gets the
+probes its kind always gets (physics/probes/library.py DEFAULT_BY_KIND): a floating thing
+how deep it floats (its mass), how it bobs and what it sounds like struck; a loose thing
+its bounce, how far a known ball knocks it (its mass) and its sound; a plant its gust
+response and how it fails in a gale. A probe sets up a shot, the video model animates it,
+the clip is measured, the agent looks at frames and accepts, retries or rejects, and
+accepted readings replace values in the blocks. About two GPU minutes a clip. What a clip
+may set: ratios, poses and thresholds always; anything in seconds only against a ball let
+go in the same clip (`clock`), or a `time_scale` a calibration found usable.
 
 Output (this stage's folder): physics_objects.json (and probes.json with every probe's
 record and frames). The scene bundle's physics section carries the blocks ("objects");
@@ -34,7 +38,7 @@ class PhysicsBlocksConfiguration(PipelineStageConfiguration):
     def __init__(self, name: str, device, torch_dtype: Any, log: Logger, keys=None, seed: int = 0,
                  use_api: bool = True, model: str = "anthropic:claude-sonnet-5-5", probes: bool = False, max_objects: int = 3,
                  only: Any = None, probe_names: Any = None, num_frames: int = 97, num_inference_steps: int = 30,
-                 time_scale: Any = None, video_model: str = "ltx2"):
+                 time_scale: Any = None, video_model: str = "ltx2", seeds: Any = None, max_usd: Any = 1.0, clock: bool = True):
         super().__init__(name, device, torch_dtype, log, keys, seed=seed)
         self.use_api = bool(use_api)                 # False: priors and scaling alone
         self.model = str(model)
@@ -46,6 +50,9 @@ class PhysicsBlocksConfiguration(PipelineStageConfiguration):
         self.num_inference_steps = int(num_inference_steps)
         self.video_model = video_model or "ltx2"     # the probes' clips: ltx2 | wan22_5b
         self.time_scale = float(time_scale) if time_scale else None   # clip seconds per real second, only if a calibration found one
+        self.seeds = [int(x) for x in seeds] if seeds else None      # None: each probe's own count (a combined probe asks several)
+        self.max_usd = float(max_usd) if max_usd is not None else None   # the reviews' spend cap
+        self.clock = bool(clock)                     # a ball let go beside the object: the clip's own clock
 
 
 class PhysicsBlocksStage(PipelineStage):
@@ -71,7 +78,8 @@ class PhysicsBlocksStage(PipelineStage):
                 clips = ClipMaker(cache.parent / "physics_probes", cache.parent / "physics_probes" / "tmp", frames=cfg.num_frames,
                                   steps=cfg.num_inference_steps, device=self.config.device, video_model=cfg.video_model, log=self.log_info)
                 doc = base.probe_run(run_dir, self.output, cache, clips, only=cfg.only, probes=cfg.probe_names, max_objects=cfg.max_objects,
-                                     use_api=cfg.use_api, seeds=(self.seed,), time_scale=cfg.time_scale, log=self.log_info)
+                                     use_api=cfg.use_api, seeds=cfg.seeds, time_scale=cfg.time_scale, max_usd=cfg.max_usd, clock=cfg.clock,
+                                     log=self.log_info)
             else:
                 doc = blocks.build_run(run_dir, self.output, cache, use_api=cfg.use_api, model_id=cfg.model, log=self.log_info)
             s = doc["summary"]

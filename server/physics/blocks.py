@@ -246,7 +246,39 @@ def default_skeleton(b: dict, archetype: Optional[str] = None, stiffness_class: 
     area = float(b.get("wind", {}).get("area_m2", {}).get("v") or 0.3 * y * y)
     cd = float(b.get("wind", {}).get("cd", {}).get("v") or 0.6)
     return arch.cantilever(key, y, mass, f, damping_ratio=kw.get("damping_ratio", 0.08), frontal_area_m2=area, cd=cd,
-                           segments=3 if y > 0.6 else 2, max_deflection_deg=kw.get("max_deflection_deg", 25.0 if y > 3 else 45.0))
+                           segments=3 if y > 0.6 else 2, max_deflection_deg=kw.get("max_deflection_deg", 25.0 if y > 3 else 45.0),
+                           taper_power=kw.get("taper_power", 2.0))
+
+
+def retune_skeleton(b: dict) -> bool:
+    """Rebuild a cantilever's joints from what its block now says (a probe changed its frequency,
+    damping, bend shape, deflection limit or mass), keeping every value's record. Other archetypes
+    keep their joints and only take a new damping. True if anything was rebuilt."""
+    sk = b.get("skeleton")
+    if not sk:
+        return False
+    keep = {k: sk[k] for k in ("freq_hz", "damping_ratio", "max_deflection_deg", "stiffness_class", "bend_exponent", "crown_over_trunk") if k in sk}
+    if sk.get("archetype") != "cantilever":
+        z = float((sk.get("damping_ratio") or {}).get("v") or 0)
+        old = float(sk.get("_damping_built", z) or z)
+        if z > 0 and old > 0 and abs(z / old - 1) > 1e-3:
+            for j in sk.get("joints") or []:
+                j["d"] = float(f"{float(j.get('d', 0)) * z / old:.5g}")
+            sk["_damping_built"] = z
+        return False
+    kw = dict(freq_hz=float(keep["freq_hz"]["v"]) if "freq_hz" in keep else None,
+              damping_ratio=float(keep["damping_ratio"]["v"]) if "damping_ratio" in keep else 0.08,
+              max_deflection_deg=float(keep["max_deflection_deg"]["v"]) if "max_deflection_deg" in keep and keep["max_deflection_deg"].get("v") else None)
+    if "bend_exponent" in keep:
+        kw["taper_power"] = arch.taper_for_exponent(float(keep["bend_exponent"]["v"]), 3 if float(b["size_m"][1]) > 0.6 else 2)
+    kw = {k: v for k, v in kw.items() if v is not None}
+    new = default_skeleton(b, "cantilever", str((keep.get("stiffness_class") or {}).get("v") or "medium"), **kw)
+    for k, v in keep.items():
+        new[k] = v
+    if "taper_power" in kw:
+        new["taper_power"] = V(kw["taper_power"], "scaling", float(keep["bend_exponent"]["conf"]), note="the joints' stiffness taper whose first mode bends as the clip showed")
+    b["skeleton"] = new
+    return True
 
 
 # what any source may set, and what a block must hold (the engine clamps to the same)
@@ -574,17 +606,66 @@ def compact(b: dict) -> dict:
     return strip_tracks(out)
 
 
-def graft(physics: dict, objects: dict, section: str = "failure") -> tuple[dict, list[str]]:
+def _probe_leaves(d, path=()):
+    """(path, value record) of every probe-sourced value in a section."""
+    if isinstance(d, dict) and "v" in d and "src" in d:
+        if str(d["src"]).startswith("probe"):
+            yield path, d
+        return
+    if isinstance(d, dict):
+        for k, v in d.items():
+            if k not in ("joints", "sim", "bones"):
+                yield from _probe_leaves(v, path + (k,))
+
+
+def _set_leaf(d: dict, path: tuple, rec: dict) -> None:
+    for k in path[:-1]:
+        d = d.setdefault(k, {})
+    d[path[-1]] = rec
+
+
+def graft(physics: dict, objects: dict, section: str = "failure", probe_only: bool = False) -> tuple[dict, list[str]]:
     """A bundle's physics.json with one section of its object blocks taken from newer blocks and
     nothing else touched. Returns it and the keys that got the section. A model the blocks do not
-    have takes its base model's."""
+    have takes its base model's. A value a clip set in the bundle stays unless the newer block's
+    is from a clip too. `probe_only`: only the newer blocks' clip-set values are taken."""
     import re
     out = json.loads(json.dumps(physics)); done = []
     for key, b in (out.get("objects") or {}).items():
+        if probe_only:
+            src = objects.get(key) or objects.get(re.sub(r"_v\d+$", "", key))
+            if src is None or src.get(section) is None:
+                continue
+            leaves = list(_probe_leaves({section: src[section]}))
+            if src.get("size_m") and b.get("size_m") and abs(float(src["size_m"][1]) / max(float(b["size_m"][1]), 1e-9) - 1.0) > 0.02:
+                leaves = []
+            for path, rec in leaves:
+                if len(path) == 1:
+                    b[section] = json.loads(json.dumps(rec))
+                else:
+                    _set_leaf(b, path, json.loads(json.dumps(rec)))
+            if leaves:
+                done.append(key)
+            continue
         src = objects.get(key) or objects.get(re.sub(r"_v\d+$", "", key))
+        if src is not None and section in ("mass_kg", "skeleton", "buoyancy") and src.get("size_m") and b.get("size_m") \
+                and abs(float(src["size_m"][1]) / max(float(b["size_m"][1]), 1e-9) - 1.0) > 0.02:
+            continue                                                 # a different size of model: its own numbers, not these
         if src is None or src.get(section) is None:
             continue
-        b[section] = strip_tracks(src[section])
+        kept = [(p, r) for p, r in _probe_leaves({section: b.get(section)}) if b.get(section) is not None]
+        b[section] = strip_tracks(src[section]) if not isinstance(src[section], dict) else json.loads(json.dumps(strip_tracks(src[section])))
+        if section == "skeleton":                                    # the bundle holds models in the GL frame
+            b[section] = to_gl({"skeleton": b[section]})["skeleton"]
+        for path, rec in kept:                                       # what a clip set stays unless a clip set it again
+            new = b
+            for k in path:
+                new = new.get(k) if isinstance(new, dict) else None
+            if not (isinstance(new, dict) and str(new.get("src", "")).startswith("probe")):
+                if len(path) == 1:
+                    b[section] = rec
+                else:
+                    _set_leaf(b, path, rec)
         if section == "failure" and "mass_kg" in b:                  # the bundle keeps its own mass: the piece stays under it
             p = b[section]["piece_mass_kg"]
             p["v"] = _round(min(float(p["v"]), max(float(b["mass_kg"]["v"]), 0.001)))

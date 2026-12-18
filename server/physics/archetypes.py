@@ -57,8 +57,10 @@ def _bone(name, parent, head, tail, mass):
 
 
 def cantilever(key: str, height_m: float, mass_kg: float, freq_hz: float, damping_ratio: float = 0.08, segments: int = 3,
-               max_deflection_deg: float = 25.0, frontal_area_m2: Optional[float] = None, cd: float = 0.6, src: str = "scaling") -> dict:
-    """Clamped at the base. Joint stiffness tapers toward the tip as (1 - s)^2; the base value
+               max_deflection_deg: float = 25.0, frontal_area_m2: Optional[float] = None, cd: float = 0.6, src: str = "scaling",
+               taper_power: float = 2.0) -> dict:
+    """Clamped at the base. Joint stiffness tapers toward the tip as (1 - s)^taper_power (2 unless
+    a clip showed where it bends: `taper_for_exponent`); the base value
     is set so the chain's first mode is `freq_hz`: for a uniform chain of n links the first mode
     of n equal torsion springs carrying n lumped masses is w^2 = lambda_1 k / (m_link L^2) with
     lambda_1 from the chain's own eigenproblem, solved here rather than assumed."""
@@ -66,7 +68,7 @@ def cantilever(key: str, height_m: float, mass_kg: float, freq_hz: float, dampin
     L = height_m / n
     wts = np.array([n - i for i in range(n)], np.float64); wts /= wts.sum()
     masses = mass_kg * wts
-    taper = np.array([((n - i) / n) ** 2 for i in range(n)])
+    taper = np.array([((n - i) / n) ** float(taper_power) for i in range(n)])
     w = 2 * math.pi * max(freq_hz, 1e-3)
     lam = _chain_lambda(masses, taper, L)
     k0 = w * w / lam
@@ -104,6 +106,37 @@ def cantilever(key: str, height_m: float, mass_kg: float, freq_hz: float, dampin
             "freq_hz": _v(round(freq_hz, 4), src, 0.5, "Hz"), "damping_ratio": _v(round(damping_ratio, 4), "prior", 0.3),
             "max_deflection_deg": _v(max_deflection_deg, "prior", 0.3, "deg"),
             "drag": {"cdA_m2": [round(float(cd * area * c), 5) for c in crown]}, "sim": sim}
+
+
+def mode_exponent(masses: np.ndarray, taper: np.ndarray) -> float:
+    """p in displacement ~ height^p of the chain's first mode (what a clip's height bands show)."""
+    n = len(masses)
+    T = np.tril(np.ones((n, n)))
+    M = T.T @ np.diag(masses) @ T
+    D = np.eye(n) - np.eye(n, k=-1)
+    K = D.T @ np.diag(taper) @ D
+    vals, vecs = np.linalg.eig(np.linalg.solve(M, K))
+    vals = np.real(vals); i = int(np.argmin(np.where(vals > 0, vals, np.inf)))
+    q = np.real(vecs[:, i]); x = np.abs(T @ q)
+    h = np.arange(1, n + 1) / n
+    keep = x > 1e-9
+    if keep.sum() < 2:
+        return 1.0
+    return float(np.polyfit(np.log(h[keep]), np.log(x[keep] / x[keep].max()), 1)[0])
+
+
+def taper_for_exponent(p: float, segments: int = 3) -> float:
+    """The joints' stiffness taper power whose first mode bends as displacement ~ height^p, by a
+    search (the chain's own eigenproblem; 2 is the default when nothing is known)."""
+    n = max(int(segments), 2)
+    wts = np.array([n - i for i in range(n)], np.float64); wts /= wts.sum()
+    best = (1e9, 2.0)
+    for q in np.linspace(0.0, 6.0, 61):
+        taper = np.array([((n - i) / n) ** q for i in range(n)])
+        e = abs(mode_exponent(wts, taper) - p)
+        if e < best[0]:
+            best = (e, float(q))
+    return best[1]
 
 
 def _chain_lambda(masses: np.ndarray, taper: np.ndarray, L: float) -> float:

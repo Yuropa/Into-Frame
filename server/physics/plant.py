@@ -86,7 +86,8 @@ def levels_from_clip(bands: list[dict], flutter_ratio=None, crown_base: float = 
     return out
 
 
-def levels(height_m: float, cls: str, trunk_freq_hz: float, profile: dict | None = None, clip: dict | None = None) -> dict:
+def levels(height_m: float, cls: str, trunk_freq_hz: float, profile: dict | None = None, clip: dict | None = None,
+           crown_ratio: float | None = None) -> dict:
     """The crown and flutter levels of a plant (see the module's docstring). Amplitudes are
     at REF_WIND and scale with the wind as the response does."""
     H = max(float(height_m), 0.02)
@@ -102,6 +103,10 @@ def levels(height_m: float, cls: str, trunk_freq_hz: float, profile: dict | None
     if woody and H >= 1.5:
         L = float(np.clip(max(R, 0.3 * (1.0 - c0) * H), 0.3, 0.45 * H))
         fc = float(np.clip(ft * np.sqrt(H / L), 1.2 * ft, 4.0))
+        if crown_ratio and 1.05 <= float(crown_ratio) <= 4.0:
+            # read from a clip: the crown's period over the trunk's in the same clip (its speed divides out)
+            fc = float(np.clip(ft * float(crown_ratio), 1.05 * ft, 4.0))
+            ev["crown_frequency"] = "video-ratio (crown over trunk in one clip)"
         amp = BOUGH_SWING
         leaf = LEAF_SWING_M * min(1.0, L / 2.0)
         fh = float(np.clip(ft * np.sqrt(H / 0.25), 2.5, 6.0))

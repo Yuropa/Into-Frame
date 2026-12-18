@@ -65,9 +65,12 @@ def inventory(run_dir: Path, blocks_file: Optional[Path] = None) -> dict:
         b = saved.get(key) or r
         g = groups.setdefault(r["base"], dict(id=r["base"], keys=[], cls=r["class"], what=b.get("what_it_is") or r["class"], material=(b.get("material") or {}).get("v") or "unknown",
                                               kind=b["kind"], size_m=b["size_m"], instances=0))
+        heard = (b.get("acoustic") or {})
+        if heard.get("v") in mat.CLASSES:                 # a probe struck it and listened (physics/probes impact_sound)
+            g["heard"] = heard["v"]
         g["keys"].append(key); g["instances"] += int(r.get("instances") or 0)
     for g in groups.values():
-        g["acoustic"] = mat.acoustic_class(g["material"])
+        g["acoustic"] = g.pop("heard", None) or mat.acoustic_class(g["material"])
         g["keys"].sort()
     inv["objects"] = sorted(groups.values(), key=lambda g: g["id"])
     inv["ground_class"] = mat.acoustic_class(inv["ground"]) if inv["ground"] else "earth"

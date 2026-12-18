@@ -259,7 +259,7 @@ def fit_asset(asset: dict, photo, out_dir: Path, clips: Optional[ClipMaker], cac
     h = float(render["height_units"] * asset["ref_scale"])
     if floating:
         rec["fit"] = _fit_floating(asset, reply, good, mass, render, notes)
-        rec["fit"]["evidence"] = dict(heave_hz="physics-scaling", roll_hz="physics-scaling" if rec["fit"]["provenance"].get("roll_hz") != "video" else "video-shape",
+        rec["fit"]["evidence"] = dict(heave_hz="physics-scaling", roll_hz="physics-scaling" if not str(rec["fit"]["provenance"].get("roll_hz", "")).startswith("video") else "video-unclocked",
                                       damping="video-shape" if any("damping" in k and v == "video" for k, v in rec["fit"]["provenance"].items()) else agent_ev)
         if compare and good and clips is not None:
             try:
@@ -351,7 +351,10 @@ def fit_asset(asset: dict, photo, out_dir: Path, clips: Optional[ClipMaker], cac
         video["cycles_to_half"] = round(float(math.log(2.0) / (2 * math.pi * z_t)), 2)
     # the fit: stiffness from the frequency, the lean from the drag balance (no amplitude target)
     seconds = (clips.frames / clips.fps) if clips is not None else 7.0
-    target = dict(wind_ms=wind, freq_hz=f_t, amp_rad=None, damping_ratio=z_t, source="video" if (exps or decs or ev["freq_hz"] == "video-clock") else "prior")
+    # what the fit rests on, by its frequency first (the number that sets the stiffness): "video" only
+    # when a clock in the clip gave it; a clip's shape or ring-down beside a scaled frequency says so
+    target = dict(wind_ms=wind, freq_hz=f_t, amp_rad=None, damping_ratio=z_t,
+                  source="video" if ev["freq_hz"] == "video-clock" else ("physics-scaling+video-shape" if (exps or decs) else "physics-scaling"))
     fit = sk_mod.fit(sk, target, seconds=seconds, fps=clips.fps if clips is not None else 24.0)
     ev["amp_rad"] = "physics-scaling"; ev["mass_kg"] = agent_ev; ev["drag_area"] = "class-prior"
     fit["evidence"] = ev
@@ -496,11 +499,13 @@ def _fit_floating(asset: dict, reply: dict, good: list, mass: float, render: dic
                 if not 0.4 * phys <= f <= 2.5 * phys:
                     notes.append(f"{name} {f:.2f} Hz in the clip is outside x0.4-x2.5 of the physical {phys:.2f} Hz; clipped")
                     f = float(min(max(f, 0.4 * phys), 2.5 * phys))
-                out[f"{name}_hz"] = round(f, 3); out["provenance"][f"{name}_hz"] = "video"; out["source"] = "video"
+                # in the clip's own seconds, which no clock checked: labelled as such
+                out[f"{name}_hz"] = round(f, 3); out["provenance"][f"{name}_hz"] = "video (clip seconds, no clock)"; out["source"] = "video-unclocked"
             d = r.get("decay")
             if d and d.get("damping_ratio") and d.get("r2", 0) >= 0.5:
                 out[f"{name}_damping_ratio"] = round(float(min(max(d["damping_ratio"], 0.02), 0.6)), 3)
-                out["provenance"][f"{name}_damping"] = "video"; out["source"] = "video"
+                out["provenance"][f"{name}_damping"] = "video"
+                out["source"] = out.get("source") if out.get("source") == "video-unclocked" else "video-shape"
         out["measured"] = dict(heave_hz=m["heave"]["freq_hz"], roll_hz=m["roll"]["freq_hz"],
                                heave_rms_m=m["heave"]["rms_units"] * asset["ref_scale"], roll_rms_rad=m["roll"]["rms_rad"])
     return out

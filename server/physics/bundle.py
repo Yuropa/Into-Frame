@@ -492,6 +492,10 @@ def build(bundle: Path, run: Path | None = None, wind_n: int = 128, wind_size_m:
             f"{prm.substeps()} substep(s) of {prm.dt / prm.substeps() * 1000:.1f} ms, {len(bodies)} floating bod(ies)")
 
     # ── sway: one response slice per kind (or per fitted model) ──
+    try:
+        early_blocks = (json.loads(Path(blocks).read_text()).get("objects") or {}) if blocks else _load_blocks(run)
+    except Exception:  # noqa: BLE001
+        early_blocks = {}
     veg = motion.get("vegetation") or {}
     skeletons, slices, kinds, models = {}, [], {}, {}
 
@@ -519,7 +523,24 @@ def build(bundle: Path, run: Path | None = None, wind_n: int = 128, wind_size_m:
             clip = plant.levels_from_clip(steady.get("bands"), (((dr.get("fit") or {}).get("video") or {}).get("shape") or {}).get("flutter_ratio")
                                           or (steady.get("shape") or {}).get("flutter_ratio"),
                                           (profiles.get(key) or {}).get("crownBase", 0.35))
-        r.update(plant.levels(r["heightM"], cls, r["freqHz"], profiles.get(key), clip))
+        # what a probe read of this model's block (physics/probes): its trunk's frequency against a
+        # clock in the clip, its ring-down, its crown against its trunk; each replaces the slice's own
+        blk = _lookup(early_blocks, name) or (_lookup(early_blocks, key) if key else None) or {}
+        sk = blk.get("skeleton") or {}
+        probed = {}
+        f_new = sk.get("freq_hz") if str((sk.get("freq_hz") or {}).get("src", "")).startswith("probe") else None
+        if f_new and float(f_new["v"]) > 0 and r.get("freqHz"):
+            r["ampRad"] = float(r["ampRad"]) * (float(r["freqHz"]) / float(f_new["v"])) ** 2      # the same drag on a stiffer stem
+            r["freqHz"] = float(f_new["v"]); probed["freqHz"] = f_new["src"]
+        z_new = sk.get("damping_ratio") if str((sk.get("damping_ratio") or {}).get("src", "")).startswith("probe") else None
+        if z_new:
+            r["dampingRatio"] = float(np.clip(float(z_new["v"]), 0.02, 1.5)); probed["dampingRatio"] = z_new["src"]
+        cr = sk.get("crown_over_trunk") if str((sk.get("crown_over_trunk") or {}).get("src", "")).startswith("probe") else None
+        r.update(plant.levels(r["heightM"], cls, r["freqHz"], profiles.get(key), clip, crown_ratio=float(cr["v"]) if cr else None))
+        if cr:
+            probed["crownFreqHz"] = cr["src"]
+        if probed:
+            r["probed"] = probed
         r["class"] = cls
 
     def add_slice(name, spec):
@@ -545,7 +566,7 @@ def build(bundle: Path, run: Path | None = None, wind_n: int = 128, wind_size_m:
             continue
         own = fitted.get(key)
         models[key] = add_slice(key, own) if own is not None else kinds.get(e["sway"], 0)
-    n_fit = sum(1 for s in skeletons.values() if (s.get("fit") or {}).get("source") == "video")
+    n_fit = sum(1 for s in skeletons.values() if "video" in str((s.get("fit") or {}).get("source") or ""))
     n_dyn = sum(1 for s in skeletons.values() if isinstance((s.get("fit") or {}).get("evidence"), dict))
     n_crown = sum(1 for s in slices if s.get("crownAmpRad", 0) > 0)
     n_clip = sum(1 for s in slices if s.get("clip"))

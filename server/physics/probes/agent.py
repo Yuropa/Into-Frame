@@ -24,17 +24,16 @@ SCHEMA = {
         "tempo": {"type": "string", "enum": ["real-time", "slow motion", "fast", "cannot tell"]},
         "slowdown": {"type": "number", "description": "How many times slower than real life it plays (1 = real time)."},
         "size_of_motion": {"type": "string", "enum": ["too small", "about right", "exaggerated", "far exaggerated", "n/a"]},
-        "trust": {"type": "object", "properties": {
-            "ratio": {"type": "boolean", "description": "Ratios within the clip (bounce heights, decay per swing) can be believed."},
-            "angle": {"type": "boolean", "description": "Poses (how far it leans, where it bends) can be believed as a limit."},
-            "timing": {"type": "boolean", "description": "Anything in seconds can be believed."}},
-            "required": ["ratio", "angle", "timing"]},
+        # flat, not one nested object: nested booleans came back as broken text (seen 18 Dec)
+        "trust_ratio": {"type": "boolean", "description": "Ratios within the clip (bounce heights, decay per swing, a period against the red ball's fall, how deep it floats) can be believed."},
+        "trust_angle": {"type": "boolean", "description": "Poses (how far it leans, where it bends) can be believed as a limit."},
+        "trust_timing": {"type": "boolean", "description": "Anything in seconds can be believed."},
         "decision": {"type": "string", "enum": ["accept", "retry", "reject"],
                      "description": "accept: use the proposed changes that the trust flags allow. retry: the clip missed the question but a better prompt could get it. reject: this question cannot be answered this way for this object."},
         "retry_prompt": {"type": "string", "description": "For retry: the full replacement prompt for the video model (the object, the event, physical terms). Empty otherwise."},
         "note": {"type": "string"},
     },
-    "required": ["same_object", "answers_question", "plausible", "tempo", "slowdown", "size_of_motion", "trust", "decision", "retry_prompt", "note"],
+    "required": ["same_object", "answers_question", "plausible", "tempo", "slowdown", "size_of_motion", "trust_ratio", "trust_angle", "trust_timing", "decision", "retry_prompt", "note"],
 }
 SYSTEM = (
     "You check generated video clips used to set physics parameters for objects in a 3D scene. Each clip was made by an "
@@ -43,7 +42,9 @@ SYSTEM = (
     "the clip answers the question, which kinds of reading deserve trust, and whether to accept the proposed changes, "
     "ask for one more clip with a better prompt, or give up on this question."
 )
-TRUST_FOR = {"ratio": "ratio", "count": "ratio", "angle": "angle", "threshold": "ratio", "clock": "timing", "shape": "angle"}
+# clock_ref: a period of the object over the fall of a ball in the same clip: a ratio of two durations
+# there, so trusted as a ratio is (the ball's own fall was checked against a parabola first)
+TRUST_FOR = {"ratio": "ratio", "count": "ratio", "angle": "angle", "threshold": "ratio", "clock": "timing", "shape": "angle", "clock_ref": "ratio"}
 
 
 def review(block: dict, result: dict, sheet, cache_dir: Optional[Path], model_id: str = MODEL, no_api: bool = False) -> dict:
@@ -59,21 +60,43 @@ def review(block: dict, result: dict, sheet, cache_dir: Optional[Path], model_id
         f"Measured: {json.dumps(reading)[:2200]}\n"
         f"Proposed changes: {json.dumps([dict(path='.'.join(u['path']), value=u['value'], kind=u['kind'], note=u.get('note')) for u in result.get('updates') or []])[:1500]}\n\n"
         "The first frame is a flat drawing; the video model usually repaints the backdrop and floor and relights the object. That is "
-        "expected. A striped staff at the left is a ruler (half-metre bands)."
+        "expected. A striped staff at the left is a ruler (half-metre bands). A small red ball, where drawn, is a clock: it should "
+        "fall freely from rest to the floor or the water like any dropped ball; whether it does is part of whether the clip can be trusted. "
+        "Where a spectrogram of the soundtrack is shown under the frames, it is the clip's sound: judge the blows from it. "
+        "A clip often leaves an object where the first frame drew it; say so in the note when you see that."
     )
     buf = io.BytesIO(); sheet.save(buf, format="JPEG", quality=80)
-    key = hashlib.sha256(json.dumps([model_id, SYSTEM, user, hashlib.sha256(buf.getvalue()).hexdigest()], sort_keys=True).encode()).hexdigest()[:20]
+    key = hashlib.sha256(json.dumps([model_id, SYSTEM, user, SCHEMA, hashlib.sha256(buf.getvalue()).hexdigest()], sort_keys=True).encode()).hexdigest()[:20]
     cache = Path(cache_dir) / f"review_{key}.json" if cache_dir else None
     if cache is not None and cache.is_file():
         rec = json.loads(cache.read_text()); rec["cached"] = True
         return rec
-    reply = PlanModel(model_id, no_api=no_api).read_photo(sheet, SYSTEM, user, TOOL, SCHEMA, max_tokens=1200,
-                                                          purpose="Record whether this clip answers the question and what to do with its readings.")
-    rec = dict(reply=reply.data, model=reply.model, usd=round(float(reply.usd), 4), cached=False, by="agent")
+    usd = 0.0
+    for _ in range(2):                              # a call that came back without a decision is asked once more
+        reply = PlanModel(model_id, no_api=no_api).read_photo(sheet, SYSTEM, user, TOOL, SCHEMA, max_tokens=1600,
+                                                              purpose="Record whether this clip answers the question and what to do with its readings.")
+        usd += float(reply.usd or 0.0)
+        if (reply.data or {}).get("decision") in ("accept", "retry", "reject"):
+            break
+    rec = dict(reply=tidy(reply.data), model=reply.model, usd=round(usd, 4), cached=False, by="agent")
     if cache is not None:
         cache.parent.mkdir(parents=True, exist_ok=True)
         cache.write_text(json.dumps(rec, indent=1))
     return rec
+
+
+def tidy(reply) -> dict:
+    """The reply with its trust flags gathered as {"ratio", "angle", "timing"}; flags that came
+    back as text (a malformed call) read as false, and so does a missing decision."""
+    r = dict(reply or {})
+    t = r.get("trust") if isinstance(r.get("trust"), dict) else {}
+    for k in ("ratio", "angle", "timing"):
+        v = r.pop(f"trust_{k}", t.get(k, False))
+        t[k] = v is True
+    r["trust"] = t
+    if r.get("decision") not in ("accept", "retry", "reject"):
+        r["decision"] = "reject"; r["note"] = "(reply had no valid decision) " + str(r.get("note") or "")
+    return r
 
 
 def by_rule(result: dict) -> dict:
