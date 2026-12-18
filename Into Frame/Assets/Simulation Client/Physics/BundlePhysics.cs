@@ -337,15 +337,6 @@ public class BundlePhysics : MonoBehaviour
 
     readonly Dictionary<int, IFBoat> _boats = new Dictionary<int, IFBoat>();
 
-    /// <summary>How many boats the water moves (0: no reset to offer).</summary>
-    public int BoatCount => _boats.Count;
-
-    /// <summary>Every boat back where the scene put it (IFBoat.Reset).</summary>
-    public void ResetBoats()
-    {
-        foreach (var boat in _boats.Values) boat.Reset();
-    }
-
     /// <summary>Move a boat by what acts on it (IFBoat) for dt seconds; path null: it is moored at
     /// rest. GL frame, radians. Null: the water does not float this mover.</summary>
     public IFBoat Sail(int moverIndex, List<Vector2> path, List<float> cum, float speed, Vector3 restGL, float restYaw, float dt)

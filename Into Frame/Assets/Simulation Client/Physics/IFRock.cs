@@ -12,6 +12,14 @@ public static class IFRock
     static readonly Mesh[] _meshes = new Mesh[Shapes];
     static readonly float[] _volumes = new float[Shapes];      // at radius 1
     static Material _material;
+    static readonly System.Collections.Generic.List<GameObject> _thrown = new System.Collections.Generic.List<GameObject>();
+
+    /// <summary>Every rock thrown so far that is still about, gone (a reset of the scene).</summary>
+    public static void ClearThrown()
+    {
+        foreach (var go in _thrown) if (go != null) Object.Destroy(go);
+        _thrown.Clear();
+    }
     static MaterialPropertyBlock _tint;
 
     /// <summary>A rock of about this radius (m): mesh, renderer and convex collider, no Rigidbody.</summary>
@@ -21,6 +29,8 @@ public static class IFRock
         if (_meshes[k] == null) { _meshes[k] = BuildMesh(1000 + 37 * k); _volumes[k] = IFBody.Volume(_meshes[k]); }
         volumeM3 = _volumes[k] * radiusM * radiusM * radiusM;
         var go = new GameObject("thrown rock");
+        _thrown.RemoveAll(g => g == null);
+        _thrown.Add(go);
         go.transform.localScale = Vector3.one * radiusM;
         go.transform.rotation = Random.rotation;
         go.AddComponent<MeshFilter>().sharedMesh = _meshes[k];

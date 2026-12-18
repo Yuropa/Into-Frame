@@ -124,7 +124,7 @@ public class BundleTestOverlay : MonoBehaviour
             if (kb.f1Key.wasPressedThisFrame) _help = !_help;
             if (kb.mKey.wasPressedThisFrame && !_picker) IFSound.Muted = !IFSound.Muted;
             if (kb.pKey.wasPressedThisFrame && !_picker && _cover < 1f) _photo.Show(!_photo.Shown);
-            if (kb.bKey.wasPressedThisFrame && !_picker && Boats > 0) loader.Physics.ResetBoats();
+            if (kb.f5Key.wasPressedThisFrame && !_picker) ResetScene();
         }
         if (pad != null)
         {
@@ -203,10 +203,10 @@ public class BundleTestOverlay : MonoBehaviour
         var under = new Rect(r.x, BarH + 8f, 190f, 38f);
         r = Right(ref x, SiteGui.ButtonWidth("Scenes", "Tab"), y, h);
         if (SiteGui.Button(r, "Scenes", "Tab", Key.Tab, _picker)) SetPicker(!_picker);
-        if (Boats > 0)
+        if (_current != "")
         {
-            r = Right(ref x, SiteGui.ButtonWidth("Reset boats", "B"), y, h);
-            if (SiteGui.Button(r, "Reset boats", "B", Key.B)) loader.Physics.ResetBoats();
+            r = Right(ref x, SiteGui.ButtonWidth("Reset", "F5"), y, h);
+            if (SiteGui.Button(r, "Reset", "F5", Key.F5)) ResetScene();
         }
 
         if (!_photo.Shown || _picker || _help) return;
@@ -362,14 +362,21 @@ public class BundleTestOverlay : MonoBehaviour
         new[] { "Click", "push, or poke the water", "right trigger" },
         new[] { "Right hold", "pick up a loose thing", "left trigger" },
         new[] { "T", "throw a rock; with Shift, harder", "Y" },
-        new[] { "B", "boats back where they started", "" },
+        new[] { "F5", "reset: the scene as it was when it opened", "" },
         new[] { "Wind" },
         new[] { "[ ]", "slower, faster", "D-pad down, up" },
         new[] { ", .", "turn it", "D-pad left, right" },
         new[] { "G H", "a gust; calm", "shoulders" },
     };
 
-    int Boats => loader != null && loader.Physics != null ? loader.Physics.BoatCount : 0;
+    /// <summary>The scene as it was when it opened: the same bundle loaded again, so every boat,
+    /// loose object, plant, the water, the wind and the view start over; thrown rocks are gone.</summary>
+    public void ResetScene()
+    {
+        if (_current == "" || (loader != null && loader.Loading)) return;
+        IFRock.ClearThrown();
+        LoadBundle(_current);
+    }
 
     void DrawHelp()
     {
