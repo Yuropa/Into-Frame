@@ -1,0 +1,196 @@
+{
+ "format": 1,
+ "name": "Mount Rainier",
+ "slug": "mount-rainier",
+ "run": "run",
+ "round": "",
+ "built": "2026-12-18T12:08:52+00:00",
+ "camera": {
+  "position": [
+   0.003,
+   0.0023,
+   0.0063
+  ],
+  "forward": [
+   0.00142,
+   -0.000144,
+   0.999999
+  ],
+  "up": [
+   -0.000521,
+   1.0,
+   0.000145
+  ],
+  "fovYDeg": 40.303,
+  "aspect": 1.5,
+  "eyeHeightM": 0.978,
+  "walkRadiusM": 3.0
+ },
+ "sky": {
+  "image": "sky.jpg",
+  "yawDeg": -0.08133374032558675,
+  "driftDegS": -0.03,
+  "cone": {
+   "image": "sky_cone.jpg",
+   "rect": [
+    0.41189,
+    0.371019,
+    0.58811,
+    0.628981
+   ]
+  }
+ },
+ "env": "env.glb",
+ "water": null,
+ "waterCone": null,
+ "models": {
+  "category_mesh_tree_2": "models/category_mesh_tree_2.glb",
+  "category_mesh_flower_6_v2": "models/category_mesh_flower_6_v2.glb",
+  "category_mesh_flower_1_far": "models/category_mesh_flower_1_far.glb",
+  "category_mesh_flower_5_v1_far": "models/category_mesh_flower_5_v1_far.glb",
+  "category_mesh_flower_3_v2": "models/category_mesh_flower_3_v2.glb",
+  "category_mesh_flower_3": "models/category_mesh_flower_3.glb",
+  "category_mesh_tree_2_v2": "models/category_mesh_tree_2_v2.glb",
+  "category_mesh_flower_1_v2_far": "models/category_mesh_flower_1_v2_far.glb",
+  "category_mesh_flower_4_v2": "models/category_mesh_flower_4_v2.glb",
+  "category_mesh_tree_2_v1": "models/category_mesh_tree_2_v1.glb",
+  "category_mesh_flower_3_v3_far": "models/category_mesh_flower_3_v3_far.glb",
+  "category_mesh_tree_0_v1": "models/category_mesh_tree_0_v1.glb",
+  "category_mesh_flower_1_v2": "models/category_mesh_flower_1_v2.glb",
+  "category_mesh_flower_0_v3": "models/category_mesh_flower_0_v3.glb",
+  "category_mesh_flower_4_v3": "models/category_mesh_flower_4_v3.glb",
+  "category_mesh_tree_0_v2": "models/category_mesh_tree_0_v2.glb",
+  "category_mesh_flower_5_v3_far": "models/category_mesh_flower_5_v3_far.glb",
+  "category_mesh_flower_6_v3": "models/category_mesh_flower_6_v3.glb",
+  "category_mesh_flower_3_v1": "models/category_mesh_flower_3_v1.glb",
+  "category_mesh_flower_4_v1": "models/category_mesh_flower_4_v1.glb",
+  "category_mesh_flower_0": "models/category_mesh_flower_0.glb",
+  "category_mesh_flower_5_v2_far": "models/category_mesh_flower_5_v2_far.glb",
+  "category_mesh_flower_1_v3_far": "models/category_mesh_flower_1_v3_far.glb",
+  "category_mesh_flower_5_far": "models/category_mesh_flower_5_far.glb",
+  "category_mesh_flower_1_v1": "models/category_mesh_flower_1_v1.glb",
+  "category_mesh_flower_0_v2": "models/category_mesh_flower_0_v2.glb",
+  "category_mesh_flower_3_v2_far": "models/category_mesh_flower_3_v2_far.glb",
+  "category_mesh_tree_0": "models/category_mesh_tree_0.glb",
+  "category_mesh_flower_5_v3": "models/category_mesh_flower_5_v3.glb",
+  "category_mesh_flower_3_v1_far": "models/category_mesh_flower_3_v1_far.glb",
+  "category_mesh_tree_1_v1": "models/category_mesh_tree_1_v1.glb",
+  "category_mesh_flower_6": "models/category_mesh_flower_6.glb",
+  "category_mesh_tree_1": "models/category_mesh_tree_1.glb",
+  "category_mesh_flower_4": "models/category_mesh_flower_4.glb",
+  "category_mesh_flower_3_v3": "models/category_mesh_flower_3_v3.glb",
+  "category_mesh_flower_3_far": "models/category_mesh_flower_3_far.glb",
+  "category_mesh_flower_1_v3": "models/category_mesh_flower_1_v3.glb",
+  "category_mesh_flower_6_v1": "models/category_mesh_flower_6_v1.glb",
+  "category_mesh_flower_1": "models/category_mesh_flower_1.glb",
+  "category_mesh_flower_0_v1": "models/category_mesh_flower_0_v1.glb"
+ },
+ "instances": "instances.json",
+ "grass": {
+  "file": "grass.bin",
+  "count": 25000,
+  "bladesNear": 14,
+  "bladesFar": 3,
+  "bladeWidthM": 0.007,
+  "segments": 4,
+  "sway": "grass_field"
+ },
+ "terrain": {
+  "detail": {
+   "image": "terrain_detail.jpg",
+   "periodM": 4.0,
+   "gain": 1.0
+  }
+ },
+ "motion": {
+  "wind": {
+   "dir": [
+    0.38448,
+    -0.923133
+   ],
+   "speedMs": 0.84,
+   "gustiness": 0.2
+  },
+  "water": null,
+  "vegetation": {
+   "category_mesh_flower_3": {
+    "amplitudeRad": 0.08901,
+    "frequencyHz": 1.0,
+    "heightM": 0.66
+   },
+   "category_mesh_flower_0": {
+    "amplitudeRad": 0.13352,
+    "frequencyHz": 1.4,
+    "heightM": 0.34
+   },
+   "category_mesh_flower_4": {
+    "amplitudeRad": 0.10385,
+    "frequencyHz": 1.1,
+    "heightM": 0.47
+   },
+   "category_mesh_tree_2": {
+    "amplitudeRad": 0.01484,
+    "frequencyHz": 0.35,
+    "heightM": 9.0
+   },
+   "category_mesh_tree_0": {
+    "amplitudeRad": 0.01484,
+    "frequencyHz": 0.35,
+    "heightM": 9.97
+   },
+   "category_mesh_tree_1": {
+    "amplitudeRad": 0.0178,
+    "frequencyHz": 0.3,
+    "heightM": 9.0
+   },
+   "category_mesh_flower_1": {
+    "amplitudeRad": 0.11868,
+    "frequencyHz": 1.2,
+    "heightM": 0.4
+   },
+   "category_mesh_flower_5": {
+    "amplitudeRad": 0.11868,
+    "frequencyHz": 1.2,
+    "heightM": 0.42
+   },
+   "category_mesh_flower_6": {
+    "amplitudeRad": 0.11868,
+    "frequencyHz": 1.2,
+    "heightM": 0.39
+   },
+   "grass_field": {
+    "amplitudeRad": 0.17802,
+    "frequencyHz": 1.4,
+    "heightM": 0.0
+   }
+  }
+ },
+ "light": {
+  "sunDir": [
+   0.908017,
+   0.342021,
+   0.241922
+  ],
+  "sunColor": [
+   1.0,
+   0.6745,
+   0.2745
+  ],
+  "sunIntensity": 2.0,
+  "ambient": [
+   0.35168,
+   0.61878,
+   0.66059
+  ],
+  "exposure": 1.0
+ },
+ "bytes": 49251414,
+ "physics": {
+  "file": "physics.json",
+  "version": 2
+ },
+ "sounds": {
+  "file": "sounds.json",
+  "version": 1
+ }
+}
