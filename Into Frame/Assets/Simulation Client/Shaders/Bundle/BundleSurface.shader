@@ -23,6 +23,7 @@ Shader "IntoFrame/Bundle/Surface"
         _IFHazed ("Air drawn over it (0/1)", Float) = 0
         _DetailMap ("Terrain detail (linear data, REPEAT)", 2D) = "gray" {}
         _Detail ("Terrain detail (mode, period m, gain, 0)", Vector) = (0, 4, 1, 0)
+        _IFDent ("Ground that shows its dents (0/1, Physics/IFGround.cs)", Float) = 0
     }
     SubShader
     {
@@ -60,6 +61,7 @@ Shader "IntoFrame/Bundle/Surface"
             #include "BundleCommon.hlsl"
             #include "PhysicsCommon.hlsl"
             #include "LightingCommon.hlsl"
+            #include "GroundDent.hlsl"
 
             TEXTURE2D(_IF_LightMap); SAMPLER(sampler_IF_LightMap);   // the ground's baked sun (r) and sky (g)
             
@@ -85,6 +87,7 @@ Shader "IntoFrame/Bundle/Surface"
                 float  _IFShade, _IFHazed;
                 float4 _Detail;
                 float4 _BaseMap_TexelSize;
+                float  _IFDent;
             CBUFFER_END
 
             // The terrain detail (docs/viewer/terrain.glsl, translated to TerrainCommon.hlsl): the
@@ -189,6 +192,9 @@ Shader "IntoFrame/Bundle/Surface"
                 rgb *= lerp(float3(1.0, 1.0, 1.0), if_light_mod(_IF_Tone.rgb, i.light.x, i.light.y, shadowLit, i.light.z), _IFShade);
                 if (_IFHazed > 0.5) rgb = if_haze(rgb, distance(_WorldSpaceCameraPos, i.positionWS), _IF_Haze);
             #endif
+                // The ground's dents and heaps (GroundDent.hlsl): new relief the photograph never saw,
+                // so it shades the unlit overlays as well as the lit terrain.
+                if (_IFDent > 0.5) rgb *= IF_GroundDentShade(i.positionWS, i.normalWS);
                 return half4(rgb * _IF_Exposure, c.a);
             }
             ENDHLSL
@@ -231,6 +237,7 @@ Shader "IntoFrame/Bundle/Surface"
                 float  _IFShade, _IFHazed;
                 float4 _Detail;
                 float4 _BaseMap_TexelSize;
+                float  _IFDent;
             CBUFFER_END
 
             struct SAttributes

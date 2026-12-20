@@ -44,6 +44,9 @@ public class BundlePhysics : MonoBehaviour
     public readonly List<SwaySample> swaySamples = new List<SwaySample>();
 
     object _phys;
+    object _ground;          // physics.json "ground": what the ground is made of and how it gives (IFGround)
+    byte[] _groundBin;
+    public IFGround Ground { get; private set; }
     Dictionary<string, object> _bodies, _swayModels, _skeletons, _objects;
     List<object> _slices;
     Transform _colliders, _dynamics;
@@ -51,9 +54,12 @@ public class BundlePhysics : MonoBehaviour
     readonly Dictionary<string, PhysicsMaterial> _materials = new Dictionary<string, PhysicsMaterial>();
     float _stepWas, _bounceWas;
 
-    public static BundlePhysics Build(GameObject root, object phys, byte[] windBin, byte[] waterBin, float dynamicBelowKg, bool debugView)
+    public static BundlePhysics Build(GameObject root, object phys, byte[] windBin, byte[] waterBin, float dynamicBelowKg, bool debugView,
+                                      byte[] groundBin = null)
     {
         var bp = root.AddComponent<BundlePhysics>();
+        bp._ground = BundleJson.Obj(phys, "ground");
+        bp._groundBin = groundBin;
         bp.dynamicBelowKg = dynamicBelowKg;
         bp._phys = phys;
         bp._bodies = BundleJson.Obj(phys, "bodies") ?? new Dictionary<string, object>();
@@ -128,6 +134,18 @@ public class BundlePhysics : MonoBehaviour
         Debug.Log($"[BundlePhysics] wind {(bp.Wind != null && bp.Wind.Ready ? $"{bp.Wind.Size}x{bp.Wind.Size} at {bp.Wind.CellSize:F2} m" : "analytic")}, " +
                   $"{bp._slices.Count} sway slice(s), water {(bp.Water != null ? $"{bp.Water.Size}x{bp.Water.Size} at {bp.Water.CellSize:F2} m, {bp.Water.bodies.Count} floating" : "none")}");
         return bp;
+    }
+
+    /// <summary>The loader's terrain, with its collider: it takes the ground's dents when the bundle
+    /// says what the ground is made of (FORMAT "physics.ground") and some of it is soft.</summary>
+    public void GroundUnder(GameObject terrain)
+    {
+        if (_ground == null || _groundBin == null || Ground != null) return;
+        var col = terrain.GetComponent<Collider>();
+        if (col == null) return;
+        var g = terrain.AddComponent<IFGround>();
+        if (g.Init(_ground, _groundBin, transform, col)) Ground = g;
+        else Destroy(g);
     }
 
     // ── what the loader asks while it places things ────────────────────────────

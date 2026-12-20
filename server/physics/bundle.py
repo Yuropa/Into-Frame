@@ -635,6 +635,15 @@ def build(bundle: Path, run: Path | None = None, wind_n: int = 128, wind_size_m:
     out = {"version": 2, "frame": "GL", "wind": wind_json, "water": water_json,
            "sway": {"slices": slices, "kinds": kinds, "models": models, "gain": 1.0, "levels": ["trunk", "crown", "flutter"]},
            "skeletons": skeletons, "bodies": rigid, "objects": objects}
+    # ── ground: what the ground round the viewer is made of and how it gives (physics/ground.py) ──
+    try:
+        from physics import ground as _ground
+        saved_ground = (json.loads(Path(blocks).read_text()).get("ground") if blocks else _load_ground(run))
+        gsec = _ground.bundle_section(bundle, run, (float(cam[0]), float(cam[2])), saved_ground, log=log)
+        if gsec is not None:
+            out["ground"] = gsec
+    except Exception as exc:  # noqa: BLE001 -- a bundle without it plays on rigid ground
+        log(f"physics: ground not written ({type(exc).__name__}: {exc})")
     (bundle / "physics.json").write_text(json.dumps(out, separators=(",", ":")))
     entry = {"file": "physics.json", "version": 2}
     manifest["physics"] = entry
@@ -677,6 +686,20 @@ def _load_blocks(run) -> dict:
         return json.loads(max(cands, key=lambda c: c.stat().st_mtime).read_text()).get("objects") or {}
     except Exception:  # noqa: BLE001
         return {}
+
+
+def _load_ground(run) -> dict | None:
+    """The ground section of the run's newest physics_objects.json (physics/ground.py), or None."""
+    if run is None:
+        return None
+    run = Path(run)
+    cands = [c for c in [run / "physics_objects.json"] + sorted(run.glob("*/physics_objects.json")) if c.is_file()]
+    if not cands:
+        return None
+    try:
+        return json.loads(max(cands, key=lambda c: c.stat().st_mtime).read_text()).get("ground")
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _load_skeletons(run) -> dict:

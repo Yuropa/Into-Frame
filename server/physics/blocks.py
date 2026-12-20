@@ -511,6 +511,12 @@ def build_run(run_dir: Path, out_dir: Path, cache_dir: Path, use_api: bool = Tru
             agent["error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
             log(f"physics blocks: agent not used ({agent['error']})")
     doc = dict(version=SCHEMA_VERSION, run=run_dir.name, objects=blocks, agent=agent, summary=summary(blocks, agent))
+    try:
+        # the ground's own materials and how they give under a load (physics/ground.py)
+        from physics import ground as _ground
+        doc["ground"] = _ground.blocks_for(run_dir, log=log)
+    except Exception as exc:  # noqa: BLE001 -- the objects stand without it
+        log(f"physics blocks: ground not written ({type(exc).__name__}: {exc})")
     (out_dir / "physics_objects.json").write_text(json.dumps(strip_tracks(doc), indent=1))
     return doc
 

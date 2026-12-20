@@ -212,6 +212,30 @@ clock. Its falls were parabolas in 3 of 8 clips, at 1.5 to 2.3 clip seconds per 
 and a pendulum three times as long swung only 1.35 times slower where physics says 1.73. So
 frequencies stay with physical scaling and damping with the agent.
 
+## Soft ground (20 Dec, uncompiled)
+
+`IFGround.cs` on the terrain's collider deforms the ground under every contact of every
+Rigidbody: a thrown rock, a bench knocked over, anything later. The bundle's `physics.ground`
+(FORMAT.md) says what each cell round the viewer is made of and gives each material its numbers;
+one contact-pressure model turns them into a dent (`server/physics/ground.py` has it with its
+sources). Resting or sliding bodies press to the depth where the ground carries their weight
+(trails as they roll); impacts press until the plastic work takes the energy the bounce does not
+return. The pushed volume heaps round the dent, the grains slump to their angle of repose, a
+wet ground may flow back. Rock and paving carry no deformation and stay as they were.
+
+- The physics: contact modification (`Physics.ContactModifyEvent`) lowers each terrain contact
+  by the dent under it, so a body settles into its dent, and gives it that ground's bounce and
+  friction. Only the terrain collider has modifiable contacts.
+- The look: `_IF_GroundDent` (RGHalf, 3 cm cells over 24 m round the capture point; height and
+  packed-surface darkening), uploaded from the CPU at most 20 times a second while it changes
+  (never read back). `GroundDent.hlsl` shades the terrain and its photographed overlays by the
+  dent's own normal under the scene's sun and sky; the mesh is not moved (its triangles are
+  far wider than a stone's dent).
+- Reset (Home) reloads the bundle and the dents go with it.
+- To check: throw rocks (the interactor) onto a beach or meadow: a dent with a rim where each
+  lands, a furrow where it rolls, the rock sitting in it; none on rock or paving. The console
+  says `[IFGround] 512x512 cells ... N% of it soft` when it is on.
+
 ## Fallbacks (each logs one warning)
 
 - No compute shader support, or the `.compute` files not found: the wind is the analytic gust
@@ -232,7 +256,11 @@ The most likely places, in order:
    `(int)` slice index into them, and `_SliceB[32]` / `Turbulence()` in `WindSim.compute`.
    `SAMPLE_TEXTURE2D_ARRAY_LOD` in `PhysicsCommon.hlsl`; typed loads in the compute
    files (`Texture2D<float4>` read with `tex[int2]`, written through `RWTexture2D<float4>`).
-5. `Shader.Find("IntoFrame/Physics/DebugField")` returns null in a build unless the shader is in
+5. `IFGround.cs`: `Physics.ContactModifyEvent` / `ContactModifyEventCCD` with
+   `NativeArray<ModifiableContactPair>` (`GetPoint`, `GetSeparation`, `SetSeparation`,
+   `SetBounciness`, `SetStaticFriction`, `SetDynamicFriction`) and `Collider.hasModifiableContacts`;
+   `Collision.GetContacts(List<ContactPoint>)`; `Texture2D.SetPixelData(ushort[], 0)` on RGHalf.
+6. `Shader.Find("IntoFrame/Physics/DebugField")` returns null in a build unless the shader is in
    Always Included Shaders; the debug maps then draw raw.
 
 To rule the physics out when something else breaks: untick **Physics** on the loader. Every

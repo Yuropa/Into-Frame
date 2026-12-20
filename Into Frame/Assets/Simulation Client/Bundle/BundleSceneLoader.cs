@@ -276,7 +276,7 @@ public class BundleSceneLoader : MonoBehaviour
         var physEntry = BundleJson.Obj(manifest, "physics");
         if (physics && physEntry != null)
         {
-            byte[] pj = null, windBin = null, waterBin = null;
+            byte[] pj = null, windBin = null, waterBin = null, groundBin = null;
             yield return FetchSoft(baseUrl + BundleJson.S(physEntry, "file", "physics.json"), b => pj = b);
             if (token != _loadToken) yield break;
             object phys = null;
@@ -291,8 +291,10 @@ public class BundleSceneLoader : MonoBehaviour
                 string qf = BundleJson.S(BundleJson.Obj(phys, "water"), "file");
                 if (wf != null) yield return FetchSoft(baseUrl + wf, b => windBin = b);
                 if (qf != null) yield return FetchSoft(baseUrl + qf, b => waterBin = b);
+                string gf = BundleJson.S(BundleJson.Obj(phys, "ground"), "file");
+                if (gf != null) yield return FetchSoft(baseUrl + gf, b => groundBin = b);
                 if (token != _loadToken) yield break;
-                try { _physics = BundlePhysics.Build(_root, phys, windBin, waterBin, dynamicBelowKg, physicsDebug); }
+                try { _physics = BundlePhysics.Build(_root, phys, windBin, waterBin, dynamicBelowKg, physicsDebug, groundBin); }
                 catch (Exception e) { Debug.LogWarning($"[BundleSceneLoader] physics not built: {e.Message}\n{e.StackTrace}"); _physics = null; }
             }
         }
@@ -617,6 +619,7 @@ public class BundleSceneLoader : MonoBehaviour
             bool ground = role == "terrain" || role == "terrainOverlay" || role == "wall" || role == "formation";
             m.SetFloat("_IFShade", lit ? BundleJson.F(p.extras, "shade", ground ? 1f : 0f) : 0f);
             m.SetFloat("_IFHazed", lit && BundleJson.B(p.extras, "hazed", role == "terrain") ? 1f : 0f);
+            m.SetFloat("_IFDent", role == "terrain" || role == "terrainOverlay" ? 1f : 0f);   // the ground's dents (GroundDent.hlsl)
             if (p.mesh.HasVertexAttribute(VertexAttribute.TexCoord3)) m.EnableKeyword("_IF_LIGHT_ATTR");
             // The terrain detail (terrain.glsl): 1 the base terrain, 2 an overlay drawn from a photograph.
             int detailMode = BundleJson.I(p.extras, "detail", 0);
@@ -642,7 +645,11 @@ public class BundleSceneLoader : MonoBehaviour
         r.shadowCastingMode = cast;
         r.receiveShadows = receive;
         _owned.Add(mesh);
-        if (tag == "terrain") go.AddComponent<MeshCollider>().sharedMesh = mesh;   // to stand and teleport on
+        if (tag == "terrain")
+        {
+            go.AddComponent<MeshCollider>().sharedMesh = mesh;   // to stand and teleport on
+            if (_physics != null) _physics.GroundUnder(go);       // soft ground takes dents (IFGround)
+        }
         return go;
     }
 
