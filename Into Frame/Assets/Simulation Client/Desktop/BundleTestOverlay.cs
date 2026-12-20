@@ -17,8 +17,9 @@ public class BundleTestOverlay : MonoBehaviour
     public DesktopFlyController rig;
 
     public string publishedBase = "https://yuropa.github.io/Into-Frame/viewer/scenes/";
-    // For now only these three; the other bundles stay on disk (impressionist-paris, irises, san-francisco, iceland).
-    public string[] slugs = { "paris", "shark-fin", "mount-rainier" };
+    // The three published scenes, then the latest round's test builds of them; the other bundles stay on disk
+    // (impressionist-paris, irises, san-francisco, iceland).
+    public string[] slugs = { "paris", "shark-fin", "mount-rainier", "paris-test", "shark-fin-test", "mount-rainier-test" };
 
     bool _picker, _help, _onUi;
     bool _useRepoCopy;
