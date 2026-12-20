@@ -1,4 +1,4 @@
-"""Clips for probes: image-to-video with a named backend (`ltx2` | `wan22_5b` | `cogvideox_5b`), one generator
+"""Clips for probes: image-to-video with a named backend (`ltx2` | `wan22_5b` | `cogvideox_5b` | `cosmos2_5_2b`), one generator
 kept open across clips, each clip cached by what was asked and by which model made it."""
 from __future__ import annotations
 
@@ -24,6 +24,9 @@ class ClipMaker:
         if self.video_model == "cogvideox_5b":       # the model's own length and rate: 49 frames at 8 fps, 50 steps
             from pipeline.video_generation.cogvideox_client import FPS, FRAMES
             self.frames, self.fps, self.steps = FRAMES, FPS, max(int(steps), 50)
+        elif self.video_model == "cosmos2_5_2b":     # the model's own: 93 frames at 16 fps, 36 steps
+            from pipeline.video_generation.cosmos_client import FPS, FRAMES, STEPS
+            self.frames, self.fps, self.steps = FRAMES, FPS, max(int(steps), STEPS)
         self._gen = None
         self.seconds = 0.0
         self.made = 0

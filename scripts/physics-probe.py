@@ -55,7 +55,7 @@ def main():
     dl = sub.add_parser("download", help="fetch a video backend's weights with the pipeline's own mechanism"); dl.add_argument("--video-model", default="wan22_5b")
     for p in (c, r):
         p.add_argument("--frames", type=int, default=97); p.add_argument("--steps", type=int, default=30)
-        p.add_argument("--video-model", default="ltx2", choices=["ltx2", "wan22_5b", "cogvideox_5b"])
+        p.add_argument("--video-model", default="ltx2", choices=["ltx2", "wan22_5b", "cogvideox_5b", "cosmos2_5_2b"])
         p.add_argument("--device", default=None, help="e.g. cuda:1 (physical index; default: the card with the most free memory)")
     a = ap.parse_args()
     if a.cmd == "download":

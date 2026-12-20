@@ -17,7 +17,7 @@ from typing import Optional
 REPO = "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
 # what diffusers loads; the repository's pictures and example image are left out
 FILES = "model_index.json,scheduler/*,text_encoder/*,tokenizer/*,transformer/*,vae/*"
-VIDEO_MODELS = ("ltx2", "wan22_5b", "cogvideox_5b")
+VIDEO_MODELS = ("ltx2", "wan22_5b", "cogvideox_5b", "cosmos2_5_2b")
 
 
 class Wan22VideoGenerator:
@@ -103,6 +103,9 @@ def make_generator(video_model: str, device, **ltx_kwargs):
     if video_model == "cogvideox_5b":
         from pipeline.video_generation.cogvideox_client import CogVideoXGenerator
         return CogVideoXGenerator(device)
+    if video_model == "cosmos2_5_2b":
+        from pipeline.video_generation.cosmos_client import CosmosGenerator
+        return CosmosGenerator(device)
     if video_model in (None, "", "ltx2"):
         from pipeline.video_generation.ltx2_client import LTX2VideoGenerator
         return LTX2VideoGenerator(device, **ltx_kwargs)
@@ -115,5 +118,8 @@ def model_names_for(video_model: Optional[str]) -> list[str]:
     if video_model == "cogvideox_5b":
         from pipeline.video_generation.cogvideox_client import CogVideoXGenerator
         return CogVideoXGenerator.model_names()
+    if video_model == "cosmos2_5_2b":
+        from pipeline.video_generation.cosmos_client import CosmosGenerator
+        return CosmosGenerator.model_names()
     from pipeline.video_generation.ltx2_client import LTX2VideoGenerator
     return LTX2VideoGenerator.model_names()
