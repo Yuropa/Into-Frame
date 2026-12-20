@@ -410,3 +410,48 @@ def harmonise_to_photo(panorama, cone: CapturedCone, layer=None, band_deg: float
     full = np.asarray(img, np.float32) / 255.0
     outv = np.clip(full ** 2.2 * np.exp(up), 0.0, 1.0) ** (1 / 2.2)
     return PILImage.fromarray(np.clip(outv * 255.0 + 0.5, 0, 255).astype(np.uint8)), info
+
+
+def repair_sky_lines(img, sky_mask=None, min_run: float = 1.0 / 32.0, ratio: float = 3.0, floor: float = 0.8):
+    """(image, rows repaired): thin horizontal lines across the sky taken out. The sky is painted in tiles and
+    bands, and where two of them meet a row or two can come out darker or lighter than both neighbours over a
+    long stretch -- seen from the ground a line, and looking up an arc across the whole sky (Shark Fin at 28
+    degrees, Paris's high view). A row is a line where, over at least min_run of the width, it stands off the
+    mean of the rows two above and two below by `ratio` times the usual such step nearby (and `floor` grey
+    levels); there it is redrawn from the rows either side of it, column by column. Only inside sky_mask
+    (True = sky, any resolution), when given. img: PIL; returns a PIL image of the same mode."""
+    import numpy as np
+    from PIL import Image as PILImage
+    from scipy.ndimage import uniform_filter1d, median_filter, binary_dilation
+    mode = img.mode
+    a = np.asarray(img.convert("RGB"), dtype=np.float32)
+    H, W = a.shape[:2]
+    L = a.mean(axis=2)
+    d2 = np.zeros_like(L)
+    d2[2:-2] = np.abs(L[2:-2] - 0.5 * (L[:-4] + L[4:]))
+    m = None
+    if sky_mask is not None:
+        m = np.asarray(PILImage.fromarray(np.asarray(sky_mask, dtype=np.uint8) * 255).resize((W, H), PILImage.NEAREST)) > 127
+        d2 = d2 * m
+    run = max(8, int(W * min_run))
+    score = uniform_filter1d(d2, run, axis=1, mode="wrap")
+    usual = median_filter(score, size=(21, 1), mode="nearest")
+    line = (score > ratio * usual) & (score > floor)
+    line = binary_dilation(line, structure=np.ones((3, 1), bool))
+    if m is not None:
+        line &= m
+    rows = np.flatnonzero(line.any(axis=1))
+    if rows.size == 0:
+        return img, 0
+    out = a.copy()
+    for c in np.flatnonzero(line.any(axis=0)):
+        bad = line[:, c]
+        good = np.flatnonzero(~bad)
+        if good.size < 2:
+            continue
+        idx = np.flatnonzero(bad)
+        for ch in range(3):
+            out[idx, c, ch] = np.interp(idx, good, a[good, c, ch])
+    res = PILImage.fromarray(np.clip(out, 0, 255).astype(np.uint8))
+    return (res.convert(mode) if mode != "RGB" else res), int(rows.size)
+
