@@ -145,7 +145,7 @@ def detect(tile: Image.Image, kinds: list[dict], m_per_px: float, device: str, c
     H, W = rgb.shape[:2]
     big = np.pad(rgb, ((0, crop), (0, crop), (0, 0)), mode="wrap")
     lo_m = 0.6 * min(k["size_m"][0] for k in kinds)
-    hi_m = 2.5 * max(k["size_m"][1] for k in kinds)      # a texture's things run larger than the survey guesses
+    hi_m = 4.0 * max(k["size_m"][1] for k in kinds)      # a texture's things run larger than the survey guesses
     lo_px, hi_px = np.pi * (lo_m / 2 / m_per_px) ** 2, np.pi * (hi_m / 2 / m_per_px) ** 2
     raw = None
     if raw_cache is not None and raw_cache.is_file():
@@ -200,16 +200,67 @@ def _outline(big, H, W, crop, stride, lo_px, hi_px, device, progress, points=32)
     return [raw[i] for i in keep]
 
 
-def _name(raw, rgb, kinds, m_per_px, device, min_prob, log, progress):
-    """CLIP names each outline among the kinds and the bare ground; the ground's, and the wrongly sized, are dropped."""
+def _lab(rgb: np.ndarray) -> np.ndarray:
+    """sRGB 0..255 (... x 3) -> CIE Lab (D65)."""
+    c = rgb.astype(np.float64) / 255.0
+    c = np.where(c > 0.04045, ((c + 0.055) / 1.055) ** 2.4, c / 12.92)
+    xyz = c @ np.array([[0.4124, 0.3576, 0.1805], [0.2126, 0.7152, 0.0722], [0.0193, 0.1192, 0.9505]]).T
+    xyz = xyz / np.array([0.95047, 1.0, 1.08883])
+    f = np.where(xyz > 0.008856, np.cbrt(xyz), 7.787 * xyz + 16 / 116)
+    return np.stack([116 * f[..., 1] - 16, 500 * (f[..., 0] - f[..., 1]), 200 * (f[..., 1] - f[..., 2])], -1)
+
+
+def contrast(f: dict, lab: np.ndarray) -> float:
+    """How far an outline stands out from the ground right round it: the CIE Lab distance between the mean
+    inside and the mean of a ring half its radius wide outside (the tile wraps). A stone, a tuft, a stick
+    stands out; a patch of the ground's own grain, a shadow's soft edge, does not."""
+    from scipy.ndimage import binary_dilation as _dil
+    H, W = lab.shape[:2]
+    m = f["mask"]
+    h, w = m.shape
+    r = max(2, int(round(0.5 * np.sqrt(f["area"] / np.pi))))
+    big = np.pad(m, r)
+    ring = _dil(big, iterations=r) & ~big
+    ys, xs = np.nonzero(big)
+    ry, rx = np.nonzero(ring)
+    oy, ox = f["y"] - r, f["x"] - r
+    inside = lab[(ys + oy) % H, (xs + ox) % W]
+    around = lab[(ry + oy) % H, (rx + ox) % W]
+    if len(inside) == 0 or len(around) == 0:
+        return 0.0
+    return float(np.linalg.norm(inside.mean(0) - around.mean(0)))
+
+
+def kind_by_size(kinds: list[dict], ktype: str, width_m: float) -> Optional[int]:
+    """Among the kinds of one type (rock, plant, ...), the one whose size range fits the measured width best (on a log
+    scale); None if it is far outside all of them. The survey's kinds of one type differ by size more than by look,
+    which CLIP tells apart poorly on a few pixels."""
+    best, bd = None, None
+    for i, k in enumerate(kinds):
+        if k["kind"] != ktype:
+            continue
+        lo, hi = k["size_m"]
+        d = 0.0 if lo <= width_m <= hi else min(abs(np.log(width_m / lo)), abs(np.log(width_m / hi)))
+        if bd is None or d < bd:
+            best, bd = i, d
+    return best if bd is not None and bd <= np.log(3.0) else None
+
+
+def _name(raw, rgb, kinds, m_per_px, device, min_prob, log, progress, min_contrast: float = 7.0):
+    """Which outlines are things lying on the ground, and of which kind.
+
+    A thing stands out from the ground round it (contrast(), CIE Lab) -- that, not CLIP, says thing or ground; a
+    faint outline counts only where CLIP is also sure it is not ground. CLIP then says which TYPE it is (rock,
+    plant, ...: the survey's kinds' types), and the measured width which kind of that type (kind_by_size)."""
     import torch
     from transformers import CLIPModel, CLIPProcessor
     H, W = rgb.shape[:2]
+    lab = _lab(rgb)
     model = CLIPModel.from_pretrained(CLIP_ID).to(device).eval()
     proc = CLIPProcessor.from_pretrained(CLIP_ID)
     texts = [f"a top-down photo of a {k['prompt']} on the ground" for k in kinds] + [f"a top-down photo of {g}" for g in GROUND_WORDS]
     pad = np.pad(rgb, ((H // 4, H // 4), (W // 4, W // 4), (0, 0)), mode="wrap")
-    found = []
+    found, faint = [], 0
     with torch.no_grad():
         t = proc(text=texts, return_tensors="pt", padding=True).to(device)
         te = model.get_text_features(**t)
@@ -228,18 +279,26 @@ def _name(raw, rgb, kinds, m_per_px, device, min_prob, log, progress):
             ie = ie / ie.norm(dim=-1, keepdim=True)
             p = (100.0 * ie @ te.T).softmax(-1).cpu().numpy()
             for f, row in zip(batch, p):
-                k = int(row.argmax())
-                if k >= len(kinds) or row[k] < min_prob:
+                c = contrast(f, lab)
+                thing = float(row[:len(kinds)].sum())
+                if c < min_contrast and not (c >= 0.5 * min_contrast and thing >= max(min_prob, 0.6)):
+                    faint += 1
                     continue
+                types = {}
+                for i, k in enumerate(kinds):
+                    types[k["kind"]] = types.get(k["kind"], 0.0) + float(row[i])
+                ktype = max(types, key=types.get)
                 wm = float(2.0 * np.sqrt(f["area"] / np.pi) * m_per_px)
-                lo, hi = kinds[k]["size_m"]
-                if not (0.6 * lo <= wm <= 2.5 * hi):
+                k = kind_by_size(kinds, ktype, wm)
+                if k is None:
                     continue
-                found.append({"kind": k, "x": f["x"], "y": f["y"], "mask": f["mask"], "score": float(row[k]), "width_m": wm})
+                found.append({"kind": k, "x": f["x"], "y": f["y"], "mask": f["mask"], "score": float(row[k]), "width_m": wm,
+                              "contrast": round(c, 1)})
             progress(0.7 + 0.3 * min(1.0, (s + 64) / len(raw)))
     del model
     torch.cuda.empty_cache()
-    log(f"ground objects: {len(raw)} outline(s), {len(found)} named: " + ", ".join(f"{k['name']} {sum(1 for f in found if f['kind'] == i)}" for i, k in enumerate(kinds)))
+    log(f"ground objects: {len(raw)} outline(s), {faint} too faint against the ground round them, {len(found)} named: "
+        + ", ".join(f"{k['name']} {sum(1 for f in found if f['kind'] == i)}" for i, k in enumerate(kinds)))
     return found
 
 
@@ -248,6 +307,7 @@ def cache_key(tile: Image.Image, kinds: list[dict]) -> str:
     import hashlib
     h = hashlib.sha1(np.asarray(tile.convert("RGB")).tobytes())
     h.update(json.dumps([[k["prompt"], k["size_m"]] for k in kinds]).encode())
+    h.update(b"naming 2: contrast, type, size")     # how outlines are named (_name); a change re-names them
     return h.hexdigest()
 
 
@@ -302,10 +362,11 @@ def overlay(tile: Image.Image, found: list[dict], kinds: list[dict]) -> Image.Im
 
 
 def verify(tile: Image.Image, found: list[dict], kinds: list[dict], budget, cache: Path, model: str = MODEL, log=print) -> dict:
-    """{kind index: {"keep", "right_fraction", "missed_fraction", "note"}}; cached."""
-    if cache.is_file():
-        got = json.loads(cache.read_text())
-    else:
+    """{kind index: {"keep", "right_fraction", "missed_fraction", "note"}}; cached while the outlines are the same."""
+    import hashlib
+    key = hashlib.sha1(json.dumps([[int(f["kind"]), int(f["x"]), int(f["y"])] for f in found]).encode()).hexdigest()
+    got = json.loads(cache.read_text()) if cache.is_file() else None
+    if got is None or got.get("_found") != key:
         ov = overlay(tile, found, kinds)
         w = tile.width // 4
         legend = "; ".join(f"{k['name']}: {'rgb' + str(COLOURS[i % len(COLOURS)])}" for i, k in enumerate(kinds))
@@ -313,6 +374,7 @@ def verify(tile: Image.Image, found: list[dict], kinds: list[dict], budget, cach
                    {"type": "text", "text": "A quarter of it at full resolution:"}, _jpeg(ov.crop((w, w, 2 * w, 2 * w)), 1000),
                    {"type": "text", "text": "The same quarter without outlines:"}, _jpeg(tile.crop((w, w, 2 * w, 2 * w)), 1000)]
         got = _call(content, VERIFY_SYSTEM, VERIFY_SCHEMA, budget, "ground verify", model)
+        got["_found"] = key
         cache.write_text(json.dumps(got, indent=1))
     out = {}
     for row in got.get("kinds") or []:

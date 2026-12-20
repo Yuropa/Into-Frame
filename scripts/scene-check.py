@@ -110,11 +110,9 @@ def geometry_flags(run: Path) -> dict:
     import trimesh
     from scene.mesh import Mesh
 
-    # The newest scene.json any stage wrote, the one render-scene draws (Structure
-    # Placeholders appends objects after Scene Generation; Scene Edits, replayed into
-    # the run by scripts/scene-edit.py --accept, is newer than a stale Scene Animation).
-    cands = sorted(run.glob("*/scene.json"), key=lambda p: p.stat().st_mtime)
-    scene_file = cands[-1] if cands else run / "Scene Generation" / "scene.json"
+    # The scene.json render-scene draws: the last stage in pipeline order that wrote one.
+    from util.scene_pick import last_scene_path   # the last stage in pipeline order that wrote one
+    scene_file = last_scene_path(run)
     scene = json.loads(scene_file.read_text())
     glbs: dict[str, Path] = {}
     order_file = run / "_stage_order.json"

@@ -61,8 +61,9 @@ _MIRROR = np.diag([-1.0, 1.0, 1.0, 1.0])
 
 # ── context ─────────────────────────────────────────────────────────────────────
 
-def load_context(run_dir: Path, config_path: Path):
-    """The cached run as a PipelineContext positioned after its last stage."""
+def load_context(run_dir: Path, config_path: Path, before_stage: str | None = None):
+    """The cached run as a PipelineContext positioned after its last stage (or, `before_stage`, after the last
+    stage before that one: the run as that stage found it)."""
     from pipeline.pipeline import PipelineConfiguration
     from pipeline.pipeline_context import PipelineContext
 
@@ -70,6 +71,11 @@ def load_context(run_dir: Path, config_path: Path):
     config = PipelineConfiguration(output=str(scratch), config_path=config_path, log_mode="plain")
     entries = config.stages_yaml
     names = [e["name"] for e in entries]
+    if before_stage:
+        if before_stage not in names:
+            raise SystemExit(f"--before-stage: no stage '{before_stage}' in {config_path}")
+        names = names[:names.index(before_stage)]
+        entries = [e for e in entries if e["name"] in names]
     enabled = [e["name"] for e in entries if e.get("enabled", True)]
     context = PipelineContext()
     context.load(run_dir, enabled, names, by_hand=True)
@@ -2829,8 +2835,12 @@ def view_pose(R: np.ndarray, t: np.ndarray, view: str) -> tuple[np.ndarray, np.n
         pitch = _CAPTURE_PITCH_DEG
     if view.startswith("orbit:"):
         # A frame of the slow pan: "orbit:<yaw degrees>", the capture camera turned
-        # about its own up axis.
-        yaw = float(view.split(":", 1)[1])
+        # about its own up axis; "orbit:<yaw>/<pitch>" also tilts it (the viewer's sign:
+        # negative looks down, so "orbit:0/-35" is the web viewer's 0/-35 shot).
+        a = view.split(":", 1)[1].split("/")
+        yaw = float(a[0])
+        if len(a) > 1:
+            pitch = -float(a[1])
     cy, sy = math.cos(math.radians(yaw)), math.sin(math.radians(yaw))
     Ry = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
     cp, sp = math.cos(math.radians(pitch)), math.sin(math.radians(pitch))
@@ -2963,6 +2973,12 @@ def edge_colour(context, img: PILImage.Image, what: str, log, layer=None) -> PIL
         out, info = harmonise_to_photo(img.convert("RGB"), cone, layer=layer)
         gains = [l["edge_gain"] for l in info["layers"] if l]
         log(f"  {what}: colour at the photograph's edge carried outward (edge gains {gains})")
+        # And the thin straight lines left in the sky where the photograph's edge and the painted tiles meet
+        # (drawn as an arc overhead): redrawn from the rows either side, which takes the small step there too.
+        if what == "sky" and os.environ.get("RENDER_SKY_LINES", "1") != "0":
+            from util.captured_cone import repair_sky_lines
+            out, nrows = repair_sky_lines(out, layer)
+            log(f"  {what}: {nrows} row(s) of thin lines repaired")
         if img.mode == "RGBA":
             out = out.convert("RGBA")
             out.putalpha(img.getchannel("A"))
@@ -3110,6 +3126,10 @@ def main() -> int:
                     help="also write each frame with the triangle edges over it (<view>_wire.png; --orbit: wire_NNNN.png and orbit_wire.mp4)")
     ap.add_argument("--sun-az-el", default=None, help="debug: aim the sun at 'az,el' degrees instead of the scene's direction")
     ap.add_argument("--ids", action="store_true", help="also write <view>_object_ids.npy/.json: which placed model each pixel shows")
+    ap.add_argument("--before-stage", default=None,
+                    help="draw the run as this stage found it: only the stages before it (a stage measuring its own change)")
+    ap.add_argument("--mesh-dir", type=Path, default=None,
+                    help="models the run does not have yet, as <key>.glb (Mesh.save): a stage previewing what it is about to add")
     ap.add_argument("--save-depth", action="store_true", help="also write <view>_depth.npy (metres, 0 where only sky)")
     ap.add_argument("--pano-uv", choices=["baked", "analytic"], default="baked",
                     help="terrain panorama layer through the mesh's baked TEXCOORD_1 (what Unity samples) or the analytic projection")
@@ -3125,12 +3145,25 @@ def main() -> int:
     log = lambda s: print(s, flush=True)  # noqa: E731
 
     t0 = time.time()
-    context = load_context(run_dir, args.config)
+    context = load_context(run_dir, args.config, args.before_stage)
+    if args.mesh_dir is not None:
+        # a model the run lacks, from --mesh-dir (the run's own come first)
+        from scene.mesh import Mesh as _Mesh
+        _own, _extra = context.input_mesh, {}
+
+        def _input_mesh(name, _own=_own, _extra=_extra, _dir=args.mesh_dir.resolve()):
+            m = _own(name)
+            if m is None and isinstance(name, str) and (_dir / f"{name}.glb").is_file():
+                if name not in _extra:
+                    _extra[name] = _Mesh.load(_dir / f"{name}.glb")
+                m = _extra[name]
+            return m
+        context.input_mesh = _input_mesh
     from pipeline.pipeline_context import ContextKey
-    # The newest scene.json any stage wrote: Exposure Fit's carries the fitted
-    # light and the sun's colour, Scene Generation's the objects alone.
-    candidates = sorted(run_dir.glob("*/scene.json"), key=lambda p: p.stat().st_mtime)
-    scene_path = args.scene or (candidates[-1] if candidates else run_dir / "Scene Generation" / "scene.json")
+    # The scene.json of the last stage in pipeline order that wrote one (util/scene_pick.py), not
+    # the newest file: replaying an earlier stage must not hide later stages' edits.
+    from util.scene_pick import last_scene_path
+    scene_path = args.scene or last_scene_path(run_dir, args.config)
     scene = json.loads(scene_path.read_text())
     log(f"scene: {len(scene['objects'])} objects from {scene_path.parent.name} (loaded in {time.time() - t0:.1f} s)")
     # The fitted light scales (pipeline/lighting/exposure_fit.py). A scene.json

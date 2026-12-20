@@ -388,8 +388,8 @@ def main() -> int:
 
     context = rs.load_context(run_dir, args.config)
     from pipeline.pipeline_context import ContextKey
-    candidates = sorted(run_dir.glob("*/scene.json"), key=lambda p: p.stat().st_mtime)
-    scene_path = args.scene or (candidates[-1] if candidates else run_dir / "Scene Generation" / "scene.json")
+    from util.scene_pick import last_scene_path   # the last stage in pipeline order, not the newest file
+    scene_path = args.scene or last_scene_path(run_dir, args.config)
     scene = json.loads(scene_path.read_text())
     log(f"scene: {len(scene['objects'])} objects from {scene_path}")
 

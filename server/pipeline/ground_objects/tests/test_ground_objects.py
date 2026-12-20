@@ -89,6 +89,54 @@ def test_flip_turns_an_inside_out_shell():
         assert len(trimesh.load(p).geometry) == 1
 
 
+def test_contrast_tells_a_stone_from_the_ground():
+    # a pale disc on dark sand stands out; a patch of the sand itself does not
+    rgb = np.full((64, 64, 3), (120, 70, 50), np.uint8)
+    rng = np.random.default_rng(0)
+    rgb = np.clip(rgb.astype(int) + rng.integers(-4, 5, rgb.shape), 0, 255).astype(np.uint8)
+    yy, xx = np.mgrid[0:64, 0:64]
+    disc = (yy - 32) ** 2 + (xx - 32) ** 2 <= 36
+    stone = rgb.copy()
+    stone[disc] = (190, 175, 165)
+    lab_s, lab_g = analyse._lab(stone), analyse._lab(rgb)
+    f = {"x": 26, "y": 26, "mask": disc[26:39, 26:39], "area": int(disc.sum())}
+    assert analyse.contrast(f, lab_s) > 20
+    assert analyse.contrast(f, lab_g) < 3
+
+
+def test_kind_by_size_within_a_type():
+    kinds = [{"kind": "rock", "size_m": [0.05, 0.25]}, {"kind": "rock", "size_m": [0.3, 0.7]}, {"kind": "plant", "size_m": [0.1, 0.4]}]
+    assert analyse.kind_by_size(kinds, "rock", 0.1) == 0
+    assert analyse.kind_by_size(kinds, "rock", 0.5) == 1
+    assert analyse.kind_by_size(kinds, "rock", 1.1) == 1          # larger than the survey said: still the big stones
+    assert analyse.kind_by_size(kinds, "rock", 5.0) is None       # far outside every range
+    assert analyse.kind_by_size(kinds, "plant", 0.2) == 2
+
+
+def test_sink_depth():
+    from physics.ground import MATERIALS
+    # hard ground: only the buried share the texture showed
+    assert scatter.sink_depth(0.4, 0.2, 0.5, MATERIALS["rock"]) == 0.0
+    assert abs(scatter.sink_depth(0.4, 0.3, 0.5, MATERIALS["rock"]) - 0.1) < 1e-9
+    # sand gives more under the same stone than packed soil, never past its loose layer
+    s, d = scatter.sink_depth(0.4, 0.2, 0.5, MATERIALS["sand"]), scatter.sink_depth(0.4, 0.2, 0.5, MATERIALS["soil"])
+    assert s > d > 0.0
+    assert s <= MATERIALS["sand"]["max_depth_m"]
+    # never more than six tenths of a stone set in for burial
+    assert scatter.sink_depth(0.2, 1.0, 0.1, None) <= 0.6
+
+
+def test_blob_ratios_measure_a_thing_against_its_ground():
+    from pipeline.ground_objects.ground_objects import _blob_ratios
+    rgb = np.full((60, 60, 3), 0.2)
+    blob = np.zeros((60, 60), bool)
+    blob[20:30, 20:30] = True
+    rgb[blob] = 0.5
+    rgb[45:55, 45:55] = 0.9          # another thing, far from the first: not in its ring
+    rows = _blob_ratios(rgb, blob, np.ones_like(blob), 1, 4)
+    assert len(rows) == 1 and np.allclose(rows[0][0], 2.5)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

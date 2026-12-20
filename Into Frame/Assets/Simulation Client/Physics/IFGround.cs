@@ -62,6 +62,8 @@ public class IFGround : MonoBehaviour
     bool _recovers;
     float _nextRecover, _lastRecover = -1f;
     readonly List<ContactPoint> _contacts = new List<ContactPoint>();
+    // bodies already seated: one that first touches the ground already pressed into it (placed half buried)
+    readonly HashSet<int> _seated = new HashSet<int>();
 
     static readonly int IdTex = Shader.PropertyToID("_IF_GroundDent"), IdRect = Shader.PropertyToID("_IF_GroundDentRect"),
         IdTexel = Shader.PropertyToID("_IF_GroundDentTexel");
@@ -212,6 +214,14 @@ public class IFGround : MonoBehaviour
         // the body as a sphere of its mean half-size: the contact patch a^2 = 2 R z
         Vector3 e = c.collider.bounds.extents;
         float R = Mathf.Max((e.x + e.y + e.z) / 3f, 0.01f);
+        if (_seated.Add(c.rigidbody.GetInstanceID()))
+        {
+            // its first touch: if it is already in the ground deeper than its weight would press it (a stone the
+            // scene set half buried), that is its dent, so the solver does not push it out
+            float pen = 0f;
+            for (int k = 0; k < _contacts.Count; k++) pen = Mathf.Max(pen, -_contacts[k].separation);
+            if (pen > 1e-3f) Stamp(at, R, Mathf.Min(pen, mat.maxDepth));
+        }
         float z;
         if (impact)
         {

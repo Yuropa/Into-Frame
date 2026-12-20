@@ -5,8 +5,8 @@ z = -grid/2), so a thing at tile pixel (px, py) lies at x = (i + px / W) * T - g
 for every repeat (i, j), T = grid / tile_factor. A copy is placed at a repeat with the chance the layer has of being
 seen there (its share of the splat blend weights, as the terrain shader mixes them), and only within `reach_m` of the
 viewer. Each takes one of its kind's models (by the thing's own hash, so neighbours differ), is scaled to the width
-the texture measured, turned at random about the vertical and, a stone, tipped a little and set a little into the
-ground. Heights come from the height map.
+the texture measured, turned at random about the vertical and, a stone, tipped a little and set into the ground as deep as the
+texture showed it buried and its weight presses it (sink_depth). Heights come from the height map.
 """
 from __future__ import annotations
 
@@ -74,8 +74,41 @@ def places(found: list[dict], tile_size: tuple[int, int], tile_factor: float, gr
     return out
 
 
-def objects(spots: list[dict], models: dict, kinds: list[dict], height: np.ndarray, grid: float, seed: int = 0) -> list:
-    """Scene objects (scene.object.Object3D) for the spots; models: {kind index: [{"key", "size", "physics"}]}."""
+ROCK_DENSITY = 2600.0     # kg/m^3, a stone's (granite, sandstone: 2300-2700)
+
+
+def rest_sink(mass_kg: float, radius_m: float, ground: dict | None) -> float:
+    """How deep a body of this mass sinks into the ground under its own weight: a sphere of radius R pressed z in has the
+    patch a^2 = 2 R z, and the ground gives until F = (bearing + bearing_per_m z) 2 pi R z (physics/ground.py, the model
+    Unity's IFGround uses); never past the ground's loose layer (max_depth_m). 0 on hard ground or none given."""
+    if not ground:
+        return 0.0
+    b = float(ground.get("bearing_kpa", 0.0)) * 1e3
+    a = float(ground.get("bearing_per_m_kpa", 0.0)) * 1e3
+    zmax = float(ground.get("max_depth_m", 0.0))
+    if zmax <= 0.0 or b <= 0.0:
+        return 0.0
+    F, k = 9.81 * mass_kg, 2.0 * np.pi * max(radius_m, 1e-3)
+    z = (-b * k + np.sqrt((b * k) ** 2 + 4.0 * a * k * F)) / (2.0 * a * k) if a > 0 else F / (b * k)
+    return float(min(z, zmax))
+
+
+def sink_depth(width_m: float, height_m: float, exposed_ratio: float | None, ground: dict | None, jitter: float = 0.0) -> float:
+    """How far a stone of this size is set into the ground: as deep as the texture showed it buried (it showed
+    `exposed_ratio` x its width standing above the ground; a model taller than that is set in by the rest, up to
+    six tenths of it), and at least as deep as its weight presses it into that ground (rest_sink)."""
+    buried = 0.0
+    if exposed_ratio is not None and height_m > 0:
+        buried = float(np.clip(height_m - exposed_ratio * width_m, 0.0, 0.6 * height_m))
+    vol = np.pi / 6.0 * width_m * (0.85 * width_m) * height_m
+    load = rest_sink(ROCK_DENSITY * vol, 0.5 * width_m, ground)
+    return max(buried * (1.0 + jitter), load)
+
+
+def objects(spots: list[dict], models: dict, kinds: list[dict], height: np.ndarray, grid: float, seed: int = 0,
+            ground: dict | None = None) -> list:
+    """Scene objects (scene.object.Object3D) for the spots; models: {kind index: [{"key", "size", "physics"}]};
+    ground: the bare ground's material values (physics/ground.py MATERIALS), for how far a stone sinks."""
     from scene.object import Object3D, ObjectType, vec3
     objs = []
     for s in spots:
@@ -88,8 +121,10 @@ def objects(spots: list[dict], models: dict, kinds: list[dict], height: np.ndarr
         rock = kind["kind"] == "rock"
         k = float(np.clip(s["width_m"] / max(0.5 * (m["size"][0] + m["size"][2]), 1e-3), 0.25, 4.0))
         y = float(ground_y(height, np.array([s["x"]]), np.array([s["z"]]), grid)[0])
+        sy = k * float(r.uniform(0.85, 1.15)) if rock else k
         if rock:
-            y -= 0.12 * k * m["size"][1] * float(r.random())
+            w = k * 0.5 * (m["size"][0] + m["size"][2])
+            y -= sink_depth(w, sy * m["size"][1], kind.get("height_ratio"), ground, jitter=float(r.uniform(-0.15, 0.15)))
         o = Object3D()
         o.id = uuid.uuid4()
         o.type = ObjectType.MESH
@@ -97,7 +132,7 @@ def objects(spots: list[dict], models: dict, kinds: list[dict], height: np.ndarr
         o.position = vec3(s["x"], y, s["z"])
         tip = 7.0 if rock else 3.0
         o.rotation = vec3(float(r.normal(0, tip)), float(r.uniform(0, 360)), float(r.normal(0, tip)))
-        o.scale = vec3(k, k * float(r.uniform(0.85, 1.15)) if rock else k, k)
+        o.scale = vec3(k, sy, k)
         if m.get("physics") and k * m["size"][0] >= 0.08:
             o.physics_mesh = m["physics"]
         objs.append(o)
