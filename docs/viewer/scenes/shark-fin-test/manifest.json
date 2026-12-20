@@ -1,10 +1,10 @@
 {
  "format": 1,
- "name": "Shark Fin",
+ "name": "scratch",
  "slug": "shark-fin",
  "run": "run",
  "round": "",
- "built": "2026-12-18T11:36:10+00:00",
+ "built": "2026-12-20T15:07:21+00:00",
  "camera": {
   "position": [
    -0.0056,
@@ -52,8 +52,8 @@
   ]
  },
  "models": {
-  "category_mesh_rock_1": "models/category_mesh_rock_1.glb",
-  "crop_delit_87": "models/crop_delit_87.glb"
+  "crop_delit_87": "models/crop_delit_87.glb",
+  "category_mesh_rock_1": "models/category_mesh_rock_1.glb"
  },
  "instances": "instances.json",
  "grass": null,
@@ -100,7 +100,7 @@
   ],
   "exposure": 1.0
  },
- "bytes": 35540830,
+ "bytes": 35388354,
  "physics": {
   "file": "physics.json",
   "version": 2
