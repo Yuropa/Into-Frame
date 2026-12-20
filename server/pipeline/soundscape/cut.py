@@ -172,7 +172,7 @@ def shots(take, spec: dict):
                     decay_db=round(float(e[p] - e[-min(4, len(e)):].mean()), 1), centroid_hz=round(centroid(seg)))
         lo, hi = spec.get("centroid_hz", (0, 1e9))
         why = None
-        if info["over_floor_db"] < 18:
+        if info["over_floor_db"] < spec.get("clear_db", 18):
             why = "does not stand clear of the noise"
         elif info["attack_ms"] > spec.get("attack_ms", 50):
             why = "too slow an onset"

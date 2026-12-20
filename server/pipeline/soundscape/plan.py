@@ -2,7 +2,9 @@
 
 inventory()  the scene as a listener needs it: the place, the ground, the water, the wind, and
              every kind of built object with its material, size, count and how it moves
-fallback()   the plan without an agent: water laps, trees rustle, boats under way have engines
+fallback()   the plan without an agent: water laps, waves meet the shore, trees rustle, every
+             boat's hull is slapped by the water, boats under way have engines
+complete()   what the rules say must be heard and the agent left out, added to its plan
 ask()        one agent call over the inventory and the photograph (cached, capped)
 resolve()    the two as one list of sound specs: ambience beds, emitters on objects, the impacts of
              the materials that are there, splashes, and plants breaking
@@ -20,10 +22,12 @@ from typing import Callable, Optional
 
 from . import materials as mat
 
-VERSION = 1
+VERSION = 2
 MODEL = "anthropic:claude-sonnet-5-5"
 DRIVERS = ("constant", "wind", "water", "speed")
-MAX_AMBIENCE, MAX_EMITTERS = 3, 8
+MAX_AMBIENCE, MAX_EMITTERS = 3, 16
+WATER = ("water", "sea", "river", "lake", "pond", "ocean")
+BOATS = ("boat", "ship", "ferry", "yacht", "barge", "canoe", "kayak", "vessel", "sailboat", "rowboat")
 SKIP = ("card", "backdrop", "landmark", "terrain")
 
 
@@ -58,9 +62,15 @@ def inventory(run_dir: Path, blocks_file: Optional[Path] = None) -> dict:
     if motion.is_file():
         m = json.loads(motion.read_text())
         inv["boats_under_way"] = m.get("boats_underway")
+    sailing = set()                     # the models that sail a course (Scene Motion's scene: motion floating_underway)
+    for sc in (run_dir / "Scene Motion" / "scene.json",):
+        if sc.is_file():
+            for o in json.loads(sc.read_text()).get("objects") or []:
+                if isinstance(o, dict) and (o.get("motion") or {}).get("type") == "floating_underway":
+                    sailing.add(str(o.get("mesh") or o.get("name")))
     groups: dict[str, dict] = {}
     for key, r in rows.items():
-        if r.get("scene_kind") in SKIP or key.endswith("_card"):
+        if r.get("scene_kind") in SKIP or key.endswith("_card") or r.get("class") in WATER:      # the water is heard as 'water' and 'shore'
             continue
         b = saved.get(key) or r
         g = groups.setdefault(r["base"], dict(id=r["base"], keys=[], cls=r["class"], what=b.get("what_it_is") or r["class"], material=(b.get("material") or {}).get("v") or "unknown",
@@ -69,6 +79,7 @@ def inventory(run_dir: Path, blocks_file: Optional[Path] = None) -> dict:
         if heard.get("v") in mat.CLASSES:                 # a probe struck it and listened (physics/probes impact_sound)
             g["heard"] = heard["v"]
         g["keys"].append(key); g["instances"] += int(r.get("instances") or 0)
+        g["under_way"] = g.get("under_way", False) or key in sailing
     for g in groups.values():
         g["acoustic"] = g.pop("heard", None) or mat.acoustic_class(g["material"])
         g["keys"].sort()
@@ -77,6 +88,10 @@ def inventory(run_dir: Path, blocks_file: Optional[Path] = None) -> dict:
     if inv["ground_class"] not in mat._STRUCK:
         inv["ground_class"] = "earth"
     return inv
+
+
+def is_boat(g) -> bool:
+    return g["kind"] == "floating" or g["cls"] in BOATS
 
 
 def is_tree(g) -> bool:
@@ -90,8 +105,62 @@ def sources(inv: dict) -> dict[str, dict]:
     if trees:
         out["trees"] = dict(keys=trees, what="all the trees")
     if inv["water"]:
-        out["water"] = dict(keys=[], what=f"the {inv['water']['kind']}")
+        out["water"] = dict(keys=[], what=f"the {inv['water']['kind']}, heard from its open surface")
+        out["shore"] = dict(keys=[], what=f"the line where the {inv['water']['kind']} meets rock, beach or wall: heard at several places along it")
     return out
+
+
+# the rules' sounds: prompts are fixed so that scenes share their takes
+def _shore(kind: str) -> list[dict]:
+    if kind == "sea":
+        return [dict(source="shore", name="surf wash", mode="loop", prompt="Waves washing in over rocks and shingle at the foot of a sea cliff, close up. Audio: continuous surf, the hiss of foam running up and draining back between the stones.",
+                     level_db=74, audible_m=250, every_s=0, driven_by="water", pitched=False, why="the sea meets the shore"),
+                dict(source="shore", name="wave crash", mode="occasional", prompt="A single ocean wave breaks hard against a big rock at the shoreline, close up. Audio: one deep booming crash of water on rock, then spray and foam hissing away.",
+                     level_db=86, audible_m=300, every_s=9, driven_by="water", pitched=False, why="waves break on the rocks")]
+    return [dict(source="shore", name="bank lapping", mode="loop", prompt="Close view of river water slapping against a stone bank at the waterline. Audio: small waves knocking and gurgling against the stones, a hollow irregular slap and trickle.",
+                 level_db=52, audible_m=45, every_s=0, driven_by="water", pitched=False, why="small waves against the bank")]
+
+
+def _engine(g: dict) -> dict:
+    return dict(source=g["id"], name="engine", mode="loop", prompt="The stern of a passenger boat moving at constant slow speed. Audio: a low steady marine diesel engine, an even deep throbbing at constant speed.",
+                level_db=78, audible_m=180, every_s=0, driven_by="speed", pitched=True, why="a motor vessel under way")
+
+
+def _boat(g: dict, underway: bool) -> list[dict]:
+    out = []
+    if max(g["size_m"]) >= 3:
+        out.append(dict(source=g["id"], name="hull slap", mode="loop", prompt="Close view of the waterline of a moored boat's hull rocking gently. Audio: water slapping and gurgling against the hull, soft knocks and a faint creak of fenders.",
+                        level_db=54, audible_m=40, every_s=0, driven_by="water", pitched=False, why="the water against a hull"))
+    if underway and max(g["size_m"]) > 6:
+        out.append(_engine(g))
+    return out
+
+
+def complete(doc: dict, inv: dict) -> tuple[list, list]:
+    """(emitters, notes): the plan's emitters with what the rules require and it left out: the
+    water's edge, each kind of boat, the trees. The agent's own come first."""
+    em = [e for e in (doc.get("emitters") or []) if isinstance(e, dict)]
+    on = {e.get("source") for e in em}
+    add, notes = [], []
+    # at sea the open water is heard where it breaks (bundle.py puts a sea's 'water' at its edge)
+    if inv["water"] and "shore" not in on and not (inv["water"]["kind"] == "sea" and "water" in on):
+        add += _shore(inv["water"]["kind"])
+    known = any(g.get("under_way") for g in inv["objects"])      # else: boats are under way, but not which
+    for g in inv["objects"]:
+        if not is_boat(g):
+            continue
+        sails = g.get("under_way") if known else bool(inv.get("boats_under_way"))
+        mine = [e for e in em if e.get("source") == g["id"]]
+        for want in _boat(g, sails):          # its hull in the water, and its engine if it sails
+            if not any((e.get("driven_by") == "speed") == (want["driven_by"] == "speed") for e in mine):
+                add.append(want)
+    trees = [g["id"] for g in inv["objects"] if is_tree(g)]
+    if trees and "trees" not in on and not (on & set(trees)):
+        add.append(dict(source="trees", name="leaves", mode="loop", prompt="The crown of a big leafy tree moving in the wind, close up. Audio: thousands of leaves rustling continuously in a steady breeze, a soft dry shimmering hiss.",
+                        level_db=50, audible_m=60, every_s=0, driven_by="wind", pitched=False, why="leaves in the wind"))
+    if add:
+        notes.append("added by the rules: " + ", ".join(f"{a['name']} on {a['source']}" for a in add))
+    return em + add, notes
 
 
 # ── without an agent ──────────────────────────────────────────────────────────
@@ -100,23 +169,10 @@ def fallback(inv: dict) -> dict:
     beds = [dict(name="air", prompt="An open landscape under a light breeze. Audio: soft airy outdoor wind, very gentle and steady, a low breath of moving air.",
                  level_db=34, driven_by="wind", evidence="visible", pitched=False, why="there is always moving air outdoors")]
     em = []
-    src = sources(inv)
-    if "water" in src:
-        if inv["water"]["kind"] == "sea":
-            em.append(dict(source="water", name="surf", mode="loop", prompt="Ocean waves rolling onto a rocky shore. Audio: continuous surf washing in and drawing back with a broad hiss.",
-                           level_db=72, audible_m=200, every_s=0, driven_by="water", pitched=False, why="open water on a shore"))
-        else:
-            em.append(dict(source="water", name="lapping", mode="loop", prompt="The surface of calm water beside its bank. Audio: steady gentle lapping and soft trickling of small waves, continuous and even.",
-                           level_db=48, audible_m=40, every_s=0, driven_by="water", pitched=False, why="calm water at its edge"))
-    if "trees" in src:
-        em.append(dict(source="trees", name="leaves", mode="loop", prompt="The crown of a big leafy tree moving in the wind, close up. Audio: thousands of leaves rustling continuously in a steady breeze, a soft dry shimmering hiss.",
-                       level_db=50, audible_m=60, every_s=0, driven_by="wind", pitched=False, why="leaves in the wind"))
-    if inv.get("boats_under_way"):
-        for g in inv["objects"]:
-            if g["kind"] == "floating" and max(g["size_m"]) > 8:
-                em.append(dict(source=g["id"], name="engine", mode="loop", prompt="The stern of a passenger boat moving at constant slow speed. Audio: a low steady marine diesel engine, an even deep throbbing at constant speed.",
-                               level_db=76, audible_m=150, every_s=0, driven_by="speed", pitched=True, why="a motor vessel under way"))
-                break
+    if inv["water"] and inv["water"]["kind"] != "sea":
+        em.append(dict(source="water", name="lapping", mode="loop", prompt="The surface of calm water beside its bank. Audio: steady gentle lapping and soft trickling of small waves, continuous and even.",
+                       level_db=48, audible_m=40, every_s=0, driven_by="water", pitched=False, why="calm water at its edge"))
+    em, _ = complete(dict(emitters=em), inv)
     return dict(ambience=beds, emitters=em, materials=[], ground_class=inv["ground_class"], source="rules")
 
 
@@ -150,7 +206,10 @@ SYSTEM = (
     "(a quiet meadow is 30 dB, a city riverside 50). EMITTERS sit on things in the list, and are heard from where those things are; their "
     "level_db is at 1 m from the source (leaves in a breeze 45-55, water lapping 45-55, a river boat's diesel 75-85). Each emitter's source must be an id from the list. "
     "Nothing may be heard twice: what has an emitter is not also in the ambience. "
-    "Be sparing: only what would really be heard and noticed from here. Do not give a sound to things that are silent. Sounds that nothing in "
+    "Every boat makes sound even when moored (water slapping its hull), and a boat marked under way its engine (driven_by speed): give each kind of boat in the list its own. "
+    "Where there is water, say how it sounds where it meets the shore (source 'shore': surf and waves breaking on rock at sea, small waves on a bank or wall by a river), "
+    "and how its open surface sounds (source 'water') only if that is heard apart from the shore. An object may have more than one emitter (a loop and an occasional sound). "
+    "Be sparing otherwise: only what would really be heard and noticed from here. Do not give a sound to things that are silent. Sounds that nothing in "
     "the picture makes (birds, insects, far traffic) are allowed in ambience only, marked inferred. Never music, never intelligible voices. "
     "Do not describe impacts, splashes or breaking plants: those are made separately from the materials; only correct a material's class where it is wrong."
 )
@@ -161,7 +220,8 @@ def _user(inv: dict) -> str:
     lines = []
     for g in inv["objects"]:
         if g["id"] in src:
-            lines.append(f"- {g['id']}: {g['what']}; {g['kind']}; {g['material']} (sounds like {g['acoustic']}); {g['instances']} of them; about {'x'.join(f'{v:.3g}' for v in g['size_m'])} m")
+            lines.append(f"- {g['id']}: {g['what']}; {g['kind']}{'; under way (moves along a course)' if g.get('under_way') else ''}; {g['material']} (sounds like {g['acoustic']}); "
+                         f"{g['instances']} of them; about {'x'.join(f'{v:.3g}' for v in g['size_m'])} m")
     for k in ("trees", "water"):
         if k in src:
             lines.append(f"- {k}: {src[k]['what']}")
@@ -221,7 +281,9 @@ def resolve(inv: dict, agent: Optional[dict] = None) -> dict:
             notes.append(f"ambience {str(a)[:80]}: not usable"); continue
         s.update(id=unique("bed_" + _slug(s["name"])), level_db=_num(a.get("level_db"), 15, 65, 35), evidence="inferred" if a.get("evidence") != "visible" else "visible")
         out.append(s)
-    for a in (doc.get("emitters") or [])[:MAX_EMITTERS]:
+    emitters, added = complete(doc, inv) if doc is not base else ((doc.get("emitters") or []), [])
+    notes += added
+    for a in emitters[:MAX_EMITTERS + 8]:          # the agent's own, then what the rules add
         s = _bed(a, "emitter")
         if s is None or a.get("source") not in src:
             notes.append(f"emitter {a.get('name') if isinstance(a, dict) else a} on {a.get('source') if isinstance(a, dict) else '?'}: not in the scene, or not usable"); continue
@@ -229,7 +291,8 @@ def resolve(inv: dict, agent: Optional[dict] = None) -> dict:
         s.update(id=unique("on_" + _slug(a["source"]).replace("category_mesh_", "") + "_" + _slug(s["name"])), source=a["source"], keys=src[a["source"]]["keys"],
                  mode="occasional" if shot else "loop", level_db=_num(a.get("level_db"), 20, 110, 50), audible_m=_num(a.get("audible_m"), 3, 400, 40), evidence="visible")
         if shot:
-            s.update(kind="shot", every_s=_num(a.get("every_s"), 3, 600, 30), longest_s=4.0, attack_ms=600, keep=3)
+            # a wave breaking or a gust is heard over its own bed of the same sound, not out of silence
+            s.update(kind="shot", every_s=_num(a.get("every_s"), 3, 600, 30), longest_s=4.0, attack_ms=600, keep=3, clear_db=8.0)
         out.append(s)
 
     fixes = {m.get("id"): m.get("acoustic") for m in (doc.get("materials") or []) if isinstance(m, dict)}

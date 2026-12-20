@@ -83,9 +83,10 @@ class LTX2Audio(AudioGenerator):
         if self._gen is None:
             from pipeline.video_generation.ltx2_client import LTX2VideoGenerator
             from pipeline.video_generation.video_generation import DEFAULT_QUANTIZATION
-            if self.device is None:
-                from util.device_utils import DeviceStrategy, preferred_device
-                self.device, _ = preferred_device(DeviceStrategy.MEMORY)
+            # LTX-2.3 needs the card with the most memory, whatever the run's default device is
+            # (on the 16 GB card every take ran out of memory)
+            from util.device_utils import DeviceStrategy, preferred_device
+            self.device, _ = preferred_device(DeviceStrategy.MEMORY)
             self._gen = LTX2VideoGenerator(self.device, quantization=DEFAULT_QUANTIZATION, camera_lora_strength=0.0)
         tmp = self.cache / "tmp"
         tmp.mkdir(parents=True, exist_ok=True)

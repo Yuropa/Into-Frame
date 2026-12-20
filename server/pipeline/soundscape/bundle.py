@@ -50,6 +50,48 @@ def _water_points(bundle: Path, manifest: dict) -> np.ndarray:
     return P[np.unique(cell, axis=0, return_index=True)[1]]
 
 
+SHORE_M, MAX_SHORE = 1.5, 10
+
+
+def _shore_points(bundle: Path, manifest: dict, cam: np.ndarray, reach: float) -> np.ndarray:
+    """Places along the water's edge (water.glb `_SHORE`, metres to dry ground, under SHORE_M)
+    within reach, nearest first, spread at least reach / 12 apart: up to MAX_SHORE sources."""
+    from physics.bundle import Glb
+    f = bundle / str(manifest.get("water") or "")
+    if not manifest.get("water") or not f.is_file():
+        return np.zeros((0, 3))
+    g = Glb(f)
+    node = next((n for n in g.g["nodes"] if "mesh" in n), None)
+    if node is None:
+        return np.zeros((0, 3))
+    got = g.node_points(node, ("POSITION", "_SHORE"))
+    P, S = got["POSITION"], got["_SHORE"].reshape(-1)
+    if len(P) == 0 or len(S) != len(P):
+        return np.zeros((0, 3))
+    P = P[S < SHORE_M]
+    d = np.linalg.norm(P - cam, axis=1)
+    P, d = P[d < reach], d[d < reach]
+    gap, keep = max(8.0, reach / 12.0), []
+    for p in P[np.argsort(d)]:
+        if all(np.linalg.norm(p - q) >= gap for q in keep):
+            keep.append(p)
+            if len(keep) >= MAX_SHORE:
+                break
+    return np.array(keep).reshape(-1, 3)
+
+
+def _sea(bundle: Path, manifest: dict) -> bool:
+    w = (manifest.get("motion") or {}).get("water") or {}
+    if w.get("kind"):
+        return w["kind"] == "sea"
+    try:
+        from physics.bundle import Glb
+        node = next((n for n in Glb(bundle / manifest["water"]).g["nodes"] if "mesh" in n), {})
+        return (node.get("extras") or {}).get("kind") == "sea"
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def build(bundle: Path, src: Path, log=print) -> dict | None:
     bundle, src = Path(bundle), Path(src)
     if not (src / "soundscape.json").is_file():
@@ -74,13 +116,15 @@ def build(bundle: Path, src: Path, log=print) -> dict | None:
             if s["driven_by"] == "wind":
                 # given for the photographed day; the user can raise a gale, which carries further
                 reach = min(3 * reach, 400.0); e["audible_m"] = reach
-            if s["source"] == "water":
+            if s["source"] == "shore" or (s["source"] == "water" and _sea(bundle, manifest)):
+                P = _shore_points(bundle, manifest, cam, reach); e["place"] = "each"
+            elif s["source"] == "water":
                 water = _water_points(bundle, manifest) if water is None else water
                 P = _thin(water, cam, reach); e["place"] = "nearest"
             else:
                 e["movers"] = [i for i, m in enumerate(movers) if m.get("key") in keys and (s["driven_by"] != "speed" or (m.get("motion") or {}).get("path"))]
                 pts = []
-                for k in sorted(keys & set(statics)):
+                for k in sorted(keys & set(statics) if s["driven_by"] != "speed" else ()):     # an engine is heard only under way
                     up = 0.0
                     if (manifest.get("models") or {}).get(k) and (bundle / manifest["models"][k]).is_file():
                         lo, hi = Glb(bundle / manifest["models"][k]).bounds(); up = float(lo[1] + 0.65 * (hi[1] - lo[1]))

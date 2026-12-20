@@ -83,18 +83,28 @@ INV = dict(place="x", place_kind="y", caption="", ground="paved quay", time_of_d
 def test_plan():
     d = plan.resolve(INV); ids = {s["id"] for s in d["sounds"]}
     assert {"impact_stone_stone", "impact_stone_metal", "impact_wood_wood", "splash_large", "break_wood_snap"} <= ids and "break_stem_snap" not in ids, ids
-    assert {s.get("source") for s in d["sounds"] if s["role"] == "emitter"} == {"water", "trees", "boat"}
+    em = [s for s in d["sounds"] if s["role"] == "emitter"]
+    assert {s.get("source") for s in em} == {"water", "shore", "trees", "boat"}, em
+    assert {s["name"] for s in em if s["source"] == "boat"} == {"hull slap", "engine"}    # a boat is heard moored, and its engine under way
     ok = dict(name="birds", prompt="A bird on a branch. Audio: a bird now and then.", level_db=500, driven_by="constant", pitched=True, why="")
     d = plan.resolve(INV, dict(ambience=[dict(ok, evidence="inferred"), "junk"], emitters=[dict(ok, source="dragon", mode="loop", audible_m=5)], ground_class="lava", materials=[dict(id="boat", acoustic="wood")]))
-    assert [s["level_db"] for s in d["sounds"] if s["role"] == "ambience"] == [65.0] and not [s for s in d["sounds"] if s["role"] == "emitter"]
-    assert d["ground"] == "stone" and d["materials"]["boat"] == "wood" and len(d["notes"]) == 3, d["notes"]
+    assert [s["level_db"] for s in d["sounds"] if s["role"] == "ambience"] == [65.0]
+    # the agent's dragon is refused; what the rules require and it left out is added
+    assert {s["source"] for s in d["sounds"] if s["role"] == "emitter"} == {"shore", "trees", "boat"}
+    assert d["ground"] == "stone" and d["materials"]["boat"] == "wood" and len(d["notes"]) == 4 and any(n.startswith("added by the rules") for n in d["notes"]), d["notes"]
+    sea = dict(INV, water=dict(kind="sea", width_m=None, nearest_m=20), boats_under_way=0)
+    shore = [s for s in plan.resolve(sea)["sounds"] if s.get("source") == "shore"]
+    assert {s["mode"] for s in shore} == {"loop", "occasional"} and all(s["driven_by"] == "water" for s in shore)
+    mine = dict(source="shore", name="surf", mode="loop", prompt="Waves on the rocks. Audio: surf.", level_db=70, audible_m=200, driven_by="water", pitched=False, why="")
+    d = plan.resolve(sea, dict(ambience=[], emitters=[mine], ground_class="stone"))
+    assert [s["name"] for s in d["sounds"] if s.get("source") == "shore"] == ["surf"]             # the agent's own shore is kept, not doubled
 
 
 class Fake(AudioGenerator):
     name = "fake"
 
     def take(self, prompt, seconds, seed):
-        if "knock" in prompt or "clack" in prompt:
+        if "strikes" in prompt or "clack" in prompt:
             return knocks()
         return hiss(seconds) if seconds > 6 else None
 
@@ -122,6 +132,59 @@ def test_run_and_bundle():
             assert bundle.build(b, d / "nowhere") is None
     finally:
         plan.plan = real
+
+
+def _water_glb(path: Path, shore_m):
+    import trimesh
+    xs = np.linspace(-100, 100, 41)
+    X, Z = np.meshgrid(xs, xs)
+    V = np.c_[X.ravel(), np.zeros(X.size), Z.ravel()]
+    F = []
+    for i in range(40):
+        for j in range(40):
+            a = i * 41 + j; F += [[a, a + 41, a + 1], [a + 1, a + 41, a + 42]]
+    m = trimesh.Trimesh(V, np.array(F), process=False)
+    m.vertex_attributes["_SHORE"] = shore_m(V).astype(np.float32)
+    m.export(path)
+
+
+def test_shore_points():
+    with tempfile.TemporaryDirectory() as d:
+        b = Path(d)
+        _water_glb(b / "water.glb", lambda V: np.abs(V[:, 0] - 100))      # the shore is the line x = 100
+        P = bundle._shore_points(b, dict(water="water.glb"), np.array([0.0, 0, 0]), 250.0)
+        assert 3 <= len(P) <= bundle.MAX_SHORE and np.all(P[:, 0] > 98), P
+        gaps = [np.linalg.norm(p - q) for i, p in enumerate(P) for q in P[i + 1:]]
+        assert min(gaps) >= 250 / 12 - 1e-6
+        assert len(bundle._shore_points(b, dict(water="water.glb"), np.array([0.0, 0, 0]), 50.0)) == 0      # out of reach
+
+
+def test_mix():
+    from pipeline.soundscape import mix
+    with tempfile.TemporaryDirectory() as d:
+        b = Path(d); (b / "sounds").mkdir()
+        audio.write(b / "sounds" / "a_0.ogg", cut.mono(hiss(4)) if hasattr(cut, "mono") else hiss(4)[:, :1])
+        audio.write(b / "sounds" / "bed_0.ogg", hiss(4) * 0.1)
+        snd = dict(version=1, full_scale_db=80, sounds=[
+            dict(id="left", role="emitter", level_db=70, driven_by="constant", mode="loop", audible_m=200, place="each", points=[[-10, 0, 0]], files=[dict(file="sounds/a_0.ogg")]),
+            dict(id="boat", role="emitter", level_db=70, driven_by="speed", mode="loop", audible_m=200, movers=[0], files=[dict(file="sounds/a_0.ogg")]),
+            dict(id="moored", role="emitter", level_db=70, driven_by="speed", mode="loop", audible_m=200, movers=[1], files=[dict(file="sounds/a_0.ogg")])])
+        (b / "sounds.json").write_text(json.dumps(snd))
+        # camera at the origin looking down -z (GL): right is +x. The boat crosses from right to left in front.
+        man = dict(camera=dict(position=[0, 0, 0], forward=[0, 0, -1], up=[0, 1, 0]), sounds=dict(file="sounds.json"), instances="instances.json")
+        (b / "manifest.json").write_text(json.dumps(man))
+        movers = [dict(key="b", base=dict(position=[0, 0, -20]), motion=dict(type="floating_underway", speedMs=10, path=[[40, -20], [-40, -20]])),
+                  dict(key="m", base=dict(position=[5, 0, -5]), motion=dict(type="floating_moored"))]
+        (b / "instances.json").write_text(json.dumps(dict(static={}, movers=movers)))
+        x = mix.mix(b, 8.0, log=lambda m: None)
+        assert x.shape == (8 * R, 2) and np.isfinite(x).all() and np.abs(x).max() <= 0.91
+        e = lambda a, b_: float(np.sqrt(np.mean(x[int(a * R):int(b_ * R)] ** 2, 0)).ravel()[0]) if False else np.sqrt(np.mean(x[int(a * R):int(b_ * R)] ** 2, 0))
+        early, late = e(0.2, 1.5), e(6.5, 7.8)
+        # early the boat is on the right; late it is on the left (and the 'left' point is always left)
+        assert early[1] / early[0] > late[1] / late[0] * 1.5, (early, late)
+        snd["sounds"] = snd["sounds"][1:2]; (b / "sounds.json").write_text(json.dumps(snd))
+        x = mix.mix(b, 10.0, log=lambda m: None)
+        assert np.sqrt(np.mean(x[int(9.2 * R):] ** 2)) < 0.02 * np.sqrt(np.mean(x[R:3 * R] ** 2))   # the course ends at 8 s: the engine stops
 
 
 if __name__ == "__main__":
