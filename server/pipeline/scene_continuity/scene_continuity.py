@@ -484,7 +484,9 @@ class SceneContinuityStage(PipelineStage):
             if any(w in cls for w in ("flower", "plant", "reed", "grass")):
                 continue
             leafy = any(w in cls for w in ("tree", "bush", "shrub", "palm", "fern", "conifer"))
-            g = groups.setdefault(base_key(k), (set(), leafy, (0.35, 2.5) if leafy else (0.6, 1.6)))
+            # Stone and hulls as far as leaves: a sunlit model of a rock the photograph has in its own shadow
+            # (Shark Fin's stack, backlit at dusk) stood out pale pink at the 0.6 floor.
+            g = groups.setdefault(base_key(k), (set(), leafy, (0.35, 2.5) if leafy else (0.35, 2.0)))
             g[0].add(k)
         return groups
 

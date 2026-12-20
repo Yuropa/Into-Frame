@@ -105,6 +105,31 @@ def _drop_upright_slivers(vertices: np.ndarray, faces: np.ndarray, min_span_deg:
     return faces[~np.isin(face_comp, drop)], len(drop)
 
 
+
+def defringe(rgb: np.ndarray, alpha: np.ndarray, grow: int = 4, solid: float = 0.98, erode: int = 2):
+    """(rgb, rim): the cut-out's rim given the colour from just inside it. A shell cut out of the panorama by a
+    feathered mask shows, in its half-transparent rim and the pixel or two inside it, the panorama's own sky at
+    the silhouette -- paler than the skybox it is drawn over, so a ridge stood in a bright halo (Rainier). Every
+    pixel within `grow` of the opaque part (eroded by `erode`) takes the mean colour of the opaque part round it
+    (a smooth average: copying the nearest pixel brought single snow texels out as a dotted line). rim: those
+    pixels, for the caller to keep the photograph's detail off."""
+    from scipy.ndimage import binary_erosion, distance_transform_edt, gaussian_filter
+    a = np.asarray(alpha, dtype=np.float32)
+    inner = binary_erosion(a >= solid, iterations=max(erode, 0)) if erode > 0 else a >= solid
+    if not inner.any() or inner.all():
+        return rgb, np.zeros(a.shape, bool)
+    d = distance_transform_edt(~inner)
+    rim = (~inner) & (d <= grow + erode) & (a > 0.0)
+    sig = 1.5
+    w = gaussian_filter(inner.astype(np.float32), sig)
+    fill = np.stack([gaussian_filter(np.asarray(rgb, np.float32)[..., c] * inner, sig) for c in range(3)], -1) / np.maximum(w, 1e-4)[..., None]
+    # where even the blurred interior does not reach (a thin spike), the nearest interior pixel
+    _, (iy, ix) = distance_transform_edt(~inner, return_indices=True)
+    fill = np.where((w > 0.05)[..., None], fill, np.asarray(rgb, np.float32)[iy, ix])
+    out = np.array(rgb, dtype=np.float32, copy=True)
+    out[rim] = fill[rim]
+    return np.clip(out, 0, 255).astype(np.asarray(rgb).dtype), rim
+
 class FarFieldBackdropConfiguration(PipelineStageConfiguration):
     def __init__(
         self,
@@ -1046,6 +1071,8 @@ class FarFieldBackdropStage(PipelineStage):
         from util.captured_cone import sharpen_strip
 
         def strip_texture(rgb_rows, alpha_rows, first_row, plain=None):
+            rgb_rows, rim = defringe(rgb_rows, alpha_rows, grow=max(1, int(round(cfg.feather_px))), erode=1)
+            plain = rim if plain is None else (np.asarray(plain, bool) | rim)        # and no photographed detail on the rim
             made = sharpen_strip(context, panorama, rgb_rows, alpha_rows, first_row, cfg.texture_max_width, plain=plain)
             if made is None:
                 made = PILImage.fromarray(np.dstack([rgb_rows, (alpha_rows.clip(0, 1) * 255).astype(np.uint8)]), "RGBA")

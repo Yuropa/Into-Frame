@@ -158,6 +158,36 @@ def _open_water_ripple(H: int, W: int, seed: int = 0) -> np.ndarray:
     return np.clip(out, -2.5, 2.5)[..., None]
 
 
+def _object_marks(rgb: np.ndarray, water: np.ndarray, gap: np.ndarray, target: np.ndarray, ripple_amp: np.ndarray,
+                  W: int, k: float = 2.5) -> np.ndarray:
+    """Water joined to a gap whose low-frequency colour stands more than k ripples off its row's colour."""
+    from scipy.ndimage import label
+    low = _blur(rgb, max(1.5, W / 1024.0))
+    lum = low.mean(axis=2)
+    off = np.abs(lum - target.mean(axis=1)[:, None]) > k * np.maximum(ripple_amp.mean(axis=1), 2.0)[:, None]
+    cand = water & ~gap & off
+    lab, n = label(gap)
+    out = np.zeros_like(gap)
+    if n == 0:
+        return out
+    for i in range(1, min(n, 64) + 1):
+        g = lab == i
+        ys, xs = np.nonzero(g)
+        if ys.size < 20:
+            continue
+        reach = int(max(np.ptp(ys), np.ptp(xs)) + 1)
+        y0, y1 = max(0, ys.min() - reach), min(gap.shape[0], ys.max() + reach + 1)
+        x0, x1 = max(0, xs.min() - reach), min(gap.shape[1], xs.max() + reach + 1)
+        sub_c, grow = cand[y0:y1, x0:x1], g[y0:y1, x0:x1].copy()
+        for _ in range(reach):
+            nxt = binary_dilation(grow) & (sub_c | grow)
+            if (nxt == grow).all():
+                break
+            grow = nxt
+        out[y0:y1, x0:x1] |= grow & ~g[y0:y1, x0:x1]
+    return binary_dilation(out, iterations=max(1, W // 2048)) & water & ~gap
+
+
 def build_water_photo_texture(
     context: PipelineContext,
     panorama_key: str = ContextKey.PANORAMA_TERRAIN,
@@ -237,6 +267,23 @@ def build_water_photo_texture(
             for c in range(3):
                 ripple_amp[:, c] = gaussian_filter(np.interp(np.arange(H), rows, per_row[:, c]),
                                                    max(2.0, H / 256.0), mode="nearest")
+
+    # An object taken out of the water takes its marks on the water with it: the shadow it
+    # cast and the wake it pulled are water-typed, so the masks leave them, and with the
+    # object now drawn elsewhere (a boat sails its course) they stay behind as its ghost (a
+    # dark column and a trail of foam where Paris's tour boat was photographed). Water next
+    # to a gap whose colour stands well off its row's photographed colour, and is joined to
+    # the gap, is taken out as well, at most the gap's own size further.
+    if target is not None and ripple_amp is not None and fill.any():
+        marks = _object_marks(rgb, water, fill, target, ripple_amp, W)
+        if marks.any():
+            fill = fill | marks
+            clean = clean & ~marks
+            n_marks = int(marks.sum())
+        else:
+            n_marks = 0
+    else:
+        n_marks = 0
 
     # Where the panorama has no water of its own to show: the objects left in the water,
     # and everything that is not water at all -- under a hull, a rock or a bank the
@@ -323,7 +370,7 @@ def build_water_photo_texture(
     out = np.dstack([np.clip(rgb, 0, 255), alpha * 255.0]).astype(np.uint8)
     if log is not None:
         log(f"Water photograph: {W}x{H} from {panorama_key}, {water.mean():.0%} of the panorama is water, "
-            f"{fill.sum() / max(water.sum(), 1):.1%} of it filled over objects, "
+            f"{fill.sum() / max(water.sum(), 1):.1%} of it filled over objects ({n_marks} px of their shadows and wakes), "
             + (f"{n_cone} photographed water pixels set the colour profile outside the cone" if n_cone >= 2000
                else "no photographed cone water: the outpainting is used as it is"))
     return PIL.Image.fromarray(out, "RGBA")

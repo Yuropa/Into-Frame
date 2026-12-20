@@ -422,7 +422,9 @@ class TreelineBackdropStage(PipelineStage):
         full_alpha = np.zeros((H, W), dtype=np.float32)
         full_alpha[row_min:row_max + 1] = alpha
         context.add_image(TREELINE_MASK_KEY, UtilImage(PILImage.fromarray((full_alpha.clip(0, 1) * 255).astype(np.uint8), "L")))
-        texture = sharpen_strip(context, panorama, rgb, alpha, row_min, cfg.texture_max_width)
+        from pipeline.terrain.far_field_backdrop import defringe
+        rgb, rim = defringe(rgb, alpha, grow=max(1, int(round(cfg.feather_px))), erode=1)   # no halo of the panorama's sky round the crowns
+        texture = sharpen_strip(context, panorama, rgb, alpha, row_min, cfg.texture_max_width, plain=rim)
         if texture is None:
             texture = PILImage.fromarray(
                 np.dstack([rgb, (alpha.clip(0, 1) * 255).astype(np.uint8)]), "RGBA"
