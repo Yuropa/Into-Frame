@@ -328,3 +328,85 @@ def sky_cone_patch(context, sky, sky_mask=None, margin_deg: float = 3.0, max_wid
     box = (int(round(c0 * s)), int(round(r0 * s)), int(round(c1 * s)), int(round(r1 * s)))
     rect = (box[0] / hi.width, box[1] / hi.height, box[2] / hi.width, box[3] / hi.height)
     return (hi if whole else hi.crop(box)), rect
+
+
+def harmonise_to_photo(panorama, cone: CapturedCone, layer=None, band_deg: float = 3.0, reach_deg: float = 40.0,
+                       max_gain: float = 1.6, work_width: int = 512):
+    """The outpainted panorama brought to the photograph's colours at the photographed cone's edge, and left as
+    generated further out: a panorama in which the photograph sits as a rectangle of deeper blue sky and greener
+    water in a paler, warmer outpainting (Paris, Rainier) shows that rectangle wherever a renderer draws the sky,
+    the water or a backdrop from it.
+
+    Along the cone's edge the photograph's pixels just inside (band_deg) are compared with the outpainting's just
+    outside, each averaged along the edge, net of the slope each side shows on its own over the next band (so a
+    real gradient across the edge is left alone); that ratio (linear light, a channel each) is carried out from the edge
+    and fades to nothing over reach_deg. layer: an optional bool array (any size; True = sky) -- the sky and the
+    rest are measured and carried apart, so that a sky's colour is never put on a hill. Inside the cone nothing
+    changes. Gains are held to [1/max_gain, max_gain]. panorama: PIL image; returns (PIL RGB image, info dict)."""
+    import numpy as np
+    from PIL import Image as PILImage
+    from scipy.ndimage import distance_transform_edt, gaussian_filter
+
+    img = panorama.convert("RGB")
+    W0, H0 = img.size
+    w = min(work_width, W0)
+    h = max(2, int(round(H0 * w / W0)))
+    lo = (np.asarray(img.resize((w, h), PILImage.BILINEAR), np.float64) / 255.0) ** 2.2
+    deg = w / 360.0                                         # work pixels a degree
+    small = CapturedCone(cone.hfov_deg, cone.vfov_deg, w, h, cone.photo_w, cone.photo_h, cone.pitch_deg)
+    u0, u1 = small.u_range
+    v0, v1 = small.v_range
+    cols, rows = np.arange(w) + 0.5, np.arange(h) + 0.5
+    du = np.maximum(np.maximum(u0 - cols, cols - u1), 0.0)[None, :] / deg
+    dv = np.maximum(np.maximum(v0 - rows, rows - v1), 0.0)[:, None] / deg
+    out_d = np.hypot(du, dv)                                # degrees outside the cone (0 inside)
+    in_d = np.minimum(np.minimum(cols - u0, u1 - cols)[None, :], np.minimum(rows - v0, v1 - rows)[:, None]) / deg
+    inside = out_d <= 0.0
+    if layer is not None:
+        lay = np.asarray(PILImage.fromarray(np.asarray(layer, np.uint8) * 255).resize((w, h), PILImage.NEAREST)) > 127
+        layers = [lay, ~lay]
+    else:
+        layers = [np.ones((h, w), bool)]
+    sig_edge = max(1.0, 2.0 * band_deg * deg)
+    gain = np.zeros((h, w, 3))
+    info = {"layers": []}
+    for L in layers:
+        inner = (inside & (in_d < band_deg) & L).astype(np.float64)
+        outer = (~inside & (out_d < band_deg) & L).astype(np.float64)
+        inner2 = (inside & (in_d >= band_deg) & (in_d < 2 * band_deg) & L).astype(np.float64)
+        outer2 = (~inside & (out_d >= band_deg) & (out_d < 2 * band_deg) & L).astype(np.float64)
+        if min(inner.sum(), outer.sum(), inner2.sum(), outer2.sum()) < 20:
+            info["layers"].append(None)
+            continue
+
+        def band(m):
+            return np.log(np.maximum(gaussian_filter(lo * m[..., None], (sig_edge, sig_edge, 0)) / np.maximum(gaussian_filter(m, sig_edge), 1e-6)[..., None], 1e-4))
+        i1, i2, o1, o2 = band(inner), band(inner2), band(outer), band(outer2)
+        ok = outer * (gaussian_filter(inner, sig_edge) > 1e-3) * (gaussian_filter(inner2, sig_edge) > 1e-3) * (gaussian_filter(outer2, sig_edge) > 1e-3)
+        # The step across the edge, net of the slope on either side: a sky that brightens toward a sun inside the
+        # photograph does so across the edge too, and that is no seam. (Bands one and two on each side; the change
+        # expected from the inner band to the outer is the mean of the two sides' own changes band to band.)
+        logr = (i1 - o1) + 0.5 * ((i1 - i2) + (o2 - o1))
+        # A step no bigger than the change either side shows band to band (cloud, texture) is not trusted: shrunk
+        # by that much, so only a step that stands out of its surroundings is carried.
+        noise = 0.5 * (np.abs(i1 - i2) + np.abs(o2 - o1))
+        logr = np.sign(logr) * np.maximum(np.abs(logr) - noise, 0.0)
+        logr = np.clip(logr, -np.log(max_gain), np.log(max_gain))
+        # Each outside pixel takes the ratio of the nearest edge point of its own layer, smoothed a little so the
+        # nearest-point regions do not show as rays; then it fades with the distance from the cone.
+        _, (iy, ix) = distance_transform_edt(ok <= 0, return_indices=True)
+        spread = gaussian_filter(logr[iy, ix] * L[..., None], (sig_edge, sig_edge, 0)) / np.maximum(gaussian_filter(L.astype(np.float64), sig_edge), 1e-6)[..., None]
+        t = np.clip(1.0 - out_d / reach_deg, 0.0, 1.0)
+        fade = t * t * (3.0 - 2.0 * t)                      # smoothstep: no crease where it ends
+        here = (~inside & L)[..., None]
+        gain = np.where(here, spread * fade[..., None], gain)
+        edge = logr[ok > 0]
+        info["layers"].append({"edge_gain": [round(float(v), 3) for v in np.exp(np.median(edge, axis=0))], "n_edge": int(ok.sum())})
+    up = np.stack([np.asarray(PILImage.fromarray(gain[..., c].astype(np.float32), mode="F").resize((W0, H0), PILImage.BILINEAR)) for c in range(3)], -1)
+    fu0, fu1 = cone.u_range
+    fv0, fv1 = cone.v_range
+    fc, fr = np.arange(W0) + 0.5, np.arange(H0) + 0.5
+    up = up * ~(((fc >= fu0) & (fc <= fu1))[None, :] & ((fr >= fv0) & (fr <= fv1))[:, None])[..., None]   # the photograph stays
+    full = np.asarray(img, np.float32) / 255.0
+    outv = np.clip(full ** 2.2 * np.exp(up), 0.0, 1.0) ** (1 / 2.2)
+    return PILImage.fromarray(np.clip(outv * 255.0 + 0.5, 0, 255).astype(np.uint8)), info

@@ -265,6 +265,82 @@ def test_grade_keeps_hue():
     assert np.allclose(keep_hue(np.array([0.9, 1.0, 1.1]), 0.6, 1.6), [0.9, 1.0, 1.1])
     assert np.allclose(keep_hue(np.array([3.0, 3.0, 0.1]), 0.35, 2.5), [2.5, 2.5, 0.35])   # both sides: a channel each
 
+
+def _scene_pair(M, seed=0, n=96):
+    """A built view and the photograph it should be: patches of ground, leaves and stone, the photograph's colours
+    the built ones through the matrix M (linear RGB); ids: the right half is a placed model."""
+    rng = np.random.default_rng(seed)
+    cols = rng.uniform(0.08, 0.7, (12, 12, 3))
+    cols[:6, :, 1] += 0.15                                    # some greener patches
+    built = np.kron(np.clip(cols, 0.02, 0.95), np.ones((8, 8, 1)))[:n, :n]
+    lin = built ** 2.2 @ np.asarray(M).T
+    photo = np.clip(lin, 0, 1) ** (1 / 2.2)
+    ids = np.zeros(built.shape[:2], int)
+    ids[:, n // 2:] = 3
+    return photo, built, ids
+
+
+def test_fit_grade_recovers_a_colour_cast():
+    """A built view greyer and cooler than the photograph is brought to it: the two colour distributions close up."""
+    M = np.array([[1.15, 0.05, -0.05], [0.02, 1.05, -0.02], [-0.05, -0.05, 0.85]])
+    photo, built, ids = _scene_pair(M)
+    g = grade.fit_grade(photo, built, np.ones(built.shape[:2], bool), ids, min_px=500)
+    assert g["used"], g
+    assert g["dist_after"] < 0.35 * g["dist_before"], g
+    assert {"matrix", "dist_before", "dist_after", "n_px", "model_share", "lum", "chroma"} <= set(g)    # what the stage records
+
+
+def test_fit_grade_holds_back_and_refuses():
+    """A grade that would saturate wildly is held back towards a plain gain; with nothing to gain it is not used;
+    unlit pixels (the photograph's own layers) are not fitted on."""
+    wild = np.array([[2.4, -0.8, -0.6], [-0.7, 2.3, -0.6], [-0.6, -0.8, 2.4]])
+    photo, built, ids = _scene_pair(wild, seed=1)
+    g = grade.fit_grade(photo, built, np.ones(built.shape[:2], bool), ids, min_px=500)
+    lum, hi, lo = grade._chroma_spread(np.asarray(g["matrix"]))
+    assert hi <= 1.7 + 1e-6 and g.get("held_back", 0) > 0, g
+    photo, built, ids = _scene_pair(np.eye(3), seed=2)
+    g = grade.fit_grade(photo, built, np.ones(built.shape[:2], bool), ids, min_px=500)
+    assert not g["used"] and np.allclose(g["matrix"], np.eye(3)), g
+    g = grade.fit_grade(photo, built, np.zeros(built.shape[:2], bool), ids, min_px=500)
+    assert not g["used"] and g["n_px"] == 0, g
+
+
+
+def test_panorama_edge_colour():
+    """The outpainting next to the photographed cone takes the photograph's colour there and is left as generated
+    far away; the photograph itself does not change; sky and ground are carried apart."""
+    from PIL import Image
+    from util.captured_cone import CapturedCone, harmonise_to_photo
+    W, H = 720, 360
+    cone = CapturedCone.from_fov(60.0, W, H, 600, 400)
+    (u0, u1), (v0, v1) = cone.u_range, cone.v_range
+    a = np.zeros((H, W, 3), np.float32)
+    a[: H // 2] = (0.55, 0.65, 0.8)                         # outpainted sky
+    a[H // 2:] = (0.3, 0.45, 0.35)                          # outpainted ground
+    lin = a ** 2.2
+    inside = np.zeros((H, W), bool)
+    inside[int(np.ceil(v0)):int(v1), int(np.ceil(u0)):int(u1)] = True
+    lin[inside & (np.arange(H)[:, None] < H // 2)] *= np.array([0.8, 0.9, 1.25])     # the photograph's deeper sky
+    lin[inside & (np.arange(H)[:, None] >= H // 2)] *= np.array([1.0, 1.3, 1.2])    # and greener water
+    img = Image.fromarray((np.clip(lin, 0, 1) ** (1 / 2.2) * 255 + 0.5).astype(np.uint8))
+    sky = np.zeros((H, W), bool); sky[: H // 2] = True
+    out, info = harmonise_to_photo(img, cone, layer=sky)
+    o, i = np.asarray(out, np.float32), np.asarray(img, np.float32)
+    assert np.abs(o[inside] - i[inside]).max() <= 1.0                                   # the photograph stays
+    c = int(u0) - 4                                                                    # just left of the cone
+    rs, rg = int(v0) + 10, int(v1) - 10                                               # a sky row and a ground row in the cone
+    near_sky, near_ground, in_sky, in_ground = o[rs, c], o[rg, c], i[rs, int(u0) + 4], i[rg, int(u0) + 4]
+    assert np.abs(near_sky - in_sky).max() < 8 and np.abs(near_ground - in_ground).max() < 8, (near_sky, in_sky, near_ground, in_ground)
+    assert np.abs(i[rg, c] - in_ground).max() > 2 * np.abs(near_ground - in_ground).max()     # closer than it was
+    # A smooth gradient across the edge with no step in it is left alone.
+    ramp = np.clip(60 + 120 * (np.arange(W) / W)[None, :, None] + np.zeros((H, 1, 3)), 0, 255).astype(np.uint8)
+    o2, info2 = harmonise_to_photo(Image.fromarray(ramp), cone)
+    assert np.abs(np.asarray(o2, np.float32) - ramp).max() <= 2.0, (np.abs(np.asarray(o2, np.float32) - ramp).max(), info2)
+    far = int(u0) - int(60 * W / 360)
+    assert np.abs(o[rs, far] - i[rs, far]).max() <= 1.0                                 # 60 degrees out: as generated
+    assert len([l for l in info["layers"] if l]) == 2
+
+
 if __name__ == "__main__":
     for name, f in list(globals().items()):
         if name.startswith("test_"):

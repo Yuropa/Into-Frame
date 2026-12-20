@@ -77,3 +77,138 @@ def gains(photo: np.ndarray, p: dict, groups: dict, now: dict, common: float = 1
         was = np.median([now.get(k) or [common] * 3 for k in here], axis=0)
         out[name] = {"gain": [round(float(v), 3) for v in g * was], "photo": back(a), "built": back(b), "after": back(b * g), "n_px": int(m.sum())}
     return out
+
+
+# ── the scene's colour grade ──────────────────────────────────────────────────────────────────────────────
+# One 3x3 matrix in linear RGB on every surface the renderers light (docs/viewer/lighting.glsl if_grade), fitted
+# from the photo view: the lit, built pixels against the photograph's at the same place. The lights (Exposure
+# Fit) hold the brightness and the per-model gains above each model's own colour; what neither holds is the
+# scene's colour as a whole -- a meadow rendered grey-teal under a photograph of bright yellow-greens, a coast
+# muddy brown under a sunset's oranges -- and the line where the photograph's own layers (the backdrop, the sky,
+# a cut-out) meet what was built shows it as a seam.
+
+def _srgb_to_lab(rgb: np.ndarray) -> np.ndarray:
+    """CIE Lab (D65) of sRGB values in 0..1, any leading shape."""
+    c = np.clip(rgb, 0.0, 1.0)
+    lin = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+    m = np.array([[0.4124, 0.3576, 0.1805], [0.2126, 0.7152, 0.0722], [0.0193, 0.1192, 0.9505]])
+    xyz = lin @ m.T / np.array([0.95047, 1.0, 1.08883])
+    f = np.where(xyz > 216 / 24389, np.cbrt(xyz), (24389 / 27 * xyz + 16) / 116)
+    return np.stack([116 * f[..., 1] - 16, 500 * (f[..., 0] - f[..., 1]), 200 * (f[..., 1] - f[..., 2])], -1)
+
+
+def _chroma_spread(M: np.ndarray) -> tuple[float, float, float]:
+    """How the matrix treats colour: (luminance gain, the largest and the smallest gain of the colour away from grey,
+    each relative to the luminance gain). Grey in, grey-ish out is what a grade keeps; a chroma gain far from 1
+    is a saturation the photograph did not ask for."""
+    grey = np.ones(3) / np.sqrt(3.0)
+    u = np.array([1.0, -1.0, 0.0]) / np.sqrt(2.0)
+    v = np.array([1.0, 1.0, -2.0]) / np.sqrt(6.0)
+    P = np.stack([u, v])                                  # the plane of colour away from grey
+    lum = float(grey @ M @ grey)
+    s = np.linalg.svd(P @ M @ P.T, compute_uv=False)
+    return lum, float(s[0] / max(lum, 1e-6)), float(s[-1] / max(lum, 1e-6))
+
+
+def _sqrtm(S: np.ndarray) -> np.ndarray:
+    w, V = np.linalg.eigh((S + S.T) / 2.0)
+    return (V * np.sqrt(np.clip(w, 1e-12, None))) @ V.T
+
+
+def _wmoment(x: np.ndarray, w: np.ndarray) -> np.ndarray:
+    """The weighted second moment (not centred) of the rows of x."""
+    return (x * w[:, None]).T @ x / max(float(w.sum()), 1e-12)
+
+
+def colour_distance(a: np.ndarray, wa: np.ndarray, b: np.ndarray, wb: np.ndarray, qs=(0.1, 0.25, 0.5, 0.75, 0.9)) -> float:
+    """How far apart two sets of sRGB colours are as distributions: the mean over L, a and b and over the quantiles
+    qs of the difference of the weighted quantiles (CIE Lab units). Two renders of a scene that stand a little
+    apart in the frame compare by this where a pixel-by-pixel difference compares where things are."""
+    la, lb = _srgb_to_lab(a), _srgb_to_lab(b)
+    out = []
+    for c in range(3):
+        qa = _wquantile(la[:, c], wa, qs)
+        qb = _wquantile(lb[:, c], wb, qs)
+        out.append(np.abs(qa - qb).mean())
+    return float(np.mean(out))
+
+
+def _wquantile(x: np.ndarray, w: np.ndarray, qs) -> np.ndarray:
+    o = np.argsort(x)
+    cw = np.cumsum(w[o])
+    cw = cw / max(float(cw[-1]), 1e-12)
+    return np.interp(np.asarray(qs), cw, x[o])
+
+
+def fit_grade(photo: np.ndarray, built: np.ndarray, lit: np.ndarray, ids: np.ndarray | None = None, erode: float = 0.025,
+              reg: float = 0.1, lum_range: tuple = (0.6, 1.6), chroma_range: tuple = (0.6, 1.7), white_range: tuple = (0.8, 1.25),
+              min_px: int = 4000, min_gain: float = 0.08, max_px: int = 200000) -> dict:
+    """The colour grade (a 3x3 matrix, linear RGB, by rows) that brings the photo view's lit pixels to the photograph's.
+
+    photo, built: H x W x 3 sRGB in 0..1, the same view; lit: the pixels the renderer lights (render-scene's light
+    passes: where the sun or the ambient changes the pixel), shrunk by `erode` of the frame's height so that a ridge or
+    a horizon the build placed a little off does not bring the photograph's sky in; ids: render-scene's object ids
+    (0: no placed model), so that the placed models and the ground count alike. A built scene stands where the
+    photograph's things are only roughly, so the grade is not fitted pixel by pixel: it is the linear map that gives
+    the built colours the photograph's second moments over the same region (the Monge-Kantorovich map between the two,
+    not centred, so it stays a matrix), held towards a plain gain (reg), and moved back towards that gain until its
+    luminance gain, saturation and white balance are inside the ranges. Used when it brings the two colour
+    distributions (colour_distance) closer by at least min_gain. Returns {"matrix", "dist_before", "dist_after",
+    "n_px", "lum", "chroma", "used", "why"}."""
+    from scipy.ndimage import binary_erosion
+    eye = np.eye(3)
+    out = {"matrix": eye.tolist(), "used": False}
+    lit = np.asarray(lit, bool) & (built.max(-1) > 0.004)
+    r = max(1, int(round(erode * lit.shape[0])))
+    lit = binary_erosion(lit, iterations=r) if lit.any() else lit
+    m = lit & (photo.max(-1) < 0.995) & (photo.max(-1) > 0.004)
+    out["n_px"] = int(m.sum())
+    if m.sum() < min_px:
+        out["why"] = f"{int(m.sum())} lit pixels, fewer than {min_px}"
+        return out
+    idx = np.flatnonzero(m.ravel())
+    if len(idx) > max_px:
+        idx = np.random.default_rng(0).choice(idx, max_px, replace=False)
+    P = (np.clip(photo, 0, 1).reshape(-1, 3)[idx]) ** 2.2
+    B = (np.clip(built, 0, 1).reshape(-1, 3)[idx]) ** 2.2
+    w = np.ones(len(idx))
+    if ids is not None and ids.shape == lit.shape:
+        obj = ids.ravel()[idx] > 0
+        n_obj = int(obj.sum())
+        if 0 < n_obj < len(idx):
+            share = min(0.5, max(n_obj / len(idx), 0.2))    # the models count for at least a fifth, at most half
+            w = np.where(obj, share / n_obj, (1 - share) / (len(idx) - n_obj))
+        out["model_share"] = round(n_obj / len(idx), 3)
+    Sb, Sp = _wmoment(B, w), _wmoment(P, w)
+    Rb = _sqrtm(Sb)
+    Rb_inv = np.linalg.inv(Rb + 1e-9 * eye)
+    M = Rb_inv @ _sqrtm(Rb @ Sp @ Rb) @ Rb_inv           # M Sb M^T = Sp, M symmetric positive
+    lumw = np.array([0.2126, 0.7152, 0.0722])
+    s = float(np.clip(np.sqrt((lumw @ Sp @ lumw) / max(lumw @ Sb @ lumw, 1e-12)), *lum_range))
+    M = (M + reg * s * eye) / (1.0 + reg)
+
+    def within(X):
+        lm, hi, lo = _chroma_spread(X)
+        white = X @ np.ones(3)
+        white = white / max(float(white.mean()), 1e-6)
+        return (lum_range[0] <= lm <= lum_range[1] and hi <= chroma_range[1] and lo >= chroma_range[0]
+                and white.min() >= white_range[0] and white.max() <= white_range[1])
+
+    if not within(M):
+        lo_t, hi_t = 0.0, 1.0                              # the share of M kept, against s I
+        for _ in range(20):
+            t = 0.5 * (lo_t + hi_t)
+            lo_t, hi_t = (t, hi_t) if within(t * M + (1 - t) * s * eye) else (lo_t, t)
+        M = lo_t * M + (1 - lo_t) * s * eye
+        out["held_back"] = round(1.0 - lo_t, 3)
+    enc = lambda x: np.clip(x, 0, 1) ** (1 / 2.2)  # noqa: E731
+    before = colour_distance(enc(B), w, enc(P), w)
+    after = colour_distance(enc(B @ M.T), w, enc(P), w)
+    lm, hi, lo = _chroma_spread(M)
+    out.update({"dist_before": round(before, 2), "dist_after": round(after, 2), "lum": round(lm, 3), "chroma": [round(lo, 3), round(hi, 3)]})
+    if after <= before * (1.0 - min_gain):
+        out.update({"matrix": [[round(float(v), 5) for v in row] for row in M], "used": True,
+                    "why": f"colour distance {before:.1f} -> {after:.1f}"})
+    else:
+        out["why"] = f"colour distance {before:.1f} -> {after:.1f}: not enough closer"
+    return out

@@ -4,6 +4,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { XRControllerModelFactory } from 'three/addons/webxr/XRControllerModelFactory.js';
+import { SceneSound } from './sound.js';
 
 const SCENES = { 'paris': 'Paris', 'shark-fin': 'Shark Fin', 'mount-rainier': 'Mount Rainier', 'iceland': 'Iceland', 'irises': 'Irises', 'impressionist-paris': 'Impressionist Paris', 'san-francisco': 'San Francisco', 'paris-test': 'Paris (test build)', 'shark-fin-test': 'Shark Fin (test build)', 'mount-rainier-test': 'Mount Rainier (test build)' };
 // The animated water's shader, shared with scripts/render-scene.py --animate.
@@ -117,6 +118,10 @@ const U = {
   skyZen: { value: new THREE.Vector3(0.25, 0.35, 0.55) },
   skyHor: { value: new THREE.Vector3(0.6, 0.65, 0.7) },
   ifHaze: { value: new THREE.Vector4(0.8, 0.85, 0.9, 1e9) },
+  // light.grade (lighting.glsl if_grade): the photograph's colours on what this viewer lights, by rows.
+  ifGradeR: { value: new THREE.Vector3(1, 0, 0) },
+  ifGradeG: { value: new THREE.Vector3(0, 1, 0) },
+  ifGradeB: { value: new THREE.Vector3(0, 0, 1) },
   // light.lightMap: the ground's baked sun (r) and sky (g), top-down; rect x0, z0, 1/width, 1/depth.
   ifLightMap: { value: null },
   ifLmRect: { value: new THREE.Vector4(0, 0, 0, 0) },
@@ -181,6 +186,7 @@ function lightMaterial(m, opt = {}) {
   m.onBeforeCompile = (sh, r) => {
     if (prev) prev.call(m, sh, r);
     sh.uniforms.ifTone = U.ifTone; sh.uniforms.ifHaze = U.ifHaze;
+    sh.uniforms.ifGradeR = U.ifGradeR; sh.uniforms.ifGradeG = U.ifGradeG; sh.uniforms.ifGradeB = U.ifGradeB;
     sh.uniforms.ifShade = { value: shade }; sh.uniforms.ifHazed = { value: hazed ? 1 : 0 };
     if (attr) {
       sh.vertexShader = '#define IF_LIGHT_ATTR\nattribute vec3 _light;\nvarying vec3 vIfLight;\n'
@@ -193,9 +199,12 @@ function lightMaterial(m, opt = {}) {
     }
     sh.fragmentShader = '#define IF_LIGHT\n' + (attr ? '#define IF_LIGHT_ATTR\nvarying vec3 vIfLight;\n' : '')
       + (lmap ? '#define IF_LIGHT_MAP\nvarying vec3 vIfWorld;\nuniform sampler2D ifLightMap;\nuniform vec4 ifLmRect;\n' : '')
-      + 'uniform vec3 ifTone;\nuniform vec4 ifHaze;\nuniform float ifShade;\nuniform float ifHazed;\n' + LIGHT.glsl + '\n'
+      + 'uniform vec3 ifTone;\nuniform vec4 ifHaze;\nuniform float ifShade;\nuniform float ifHazed;\n'
+      + 'uniform vec3 ifGradeR;\nuniform vec3 ifGradeG;\nuniform vec3 ifGradeB;\n' + LIGHT.glsl + '\n'
       + sh.fragmentShader.replace('#include <opaque_fragment>',
         (water ? 'outgoingLight = diffuseColor.rgb * mix(vec3(1.0), if_light_mod(ifTone, 1.0, 1.0, ifShadowLit, 0.0), ifShade);\n' : '')
+        // the grade on every lit surface but the water, which render-scene draws as its own emission
+        + (water ? '' : 'outgoingLight = if_grade(outgoingLight, ifGradeR, ifGradeG, ifGradeB, 1.0);\n')
         + 'if (ifHazed > 0.5) outgoingLight = if_haze(outgoingLight, length(vViewPosition), ifHaze);\n'
         + '#include <opaque_fragment>');
   };
@@ -313,7 +322,7 @@ async function loadScene(slug) {
   const bump = (key) => (n) => { done.set(key, n); let s = 0; for (const v of done.values()) s += v; progress(`Loading ${manifest.name || sceneName}…`, 0.05 + 0.9 * s / total); };
 
   const s = new THREE.Scene();
-  const st = { slug, manifest, base, sky: null, swayMaterials: [], movers: [], terrain: [], start: null, grass: null };
+  const st = { slug, manifest, base, sky: null, swayMaterials: [], movers: [], moverByIndex: [], terrain: [], start: null, grass: null };
   try {
     // Sky first: it is what most of the screen shows.
     st.sky = await buildSky(base + (manifest.sky?.image || 'sky.jpg'), manifest.sky || {}, base);
@@ -388,6 +397,7 @@ async function loadScene(slug) {
   setupMotion(manifest.motion || {});
   setupCamera(manifest.camera || {});
   simTime = 0;
+  sound.setScene(base, manifest, st.moverByIndex).then((has) => { if (token === loadToken) $('btn-sound').hidden = !has; });
   $('loading').hidden = true;
   const m = manifest;
   $('info').textContent = [m.name || sceneName, m.round ? `round ${m.round}` : null, m.built ? `built ${String(m.built).slice(0, 10)}` : null].filter(Boolean).join(' · ');
@@ -868,7 +878,7 @@ function grassBudget(st) {
 function placeMovers(s, models, movers, st) {
   // FORMAT.md, "Movers": a pose from base (position, rotationDeg in three's 'YXZ' order,
   // scale, GL frame) and the motion, set every frame.
-  for (const mv of movers) {
+  for (const [index, mv] of movers.entries()) {
     const model = models[mv.key];
     if (!model) continue;
     const obj = model.clone(true);
@@ -899,6 +909,7 @@ function placeMovers(s, models, movers, st) {
       for (let i = 1; i < path.length; i++) cum.push(cum[i - 1] + path[i].distanceTo(path[i - 1]));
     }
     st.movers.push({ holder, base, motion, path, cum });
+    st.moverByIndex[index] = holder;      // the sounds name movers by their index in instances.json
   }
 }
 
@@ -964,6 +975,8 @@ function addLights(s, manifest) {
   const hz = L.haze || {};
   U.ifHaze.value.set(...(hz.color || [0.8, 0.85, 0.9]), Number(hz.scaleM) || 1e9);
   if (params.get('haze') === '0') U.ifHaze.value.w = 1e9;            // test: no air
+  const gr = Array.isArray(L.grade) && L.grade.length === 3 && params.get('grade') !== '0' ? L.grade : [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+  U.ifGradeR.value.set(...gr[0]); U.ifGradeG.value.set(...gr[1]); U.ifGradeB.value.set(...gr[2]);
   const small = /Mobi|Android|iPhone|iPad|Quest|OculusBrowser/i.test(navigator.userAgent);
   renderer.shadowMap.enabled = !!(L.shadowTone && LIGHT.chunks) && params.get('shadows') !== '0';
   if (renderer.shadowMap.enabled) {
@@ -1157,6 +1170,7 @@ window.addEventListener('keydown', (e) => {
   }
   else if (e.code === 'KeyQ') cycleQuality();
   else if (e.code === 'KeyH') toggleHelp();
+  else if (e.code === 'KeyN' && !$('btn-sound').hidden) toggleSound();
 });
 window.addEventListener('keyup', (e) => keys.delete(e.code));
 window.addEventListener('blur', () => keys.clear());
@@ -1172,6 +1186,13 @@ function toggleMotion() {
   $('btn-motion').textContent = motionOn ? 'Motion on' : 'Motion off';
   $('btn-motion').setAttribute('aria-pressed', String(motionOn));
 }
+// Sound (sound.js): off until asked for, since a browser plays nothing before a click or key.
+const sound = new SceneSound();
+async function toggleSound() {
+  const on = await sound.toggle();
+  $('btn-sound').textContent = on ? 'Sound on' : 'Sound off';
+  $('btn-sound').setAttribute('aria-pressed', String(on));
+}
 function cycleQuality() {
   quality = quality === 'auto' ? 'high' : quality === 'high' ? 'low' : 'auto';
   $('btn-quality').textContent = `Quality: ${quality}`;
@@ -1185,6 +1206,7 @@ $('btn-play').addEventListener('click', togglePlay);
 $('btn-motion').addEventListener('click', toggleMotion);
 $('btn-reset').addEventListener('click', resetView);
 $('btn-quality').addEventListener('click', cycleQuality);
+$('btn-sound').addEventListener('click', toggleSound);
 $('btn-help').addEventListener('click', toggleHelp);
 $('scene-pick').addEventListener('change', (e) => { location.hash = e.target.value; });
 window.addEventListener('hashchange', () => loadScene(location.hash.slice(1)));
@@ -1331,6 +1353,7 @@ renderer.setAnimationLoop(() => {
   walk(dt);
   if (renderer.xr.isPresenting) xrUpdate(dt);
   renderOnce();
+  sound.update(camera, dt);
 });
 
 let released = false;

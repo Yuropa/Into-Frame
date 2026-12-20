@@ -240,7 +240,10 @@ def cutout_shader_dir() -> str:
 # grass (1, 1), the other objects (0, 1: their textures carry their own shading), the water
 # (0.5, 0), the backdrops and everything unlit (0, 0).
 LIGHT = {"tone": (1.0, 1.0, 1.0), "haze": (0.8, 0.85, 0.9, 1.0e9), "fit": None,
-         "sky": ((0.25, 0.35, 0.55), (0.6, 0.65, 0.7))}     # the sky's zenith and horizon colour (water.glsl)
+         "sky": ((0.25, 0.35, 0.55), (0.6, 0.65, 0.7)),     # the sky's zenith and horizon colour (water.glsl)
+         # if_grade's matrix, by rows (scene.lighting.fit["grade"], Scene Continuity): the photograph's colours on
+         # what this renderer lights or hazes, before the air; identity until fitted
+         "grade": ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))}
 
 
 def carry_ripple(low: np.ndarray, high: np.ndarray, water: np.ndarray, u0: int, u1: int, v1: int, deg: float, side: tuple = (8.0, 14.0), below: tuple = (3.0, 5.0)):
@@ -281,6 +284,7 @@ def _light_patch(text: str) -> str:
         return text
     text = text.replace("uniform vec3 ambient_light;", "uniform vec3 ambient_light;\nuniform vec3 if_tone;\nuniform vec4 if_haze_p;\n"
                         "uniform vec3 if_mode;\nuniform vec2 if_sbias;\nuniform sampler2D if_lightmap;\nuniform vec4 if_lm_rect;\n"
+                        "uniform vec3 if_grade_r;\nuniform vec3 if_grade_g;\nuniform vec3 if_grade_b;\n"
                         "float if_shadow_lit = 1.0;", 1)
     text = text.replace("\nvoid main()", "\n" + glsl + "\nvoid main()", 1)
     # The fitted map covers a box round the camera: nothing past its sides is shadowed by it
@@ -295,7 +299,12 @@ def _light_patch(text: str) -> str:
                         "        if (if_mode.z > 0.5 && if_mode.z < 1.5) { float q = floor(uv_1.x / 2.0); if_l = vec3(uv_1.x - 2.0 * q, uv_1.y, q / 255.0); }\n#endif\n"
                         "        if (if_mode.z > 1.5) { vec2 lq = (frag_position.xz - if_lm_rect.xy) * if_lm_rect.zw;\n"
                         "            if (all(greaterThan(lq, vec2(0.0))) && all(lessThan(lq, vec2(1.0)))) if_l = vec3(texture(if_lightmap, lq).rg, 0.0); }\n"
-                        "        color.xyz *= mix(vec3(1.0), if_light_mod(if_tone, if_l.x, if_l.y, if_shadow_lit, if_l.z), if_mode.x);\n    }\n"
+                        "        color.xyz *= mix(vec3(1.0), if_light_mod(if_tone, if_l.x, if_l.y, if_shadow_lit, if_l.z), if_mode.x);\n"
+                        "    }\n"
+                        # The grade on every lit material, whether or not the scene light is on; not on the
+                        # unlit ones (material_for: black base colour, the photograph as emission).
+                        "    if (!(dot(material.base_color_factor.rgb, vec3(1.0)) < 1e-4 && material.emissive_factor.r > 0.999))\n"
+                        "        color.xyz = if_grade(color.xyz, if_grade_r, if_grade_g, if_grade_b, 1.0);\n"
                         "    if (if_mode.y > 0.5) color.xyz = if_haze(color.xyz, length(cam_pos - frag_position), if_haze_p);\n"
                         + marker, 1)
     return text
@@ -338,6 +347,9 @@ def light_uniforms(primitive) -> list:
     texel = 2.0 * R / 2048.0
     return [("if_tone", np.asarray(LIGHT["tone"], dtype=np.float32)),
             ("if_haze_p", np.asarray(LIGHT["haze"], dtype=np.float32)),
+            ("if_grade_r", np.asarray(LIGHT["grade"][0], dtype=np.float32)),
+            ("if_grade_g", np.asarray(LIGHT["grade"][1], dtype=np.float32)),
+            ("if_grade_b", np.asarray(LIGHT["grade"][2], dtype=np.float32)),
             ("if_mode", np.asarray(mode, dtype=np.float32)),
             # depth bias (in the map's 0..1 depth): 3 texels' worth of slope, at least half a texel
             ("if_sbias", np.asarray((3.0 * texel / D, 0.5 * texel / D), dtype=np.float32)),
@@ -1165,7 +1177,7 @@ class SceneBuilder:
             tex = getattr(m, "preview_image", None) if getattr(m, "preview_overlay", False) else None
             if tex is None:
                 tex = self.image_for("water_photo_texture")
-            self._water_photo_tex = self._harmonise_cone_edge(self._fill_hidden_water(self._water_inlay(tex))) if tex is not None else None
+            self._water_photo_tex = self._harmonise_cone_edge(edge_colour(self.context, self._fill_hidden_water(self._water_inlay(tex)), "water", self.log)) if tex is not None else None
             if self._water_photo_tex is not None and pose is not None and getattr(self.args, "animate", 0):
                 self._water_photo_tex = self._erase_photographed_wakes(self._water_photo_tex, tm, np.asarray(uv), pose)
         if self._water_photo_tex is None:
@@ -2935,6 +2947,31 @@ def split_cone_alpha(w: np.ndarray, m: np.ndarray) -> tuple[np.ndarray, np.ndarr
     return np.where(1.0 - a > 1e-3, w * (1.0 - m) / np.maximum(1.0 - a, 1e-3), 0.0).astype(np.float32), a.astype(np.float32)
 
 
+def edge_colour(context, img: PILImage.Image, what: str, log, layer=None) -> PILImage.Image:
+    """An equirect texture (the sky, the water) with the outpainting's colour brought to the photograph's at the
+    photographed cone's edge and left as generated further out (util.captured_cone.harmonise_to_photo): the cone
+    showed as a rectangle of deeper sky and greener water. Alpha is kept. RENDER_EDGE_COLOUR=0 leaves it."""
+    if os.environ.get("RENDER_EDGE_COLOUR", "1") == "0" or img is None:
+        return img
+    try:
+        from util.captured_cone import captured_cone_from_context, harmonise_to_photo
+        cone = captured_cone_from_context(context, *img.size)
+        if cone is None:
+            return img
+        if layer is None and img.mode == "RGBA":
+            layer = np.asarray(img.getchannel("A")) > 127          # the water where the texture has it
+        out, info = harmonise_to_photo(img.convert("RGB"), cone, layer=layer)
+        gains = [l["edge_gain"] for l in info["layers"] if l]
+        log(f"  {what}: colour at the photograph's edge carried outward (edge gains {gains})")
+        if img.mode == "RGBA":
+            out = out.convert("RGBA")
+            out.putalpha(img.getchannel("A"))
+        return out
+    except Exception as e:  # noqa: BLE001
+        log(f"  {what}: edge colour kept ({type(e).__name__}: {e})")
+        return img
+
+
 def sky_image(context, scene: dict, img: PILImage.Image, whole: bool = True, sr: bool = True):
     """The skybox as every renderer draws it: (sky, patch, rect). sky: sky_with_sea. patch:
     the photographed sky at the photograph's resolution, the photograph inlaid where both it
@@ -2943,7 +2980,7 @@ def sky_image(context, scene: dict, img: PILImage.Image, whole: bool = True, sr:
     The skybox is 4096 px round the sphere, about half the photograph's resolution there:
     the photographed clouds drew soft. whole=True: the sky alone, the patch pasted in at
     the sky's own resolution (for anything that wants one image)."""
-    img = sky_with_sea(context, scene, img)
+    img = edge_colour(context, sky_with_sea(context, scene, img), "sky", lambda m: print(m, flush=True), layer=context.input_sky_mask())
     made = None
     if os.environ.get("RENDER_SKY_INLAY", "1") != "0":
         try:
@@ -3048,6 +3085,9 @@ def main() -> int:
     ap.add_argument("--animate", type=float, default=0.0,
                     help="render this many seconds of the scene's motion (scene.json 'motion': plants in the wind, "
                          "boats on the water, the water's flow, the sky's drift) from the capture camera -> animate.mp4")
+    ap.add_argument("--sound", type=Path, default=None, metavar="BUNDLE",
+                    help="--animate: give animate.mp4 the scene's sounds, heard from the capture camera: a web scene bundle "
+                         "of this run with a sounds section (export-web-scene.py; server/pipeline/soundscape/mix.py)")
     ap.add_argument("--anim-masks", action="store_true",
                     help="--animate: also write anim_masks.npz (per-frame labels: 0 sky, 1 water, 2 vegetation, "
                          "3 other, 10+k mover k; and the water's expected screen velocity) for scratch/r4/anim/metrics.py")
@@ -3107,6 +3147,10 @@ def main() -> int:
         if isinstance(tint, (list, tuple)) and len(tint) == 3:
             args.ambient_tint = [float(v) for v in tint]
         args.object_gain = float(src.get("object_gain") or 1.0)
+        grade = src.get("grade")
+        if isinstance(grade, dict) and np.asarray(grade.get("matrix") or [], dtype=np.float64).shape == (3, 3):
+            LIGHT["grade"] = tuple(tuple(float(v) for v in row) for row in grade["matrix"])
+            log(f"colour grade (Scene Continuity): rows {[[round(v, 3) for v in r] for r in LIGHT['grade']]}")
         gains = src.get("object_gains")
         args.object_gains = {str(k): [float(x) for x in v] for k, v in gains.items()} if isinstance(gains, dict) else {}
         if args.object_gains:
@@ -3216,6 +3260,19 @@ def main() -> int:
         sys.path.insert(0, str(ROOT / "scripts"))
         from frames_to_mp4 import encode as encode_mp4
         mp4 = encode_mp4(sorted(out.glob("anim_*.png")), out / "animate.mp4", args.fps)
+        if args.sound is not None:
+            sys.path.insert(0, str(ROOT / "server"))
+            from pipeline.soundscape import mix as sound_mix
+            track = sound_mix.mix(args.sound, frames / float(args.fps), log=log)
+            if track is None:
+                log(f"animate: {args.sound} has no sounds; the video is silent")
+            else:
+                sound_mix.write_wav(out / "animate.wav", track)
+                silent = out / "animate_silent.mp4"
+                Path(mp4).replace(silent)
+                mp4 = sound_mix.mux(silent, track, out / "animate.mp4")
+                silent.unlink()
+                log(f"animate: sound from {args.sound} -> {mp4}")
         if args.anim_masks:
             np.savez_compressed(out / "anim_masks.npz", labels=np.stack(mask_frames), water_vel=water_vel, fps=args.fps,
                                 movers=np.array(len(builder.mover_nodes)))

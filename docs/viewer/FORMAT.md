@@ -327,9 +327,29 @@ cell (iz, ix) has its centre at `(x0 + (ix + 0.5) dx, z0 + (iz + 0.5) dx)`.
                        "friction": [static, dynamic], "restitution": 0.1,
                        "collider": "mesh" | "box" | "capsule" | "convex" | "none",
                        "boundsMin": [x, y, z], "boundsMax": [x, y, z], "evidence": "default"}},
-  "objects": {"<key>": {physics block}}                                                  // version 2
+  "objects": {"<key>": {physics block}},                                                 // version 2
+  "ground": {"n": 512, "size_m": 64.0, "origin": [x0, z0], "dx": 0.125,                  // optional
+             "file": "physics_ground.bin", "layout": ["material"],
+             "materials": [{"name": "sand", "bearingKpa": 5, "bearingPerMKpa": 1500, "maxDepthM": 0.25, "rim": 0.6,
+                            "reposeDeg": 33, "recoveryS": 0, "restitution": 0.05, "friction": [0.6, 0.5], "darken": 0.12}],
+             "byRegionType": {"ground": "sand", "terrain": "rock"}, "values": {"sand": {"bearing_kpa": V, ...}}}
 }
 ```
+
+**Ground** (`ground`, optional; `server/physics/ground.py`). What the ground round the capture
+point is made of and how it gives under a load. `physics_ground.bin` is one byte per cell (not
+float32), `[iz][ix]` as the other grids, an index into `materials`. A material is numbers only,
+and one model serves them all: the ground yields where the contact pressure passes `p_flow(z) =
+bearingKpa + bearingPerMKpa z` (kPa, z the depth in m); a body resting on it (a sphere of radius
+R: patch `a^2 = 2 R z`) sinks until `F = p_flow(z) 2 pi R z`; an impact sinks it until `(1 -
+restitution^2) m v^2 / 2 = 2 pi R (bearing z^2 / 2 + perM z^3 / 3)`; never past `maxDepthM`. A
+share `rim` of the pushed volume heaps round the dent, the grains slump to `reposeDeg`,
+`recoveryS` (0: never) is how fast a wet ground flows back, `darken` how much darker the pressed
+surface looks; `restitution` and `friction` are a body's contact with it. Hard ground (rock,
+paving) has `maxDepthM` 0. Physics Blocks chooses each Region Map type's material from the
+segmentation's label names and the plan (`byRegionType`), granular ground within the water's
+reach turns wet, and `values` keeps every number's `{"v", "src", "conf", "unit", "note"}`.
+Unity: `Physics/IFGround.cs` (and `GroundDent.hlsl` for the look); the web viewer ignores it.
 
 **Wind** (`server/physics/wind.py`). One horizontal velocity per cell at `z_ref_m` above the
 ground. A step, in order: *Force* (relax toward the target: `dir x speed_ms x max(1 + gustiness
@@ -494,7 +514,10 @@ needs at least three accepted clips in which it failed. The variants of a model 
 
 `manifest.sounds = {"file": "sounds.json", "version": 1}` and `sounds/*.ogg` (Ogg Vorbis, 48 kHz;
 one channel, the ambience two) when the run has a Soundscape (`server/pipeline/soundscape/`).
-A bundle without it is silent; the web viewer does not play it, Unity's `IFSound` does.
+A bundle without it is silent. Unity's `IFSound` plays all of it; the web viewer (`sound.js`) the
+ambience and the emitters, once the user turns sound on (it has no physics, so no hits); and
+`render-scene.py --animate --sound <bundle>` mixes them into the video, heard from the capture
+camera (`server/pipeline/soundscape/mix.py`). All three use the same loudness below.
 
 ```json
 {"version": 1, "frame": "GL", "full_scale_db": 80, "loop_rms_dbfs": -23, "ground": "stone", "planned_by": "agent" | "rules",
@@ -516,7 +539,10 @@ A bundle without it is silent; the web viewer does not play it, Unity's `IFSound
   `points`. `each`: one source a point. `nearest`: the points are samples of one wide thing (a
   river, a line of trees), heard from its nearest part. Falls off as 1 / distance, gone at
   `audible_m` (for a `wind` sound, three times the photographed day's: a gale carries further).
-  `occasional` plays one of its files every `every_s` on average.
+  `occasional` plays one of its files every `every_s` on average. An emitter on the water's edge
+  (the plan's source `shore`: surf, waves breaking on rock, small waves on a bank) is `each` at up
+  to ten places along it, where water.glb's `_SHORE` is under 1.5 m, spread out within reach.
+  Every boat has a sound of its hull in the water; one that sails a course its engine (`speed`).
 - *driven_by*. `level_db` is for the scene as photographed. `wind`: follows the wind where the
   sound is, against the scene's own (a doubling is about +12 dB). `water`: the waves. `speed`:
   silent while its mover is still.

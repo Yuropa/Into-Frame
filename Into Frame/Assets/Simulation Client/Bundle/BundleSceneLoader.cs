@@ -129,6 +129,7 @@ public class BundleSceneLoader : MonoBehaviour
         IdSunRaw = Shader.PropertyToID("_IF_SunColourRaw"), IdSurf = Shader.PropertyToID("_IF_Surf"),
         IdBoatA = Shader.PropertyToID("_IF_BoatA"), IdBoatB = Shader.PropertyToID("_IF_BoatB"),
         IdTone = Shader.PropertyToID("_IF_Tone"), IdHaze = Shader.PropertyToID("_IF_Haze"),
+        IdGradeR = Shader.PropertyToID("_IF_GradeR"), IdGradeG = Shader.PropertyToID("_IF_GradeG"), IdGradeB = Shader.PropertyToID("_IF_GradeB"),
         IdSkyZen = Shader.PropertyToID("_IF_SkyZen"), IdSkyHor = Shader.PropertyToID("_IF_SkyHor"),
         IdLightMap = Shader.PropertyToID("_IF_LightMap"), IdLmRect = Shader.PropertyToID("_IF_LmRect");
 
@@ -514,6 +515,18 @@ public class BundleSceneLoader : MonoBehaviour
         var hz = BundleJson.Obj(L, "haze");
         var hc = BundleJson.Floats(hz, "color") ?? new float[] { 0.8f, 0.85f, 0.9f };
         Shader.SetGlobalVector(IdHaze, new Vector4(hc[0], hc[1], hc[2], BundleJson.F(hz, "scaleM", 1e9f)));
+        // FORMAT light.grade (lighting.glsl if_grade): the photograph's colours on the lit surfaces, by rows.
+        var grade = BundleJson.Arr(L, "grade");
+        float[][] rows = { new[] { 1f, 0f, 0f }, new[] { 0f, 1f, 0f }, new[] { 0f, 0f, 1f } };
+        if (grade != null && grade.Count == 3)
+            for (int k = 0; k < 3; k++)
+            {
+                var row = BundleJson.Floats(grade[k], null);
+                if (row != null && row.Length == 3) rows[k] = row;
+            }
+        Shader.SetGlobalVector(IdGradeR, new Vector4(rows[0][0], rows[0][1], rows[0][2], 0f));
+        Shader.SetGlobalVector(IdGradeG, new Vector4(rows[1][0], rows[1][1], rows[1][2], 0f));
+        Shader.SetGlobalVector(IdGradeB, new Vector4(rows[2][0], rows[2][1], rows[2][2], 0f));
         var sz = BundleJson.Floats(L, "skyZenith") ?? new float[] { 0.25f, 0.35f, 0.55f };
         var sh = BundleJson.Floats(L, "skyHorizon") ?? new float[] { 0.6f, 0.65f, 0.7f };
         Shader.SetGlobalVector(IdSkyZen, new Vector4(sz[0], sz[1], sz[2], 0f));

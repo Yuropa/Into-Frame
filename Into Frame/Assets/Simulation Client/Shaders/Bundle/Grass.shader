@@ -107,6 +107,7 @@ Shader "IntoFrame/Bundle/Grass"
                 shadowLit = MainLightRealtimeShadow(TransformWorldToShadowCoord(i.positionWS));
             #endif
                 rgb *= if_light_mod(_IF_Tone.rgb, i.light.x, i.light.y, shadowLit, 0.0);
+                rgb = if_grade(rgb, _IF_GradeR.xyz, _IF_GradeG.xyz, _IF_GradeB.xyz, 1.0);
                 rgb = if_haze(rgb, distance(_WorldSpaceCameraPos, i.positionWS), _IF_Haze);
                 return half4(rgb * _IF_Exposure, 1.0);
             }

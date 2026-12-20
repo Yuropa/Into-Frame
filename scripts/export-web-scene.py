@@ -407,6 +407,9 @@ def main() -> int:
     ns.object_gain = float(src.get("object_gain") or 1.0)
     gains = src.get("object_gains")
     ns.object_gains = {str(k): [float(x) for x in v] for k, v in gains.items()} if isinstance(gains, dict) else {}
+    grade = src.get("grade")       # Scene Continuity's colour grade (lighting.glsl if_grade): manifest.light.grade
+    grade = [[round(float(v), 5) for v in row] for row in grade["matrix"]] if isinstance(grade, dict) and \
+        np.asarray(grade.get("matrix") or [], dtype=np.float64).shape == (3, 3) else None
     if fit:
         ns.ambient *= float(fit.get("ambient_scale") or 1.0)
     elif fit_path.exists():
@@ -550,7 +553,8 @@ def main() -> int:
     # A model the Object Modelling stage made is carried as it was made (several materials, normal
     # and roughness maps) in place of the one-texture copy render-scene draws; same frame, same gain.
     made = {}
-    for stage, folder in (("Object Modelling", run_dir / "Object Modelling" / "native"), ("Scene Continuity", run_dir / "Scene Continuity" / "models" / "native")):
+    for stage, folder in (("Object Modelling", run_dir / "Object Modelling" / "native"), ("Scene Continuity", run_dir / "Scene Continuity" / "models" / "native"),
+                          ("Ground Objects", run_dir / "Ground Objects" / "native")):
         made.update({k: folder / f"{k}.glb" for k in models if (folder / f"{k}.glb").is_file() and context.wrote(stage, k)})
     if made:
         from pipeline.object_modelling.glb import bundled
@@ -793,7 +797,8 @@ def main() -> int:
         "light": {"sunDir": [round(float(v), 6) for v in d * mirror], "sunColor": [round(v, 4) for v in rgb],
                   "sunIntensity": round(float(sun.get("intensity") or 1.0) * float(ns.sun_scale), 4),
                   "ambient": [round(float(v), 5) for v in builder._ambient()], "exposure": 1.0,
-                  **_light_manifest(getattr(builder, "light", None))},
+                  **_light_manifest(getattr(builder, "light", None)),
+                  **({"grade": grade} if grade else {})},
     }
     lmap = (getattr(builder, "light", None) or {}).get("lightMap")
     if lmap is not None:

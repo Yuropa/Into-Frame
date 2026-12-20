@@ -34,4 +34,15 @@ float3 if_haze(float3 col, float dist, float4 haze) {
     return lerp(haze.rgb, col, t);
 }
 
+// The photograph's colours on what the renderer makes: a 3x3 matrix in linear RGB, fitted at
+// the end of the build (Scene Continuity, grade.fit_grade) from the photo view's lit, built
+// pixels against the photograph's, and passed as its three rows (the bundle's light.grade;
+// identity when absent). amount: 1 on a surface the renderer lights or hazes, 1 - photo on the
+// panorama layer, 0 on the photographic layers (backdrops, cards, the sky) that are the
+// photograph already.
+float3 if_grade(float3 col, float3 row_r, float3 row_g, float3 row_b, float amount) {
+    float3 g = max(float3(dot(row_r, col), dot(row_g, col), dot(row_b, col)), ((float3)(0.0)));
+    return lerp(col, g, clamp(amount, 0.0, 1.0));
+}
+
 #endif // INTOFRAME_LIGHTING_COMMON

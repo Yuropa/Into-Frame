@@ -28,3 +28,14 @@ vec3 if_haze(vec3 col, float dist, vec4 haze) {
     float t = exp(-max(dist, 0.0) / max(haze.w, 1.0));
     return mix(haze.rgb, col, t);
 }
+
+// The photograph's colours on what the renderer makes: a 3x3 matrix in linear RGB, fitted at
+// the end of the build (Scene Continuity, grade.fit_grade) from the photo view's lit, built
+// pixels against the photograph's, and passed as its three rows (the bundle's light.grade;
+// identity when absent). amount: 1 on a surface the renderer lights or hazes, 1 - photo on the
+// panorama layer, 0 on the photographic layers (backdrops, cards, the sky) that are the
+// photograph already.
+vec3 if_grade(vec3 col, vec3 row_r, vec3 row_g, vec3 row_b, float amount) {
+    vec3 g = max(vec3(dot(row_r, col), dot(row_g, col), dot(row_b, col)), vec3(0.0));
+    return mix(col, g, clamp(amount, 0.0, 1.0));
+}

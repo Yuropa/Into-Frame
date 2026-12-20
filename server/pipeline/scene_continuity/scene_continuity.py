@@ -46,7 +46,8 @@ class SceneContinuityConfiguration(PipelineStageConfiguration):
     def __init__(self, name: str, device, torch_dtype: Any, log: Logger, keys=None, seed: int = 0, reach_m: float = 250.0, max_usd: float = 10.0,
                  model_parts: bool = True, only: Any = None, rework: Any = None, max_new_boats: int = 3, per_object_usd: float = 2.0,
                  max_builds: int = 7, jobs: int = 3, scene_triangles: int = 250000, shadow_radius_m: float = 150.0, ledger: str = "",
-                 grade: bool = True, parts_from: str = "", variants: int = 6, far_screen: float = 0.1, far_ratio: float = 0.25):
+                 grade: bool = True, parts_from: str = "", variants: int = 6, far_screen: float = 0.1, far_ratio: float = 0.25,
+                 colour_grade: bool = True):
         super().__init__(name, device, torch_dtype, log, keys, seed=seed)
         self.reach_m, self.max_usd, self.ledger = float(reach_m), float(max_usd), str(ledger or "")
         self.model_parts = bool(model_parts)                # False: plain placeholders stand where modules go (no money beyond the reading)
@@ -56,6 +57,7 @@ class SceneContinuityConfiguration(PipelineStageConfiguration):
         self.options = dict(per_object_usd=float(per_object_usd), builds=int(max_builds), jobs=int(jobs), scene_triangles=int(scene_triangles), variants_max=int(variants))
         self.far_screen, self.far_ratio = float(far_screen), float(far_ratio)     # lod.py: copies smaller than this share of the view draw a far version
         self.parts_from = str(parts_from or "")            # an earlier run (its folder, or its Scene Continuity folder): the parts it made are used again
+        self.colour_grade = bool(colour_grade)             # the scene's colour grade (grade.fit_grade) after everything is built
 
 
 def prior_models(where: str):
@@ -131,8 +133,12 @@ class SceneContinuityStage(PipelineStage):
             import traceback
             self.log_warning(f"Scene Continuity: the scene stays as it was ({type(e).__name__}: {e})\n{traceback.format_exc()}")
             rec["why"] = f"{type(e).__name__}: {e}"
-        finally:
-            self.finish_progress(task)
+        if self.config.colour_grade:
+            try:
+                self._colour_grade(context, rec)
+            except Exception as e:  # noqa: BLE001
+                self.log_warning(f"Scene Continuity: no colour grade ({type(e).__name__}: {e})")
+        self.finish_progress(task)
         if self.output is not None:
             (self.output / "record.json").write_text(json.dumps(rec, indent=1, default=str))
         context.add_object(RECORD, rec)
@@ -523,6 +529,36 @@ class SceneContinuityStage(PipelineStage):
                     for k in sorted(members)}
             fit["object_gains"] = dict(fit.get("object_gains") or {}, **{k: [round(float(v), 3) for v in t] for k, t in tint.items()})
             self.log_info(f"  colour of {name}: x{g['gain']} on {g['n_px']} px (photograph {g['photo']}, built {g['built']} -> {g['after']})")
+
+    def _colour_grade(self, context, rec) -> None:
+        """The scene's colour as a whole held to the photograph's: one matrix on every lit surface (grade.fit_grade,
+        docs/viewer/lighting.glsl if_grade), fitted on the photo view as it now stands, every model built and graded.
+        Any grade an earlier run left is taken off first, so a replay fits the same thing."""
+        from PIL import Image
+        from pipeline.scene_continuity import grade
+        scene, photo = context.input_scene(ContextKey.SCENE), context.input_image(ContextKey.INPUT)
+        light = getattr(scene, "lighting", None) if scene is not None else None
+        if self.output is None or photo is None or light is None or getattr(light, "fit", None) is None:
+            return
+        light.fit.pop("grade", None)
+        run = getattr(context, "loaded_from", None) or self.output.parent
+        context.add_scene(ContextKey.SCENE, scene)
+        context.save(path=run)
+        out = self.output / "build" / "colour_grade"
+        p = grade.photo_view(Path(run), json.loads(json.dumps(scene.encode(), default=lambda v: v.tolist() if hasattr(v, "tolist") else str(v))), out, timeout=2400)
+        h, w = p["ids"].shape
+        passes = {t: np.load(out / f"photo_pass_{t}.npy").astype(np.float32) for t in ("sun", "amb", "unlit")}
+        size = lambda a: a if a.shape[:2] == (h, w) else np.asarray(Image.fromarray(np.clip(a * 255, 0, 255).astype(np.uint8)).resize((w, h)), np.float32) / 255.0  # noqa: E731
+        lit = (np.abs(size(passes["sun"]) - size(passes["unlit"])) + np.abs(size(passes["amb"]) - size(passes["unlit"]))).sum(-1) > 2e-3
+        img = np.asarray(photo.image.convert("RGB").resize((w, h)), np.float32) / 255.0
+        g = grade.fit_grade(img, p["built"], lit, p["ids"])
+        rec["colour_grade"] = g
+        if g.get("used"):
+            light.fit["grade"] = {"matrix": g["matrix"], "distance_before": g["dist_before"], "distance_after": g["dist_after"]}
+        context.add_scene(ContextKey.SCENE, scene)
+        self.log_info(f"Scene Continuity: colour grade {'applied' if g.get('used') else 'not applied'} ({g.get('why')}; "
+                      f"{g.get('n_px')} lit px, models {g.get('model_share')}, luminance x{g.get('lum')}, colour x{g.get('chroma')}"
+                      + (f", held back {g['held_back']}" if g.get("held_back") else "") + ")")
 
     @staticmethod
     def _formation_in_the_way(context, key, left, right, sz) -> bool:

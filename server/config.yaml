@@ -3012,6 +3012,33 @@ stages:
     model: claude-opus-5-5
     max_fixes: 12            # remedies applied in one round
 
+  - name: Ground Objects
+    stage: GroundObjectsStage
+    enabled: false
+    # What the ground texture round the viewer (the near-ground plate) shows lying on it -- stones, tufts,
+    # sticks painted flat -- made 3D (pipeline/ground_objects/): an agent names the kinds and the bare ground,
+    # SAM 2.1 outlines everything and CLIP names each outline, the agent checks the outlines, Object Modelling's agent models
+    # each kept kind (several individuals), LaMa paints them out of the plate (seamless), and copies are
+    # put back where the plate had them, sized as measured, stones with a collider. A kind that cannot be
+    # modelled stays in the texture. Off by default because it costs money (about $0.5-1.5 a scene);
+    # scripts/replay-stage.py <run> "Ground Objects" runs it on a built scene.
+    max_usd: 2.0             # the most this stage may ever spend on a run (spend.jsonl)
+    model: claude-sonnet-5-5 # the survey, the check and the models
+    per_kind_usd: 0.45
+    max_builds: 4            # programs built and looked at, per kind
+    variants: 4              # individuals one program gives
+    max_kinds: 3
+    min_count: 8             # a kind found fewer times than this on the plate is left in the texture
+    min_right: 0.6           # the agent's share of right outlines a kind needs
+    reach_m: 25.0            # copies farther from the viewer than this are not placed
+    rock_triangles: 900      # per individual
+    plant_triangles: 2500
+    inpaint: lama            # lama: the ground's own texture continued into the holes | flux: FLUX.1-Fill with the survey's bare-ground prompt
+    inpaint_steps: 28        # flux only
+    sam_points: 32           # SAM 2.1 points per side on each 384 px crop
+    detect_device: ""        # "" -> the stage's device; cpu works (about 25 s a crop)
+    inpaint_device: ""
+
   - name: Scene Graph
     stage: SceneGraphStage
     # The run's whole representation as one self-contained page (Scene Graph/scene_graph.html:
@@ -3075,7 +3102,7 @@ stages:
     use_api: true
     model: anthropic:claude-sonnet-5-5
     probes: false
-    video_model: ltx2        # the probes' clips: ltx2 | wan22_5b | cogvideox_5b
+    video_model: ltx2        # the probes' clips: ltx2 | wan22_5b | cogvideox_5b | cosmos2_5_2b
     max_objects: 3           # objects probed: the agent's questions first, then the most numerous
     num_frames: 97           # 8k+1; 97 = 4 s at 24 fps
     # every probed object also gets its kind's probes (physics/probes/library.py DEFAULT_BY_KIND):

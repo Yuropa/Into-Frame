@@ -80,6 +80,7 @@ from pipeline.motion_classification.scene_animation import SceneAnimationStage
 from pipeline.object_modelling.object_modelling import ObjectModellingStage
 from pipeline.scene_continuity.scene_continuity import SceneContinuityStage
 from pipeline.scene_review.scene_review import SceneReviewStage
+from pipeline.ground_objects.ground_objects import GroundObjectsStage
 from pipeline.scene_graph.scene_graph_stage import SceneGraphStage
 from pipeline.scene_graph.graph_build import GraphBuildStage
 from pipeline.dynamics.dynamics_fit import DynamicsFitStage
@@ -422,6 +423,7 @@ STAGE_REGISTRY: dict[str, type[PipelineStage]] = {
     "ObjectModellingStage": ObjectModellingStage,
     "SceneContinuityStage": SceneContinuityStage,
     "SceneReviewStage": SceneReviewStage,
+    "GroundObjectsStage": GroundObjectsStage,
     "SceneGraphStage": SceneGraphStage,
     "GraphBuildStage": GraphBuildStage,
     "DynamicsFitStage": DynamicsFitStage,
@@ -512,12 +514,14 @@ class Pipeline:
     @staticmethod
     def fetch_model(model: str):
         """One entry of a stage's model_names(): a repository, or "repo::pattern,pattern" for
-        the named files of one only (a repository that holds many variants of a model)."""
+        the named files of one only (a repository that holds many variants of a model);
+        "repo@branch" fetches that branch in place of main."""
         repo, _, patterns = model.partition("::")
+        repo, _, revision = repo.partition("@")
         try:
             if patterns:
-                return snapshot_download(repo_id=repo, allow_patterns=[p for p in patterns.split(",") if p])
-            return snapshot_download(repo_id=repo)
+                return snapshot_download(repo_id=repo, revision=revision or None, allow_patterns=[p for p in patterns.split(",") if p])
+            return snapshot_download(repo_id=repo, revision=revision or None)
         except Exception as exc:  # noqa: BLE001
             # Offline, a repository some of whose files were removed from the cache (a single-file
             # checkpoint beside the component folders the pipeline loads) is not a reason to stop

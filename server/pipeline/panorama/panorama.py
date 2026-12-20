@@ -49,6 +49,7 @@ class PanoramaConfiguration(PipelineStageConfiguration):
         surround_review_model: str = "anthropic:claude-sonnet-5-5",
         surround_review_rounds: int = 2,
         surround_review_max_usd: float = 0.5,
+        edge_colour: bool = True,
     ):
         super().__init__(name, device, torch_dtype, log, keys, seed=seed)
         # With an empty prompt WorldGen fills the unseen sphere with more of what the
@@ -56,6 +57,10 @@ class PanoramaConfiguration(PipelineStageConfiguration):
         # round, the viewer on a knoll in a walled sand pit). The plan says where the camera
         # stands and what lies behind it.
         self.prompt_from_plan = bool(prompt_from_plan)
+        # The outpainting's colour brought to the photograph's at the photographed cone's edge
+        # (util.captured_cone.harmonise_to_photo): the photograph showed as a rectangle of deeper
+        # sky and greener water in every sky, water and backdrop made from the panorama.
+        self.edge_colour = bool(edge_colour)
         self.prompt_candidates = int(prompt_candidates)
         self.prompt_max_sky_score = float(prompt_max_sky_score)
         # The sphere must continue the picture (pipeline.panorama.surround): under
@@ -155,6 +160,28 @@ class PanoramaStage(PipelineStage):
         return self._pano.pano(rgb, depth_gray, self.temp, fov, "", seed=self.seed,
                                on_progress=self.make_progress_callback(pano_task))
 
+    def _edge_colour(self, context, panorama, cubemap):
+        """The panorama with the outpainting's colour held to the photograph's at the cone's edge."""
+        try:
+            from util.captured_cone import captured_cone_from_context, harmonise_to_photo
+            from util.panorama_utils import Panorama
+            rgb = panorama.rgb()
+            cone = captured_cone_from_context(context, *rgb.size)
+            if cone is None:
+                return panorama, cubemap
+            out, info = harmonise_to_photo(rgb, cone)
+            self.log_info(f"Panorama: outpainting's colour at the photograph's edge carried outward (edge gain {[l['edge_gain'] for l in info['layers'] if l]})")
+            new = Panorama(out)
+            face_w = 512
+            try:
+                face_w = int(next(iter(cubemap.images.values())).width)
+            except Exception:  # noqa: BLE001
+                pass
+            return new, new.to_cubemap(face_w)
+        except Exception as e:  # noqa: BLE001
+            self.log_warning(f"Panorama: edge colour kept ({type(e).__name__}: {e})")
+            return panorama, cubemap
+
     def run(self, context: PipelineContext) -> PipelineContext:
         pano_task = self.create_progress(2, "Panorama…")
 
@@ -217,6 +244,8 @@ class PanoramaStage(PipelineStage):
                     panorama, cubemap = self._review_surround(
                         panorama, cubemap, pitch, input_image, fov, context, caption, pano_task)
             context.add_object(PANORAMA_PITCH_KEY, pitch)
+            if self.config.edge_colour:
+                panorama, cubemap = self._edge_colour(context, panorama, cubemap)
             context.add_panorama(output_key, panorama)
             context.add_cubemap(cubemap_key, cubemap)
 
