@@ -19,6 +19,12 @@ public static class WebBuild
     [MenuItem("Into Frame/Build For The Website (WebGPU)")]
     public static void Build()
     {
+        if (!BuildPipeline.IsBuildTargetSupported(BuildTargetGroup.WebGL, BuildTarget.WebGL))
+        {
+            Debug.LogError("[WebBuild] This editor has no Web Build Support module. Unity Hub > Installs > "
+                + Application.unityVersion + " > Manage > Add modules > Web Build Support, then restart the editor.");
+            return;
+        }
         string outDir = Path.GetFullPath(Path.Combine(Application.dataPath, "..", "..", "docs", "unity"));
         PlayerSettings.SetUseDefaultGraphicsAPIs(BuildTarget.WebGL, false);
         PlayerSettings.SetGraphicsAPIs(BuildTarget.WebGL, new[] { GraphicsDeviceType.WebGPU });
