@@ -12,6 +12,7 @@ __pycache__/
 # Distribution / packaging
 .Python
 build/
+!docs/unity/Build/
 output/
 # Scene Plan cross-run cache and spend ledger (cache/scene_plan/)
 cache/
