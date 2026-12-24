@@ -3012,6 +3012,40 @@ stages:
     model: claude-opus-5-5
     max_fixes: 12            # remedies applied in one round
 
+  - name: Far Bank
+    stage: FarBankStage
+    enabled: true
+    # The far band of the photograph rebuilt as relief that wears it (pipeline/far_bank/): far off inside the
+    # picture the generic fill (rows of library trees, wall lengths, house fronts, lamps) gives way to one surface
+    # at the fill's own depth, each photographed crown bulging toward the viewer by its measured width, the
+    # photograph's sky cut away; drawn unlit, so its trees, quay band and buildings are the photograph's. The
+    # photograph's own copy of what a model stands in for is taken off the layers that wear it (the relief's texture
+    # under a moored boat, the backdrop shell behind a landmark's card). Any scene; one with no far fill in the
+    # picture is left as it is. One photo-view render (GPU), plus the judge (judge_usd).
+    near_m: 50.0             # fill nearer than this stays built (a few steps must not show the relief's flatness)
+    min_copies: 4            # a model repeated this often is dressing (fill); fewer copies: made after something photographed
+    min_height_m: 1.5        # lower dressing (bollards, flowers, railings) stays
+    width: 1500              # the photo-view render's width (at most the photograph's)
+    step_px: 4               # the relief's vertex spacing in render pixels
+    pull: 0.02               # the relief stands this share of its depth (and pull_m) nearer than the fill it replaces
+    pull_m: 0.5
+    crown_m: 0.0             # crown radius; 0: measured from the spacing of the crowns along the band's skyline
+    behind_m: 40.0           # fill this far behind the band also goes (the relief stands for the whole bank)
+    ghosts: true             # cut the backdrop's own copies of far models (landmark cards) out of its texture
+    ghost_min_m: 200.0       # a kept model this far off (or unlit, a card of the photograph) has its twin cut
+    inpaint: lama            # what paints the photographed copies out of the relief's texture: lama | telea (no GPU)
+    sides: false             # the band goes on past the picture's sides, worn from the panorama (two more views;
+                             # judged worse on Paris 2026-12-24: the outpainting and the built bank part ways)
+    edge_fade: 0.06          # share of the picture's width over which the relief dissolves at its sides
+    judge: true              # an agent compares the photo view with and without the relief (blind, both orders);
+                             # the relief stays only if it wins. Ghost cuts on the backdrop stay either way
+    judge_model: claude-opus-5-5
+    judge_usd: 0.2           # most the check may spend in a run
+    ledger: ""               # spend ledger (default: the stage's own spend.jsonl)
+    ledger_cap_usd: 4.0      # the ledger's total cap
+    side_turn: 0.85          # those views turn by this share of the lens's width
+    side_near: 0.8           # past the picture only fill this far off, as a share of the photographed band's depth, goes
+
   - name: Ground Objects
     stage: GroundObjectsStage
     enabled: false
