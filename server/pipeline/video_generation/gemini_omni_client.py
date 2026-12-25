@@ -201,7 +201,7 @@ class GeminiOmniGenerator:
         Path(temp_path).mkdir(parents=True, exist_ok=True)
         out = Path(temp_path) / f"omni_{h}.mp4"
         self._fit(raw, out, padded.size, box, (int(width), int(height)), frame_rate or FPS)
-        self.last = dict(clip=h, store=str(where), usd=round(self.price(), 4), fps=frame_rate or FPS, size=[int(width), int(height)])
+        self.last = dict(api_clip=h, store=str(where), usd=round(self.price(), 4), fps=frame_rate or FPS, size=[int(width), int(height)])
         return str(out)
 
     def _settle(self, bud, rid: str, h: str) -> None:

@@ -55,7 +55,7 @@ def test_cached_clip_is_reused_and_fitted():
         subprocess.run([ff, "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=gray:s=1280x720:d=1", "-c:v", "libx264",
                         "-pix_fmt", "yuv420p", str(h / "raw.mp4")], check=True)
         out = gen.generate(im, "a tree", "", d / "t", width=64, height=40)
-        assert Path(out).is_file() and gen.last["clip"] == h.name
+        assert Path(out).is_file() and gen.last["api_clip"] == h.name
         probe = subprocess.run([ff, "-i", out], capture_output=True, text=True).stderr
         assert "64x40" in probe, probe
 
