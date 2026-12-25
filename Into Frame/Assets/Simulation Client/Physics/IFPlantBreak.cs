@@ -107,6 +107,7 @@ public class IFPlantBreak : MonoBehaviour
 
         // half of them do not survive a gust of this speed at their own height
         float median = IFPhysicsBlock.F(block, woody ? 36f : 8f * Mathf.Pow(Mathf.Max(tall, 0.1f) / 0.5f, -0.25f), "failure", "wind_ms");
+        median = FromWindCurve(block, median);
         float spread = Mathf.Clamp(IFPhysicsBlock.F(block, 0.18f, "failure", "spread"), 0f, 0.6f);
         var rnd = new System.Random(key.Length * 7919 + world.Length);
         k.worldBounds = new Bounds(world[0].GetPosition(), Vector3.zero);
@@ -123,6 +124,23 @@ public class IFPlantBreak : MonoBehaviour
         for (int c = 0; c < Cuts; c++) k.stumps[c] = new List<Matrix4x4>();
         _kinds.Add(k);
         _total += world.Length;
+    }
+
+    /// <summary>A wind ladder of clips (the block's skeleton.wind_curve, server/physics/probes/sweep.py) can
+    /// say at what wind the plant went down ("fail_ms", between two rungs) or that it stood through the
+    /// strongest rung ("survives_ms"). The first replaces the median where the curve is at least as sure
+    /// as failure.wind_ms; the second is a floor under it.</summary>
+    static float FromWindCurve(object block, float median)
+    {
+        var slot = IFPhysicsBlock.Slot(block, "skeleton", "wind_curve");
+        var c = BundleJson.Get(slot, "v");
+        if (c == null) return median;
+        float conf = BundleJson.F(slot, "conf", 0f);
+        float failConf = BundleJson.F(IFPhysicsBlock.Slot(block, "failure", "wind_ms"), "conf", 0f);
+        float fail = BundleJson.F(c, "fail_ms", 0f), survives = BundleJson.F(c, "survives_ms", 0f);
+        if (fail > 0f && conf >= failConf) median = Mathf.Clamp(fail, 3f, 90f);
+        if (survives > 0f) median = Mathf.Max(median, survives);
+        return median;
     }
 
     void Update()

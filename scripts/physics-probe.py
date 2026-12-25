@@ -6,12 +6,16 @@
     scripts/physics-probe.py run output/<run> --out scratch/phys2/<name> [--only KEY ...] [--probes sway_steady ...]
                              [--max-objects 3] [--no-api] [--seeds 0]
     scripts/physics-probe.py graft <bundle>/physics.json <physics_objects.json> --out <new physics.json> [--section failure]
+    scripts/physics-probe.py sweep output/<run> --only KEY ... --out scratch/windsweep/<name> [--seeds 0 1] [--ladder 2 5 9 14 20]
+                             [--no-api] [--max-usd 3] [--spend-log scratch/windsweep/spend.jsonl] [--sheets scratch/windsweep]
     scripts/physics-probe.py list
 
 calibrate   reference objects with known physics (a dropped ball, a pendulum): does the clip keep time?
 blocks      the physics block of every built object of a run (priors + one agent call), no video
 run         blocks, then for the objects that move the agent poses questions, probes answer them with
             clips, and the answers go into the blocks (physics_objects.json)
+sweep       the wind ladder (probes/sweep.py) on named plants, from the run's own Physics Blocks (no agent call
+            for the blocks): physics_objects.json with the curve applied, sweep.json with every rung
 graft       a copy of a bundle's physics.json with one section of its blocks taken from newer ones
 Video needs the GPU: run under `flock scratch/gpu.lock`. The run directory is only read.
 """
@@ -51,9 +55,16 @@ def main():
     g = sub.add_parser("graft"); g.add_argument("bundle_physics"); g.add_argument("objects"); g.add_argument("--out", required=True)
     g.add_argument("--section", nargs="*", default=["failure"], help="block sections to take (failure mass_kg buoyancy skeleton material acoustic ...)")
     g.add_argument("--probe-only", action="store_true", help="take only values a clip set; everything else stays as the bundle has it")
+    sw = sub.add_parser("sweep"); sw.add_argument("run"); sw.add_argument("--out", required=True); sw.add_argument("--only", nargs="+", required=True)
+    sw.add_argument("--seeds", nargs="*", type=int, default=[0, 1]); sw.add_argument("--ladder", nargs="*", type=float, default=None)
+    sw.add_argument("--no-api", action="store_true"); sw.add_argument("--max-usd", type=float, default=None)
+    sw.add_argument("--spend-log", default=None); sw.add_argument("--sheets", default=None, help="also write sheet_<key>.jpg here")
+    sw.add_argument("--blocks", default=None, help="physics_objects.json to start from (default: the run's Physics Blocks)")
+    sw.add_argument("--no-video", action="store_true"); sw.add_argument("--style", default="plain", choices=["plain", "visible", "words"])
+    sw.add_argument("--cache-only", action="store_true", help="read clips already made; a missing one is an unread rung, the model never starts")
     sub.add_parser("list")
     dl = sub.add_parser("download", help="fetch a video backend's weights with the pipeline's own mechanism"); dl.add_argument("--video-model", default="wan22_5b")
-    for p in (c, r):
+    for p in (c, r, sw):
         p.add_argument("--frames", type=int, default=97); p.add_argument("--steps", type=int, default=30)
         p.add_argument("--video-model", default="ltx2", choices=["ltx2", "wan22_5b", "cogvideox_5b", "cosmos2_5_2b"])
         p.add_argument("--device", default=None, help="e.g. cuda:1 (physical index; default: the card with the most free memory)")
@@ -96,6 +107,8 @@ def main():
         print(json.dumps(doc["summary"], indent=1))
         return 0
     from physics import blocks
+    if a.cmd == "sweep":
+        return sweep_cmd(a)
     if a.cmd == "blocks":
         doc = blocks.build_run(Path(a.run), Path(a.out), ROOT / "cache" / "physics_blocks", use_api=not a.no_api)
         print(json.dumps(doc["summary"], indent=1))
@@ -113,6 +126,71 @@ def main():
             (Path(a.out) / "clip_stats.json").write_text(json.dumps(dict(video_model=a.video_model, clips=clips.stats), indent=1))
     print(json.dumps(doc["summary"], indent=1))
     return 0
+
+
+def sweep_cmd(a):
+    import numpy as np
+    from PIL import Image
+    from physics import blocks
+    from physics.probes import base, sweep
+    run = Path(a.run)
+    src = Path(a.blocks) if a.blocks else run / "Physics Blocks" / "physics_objects.json"
+    doc = json.loads(src.read_text())
+    objs = doc["objects"]
+    out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
+    clips = None if a.no_video else clip_maker(a)
+    if clips is not None:
+        clips.cache_only = a.cache_only
+    fps = float(getattr(clips, "fps", 24.0))
+    results, spent = [], 0.0
+    try:
+        for key in a.only:
+            b = objs.get(key)
+            if b is None or b.get("kind") != "skeleton" or not blocks.is_plant(b):
+                print(f"{key}: not a rooted plant in {src}, skipped"); continue
+            ctx = base.context_for(b, run, fps)
+            if ctx is None:
+                print(f"{key}: no model file, skipped"); continue
+            ctx["sweep_style"] = a.style
+            if (out / key / "render.npz").is_file():        # the first frame the clips were made from
+                ctx["sweep_render"] = sweep.load_render(out / key / "render.npz")
+            r = sweep.run(b, ctx, clips, out / key, seeds=tuple(a.seeds), ladder=tuple(a.ladder) if a.ladder else sweep.LADDER,
+                          cache_dir=ROOT / "cache" / "physics_blocks", use_api=not a.no_api, spend_log=Path(a.spend_log) if a.spend_log else None,
+                          max_usd=a.max_usd, spent=spent)
+            spent += float(r.get("usd") or 0.0)
+            before = json.loads(json.dumps(b))
+            if r["accepted"]:
+                for k2, o in objs.items():
+                    if o.get("base", k2) == b.get("base", key):
+                        base.apply(o, json.loads(json.dumps(r))) if k2 != key else base.apply(o, r)
+            r["before"] = {p: (before.get("skeleton") or {}).get(p) for p in ("max_deflection_deg", "crown_over_trunk", "damping_ratio", "wind_curve")}
+            results.append(r)
+            if a.sheets:
+                ims = [Image.open(out / key / s["sheet"]) for s in r["seeds"]]
+                W = max(i.width for i in ims); H = sum(i.height for i in ims) + 22 * len(ims)
+                sheet = Image.new("RGB", (W, H), (255, 255, 255))
+                from PIL import ImageDraw
+                d = ImageDraw.Draw(sheet); y = 0
+                for s, im in zip(r["seeds"], ims):
+                    d.text((6, y + 5), f"{key}  seed {s['seed']}  ({getattr(clips, 'video_model', 'no video')}): own check "
+                           f"{'ok' if s['validity']['ok'] else s['validity']['why']}; review {s['review']['reply'].get('decision')}", fill=(0, 0, 0))
+                    sheet.paste(im, (0, y + 22)); y += im.height + 22
+                Path(a.sheets).mkdir(parents=True, exist_ok=True)
+                sheet.save(Path(a.sheets) / f"sheet_{key}.jpg", quality=85)
+    finally:
+        if clips is not None:
+            clips.close()
+            (out / "clip_stats.json").write_text(json.dumps(dict(video_model=a.video_model, clips=clips.stats), indent=1))
+    bad = {k: blocks.validate(objs[k]) for k in a.only if k in objs and blocks.validate(objs[k])}
+    doc["sweeps"] = [r["id"] for r in results]
+    (out / "physics_objects.json").write_text(json.dumps(blocks.strip_tracks(doc), indent=1))
+    (out / "sweep.json").write_text(json.dumps(blocks.strip_tracks(results), indent=1, default=str))
+    for r in results:
+        f = r["fit"]
+        print(f"{r['key']}: {'ACCEPTED' if r['accepted'] else 'rejected'} {f.get('why') or ''} lean {f.get('lean_deg')} n {f.get('n')} "
+              f"conf {f.get('conf')} applied {r.get('applied')}")
+    print(f"reviews ${spent:.3f}" + (f"; invalid blocks {bad}" if bad else ""))
+    return 1 if bad else 0
 
 
 if __name__ == "__main__":

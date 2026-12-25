@@ -11,6 +11,12 @@ using UnityEngine;
 /// rest direction relative to a->b with a torque k x angle (with a and b fixed it is the clamp
 /// at the root). Drag per node is 0.5 rho CdA |u_rel| u_rel. Gravity is off: the bend
 /// stiffness is the effective one the fit saw. Semi-implicit Euler in substeps.
+///
+/// A "windCurve" in the spec (physics.json, server/physics/bundle.py; read from a wind ladder of
+/// clips, server/physics/probes/sweep.py) makes the bends' stiffness and damping follow the wind
+/// at the tip: k = k0 x stiffness(|u|), d = d0 x sqrt(stiffness) x damping(|u|) (a damping ratio
+/// scaled by `damping` on a spring scaled by `stiffness`), linear between breakpoints. Read once
+/// per Step on the CPU from the wind the caller hands in: no readback, nothing threaded.
 /// </summary>
 public class SkeletonSim
 {
@@ -26,6 +32,10 @@ public class SkeletonSim
     public float[] bk, bd;
     public int tip;
     public float tipHeight = 1f;
+    public float[] bk0, bd0;            // the bends as fitted (the curve scales from these)
+    float[] _cms, _ck, _cz; int _cn;    // the wind curve (WindGrid.ReadCurve)
+    /// <summary>(stiffness x, damping x) the wind curve gave at the last Step; (1, 1) without one.</summary>
+    public Vector2 CurveNow { get; private set; } = Vector2.one;
 
     Vector3[] _f, _prev;
 
@@ -78,6 +88,8 @@ public class SkeletonSim
             ld.Add(damp * scale * scale * scale);
         }
         s.ba = la.ToArray(); s.bb = lb.ToArray(); s.bc = lc.ToArray(); s.bk = lk.ToArray(); s.bd = ld.ToArray();
+        s.bk0 = (float[])s.bk.Clone(); s.bd0 = (float[])s.bd.Clone();
+        s._cn = WindGrid.ReadCurve(BundleJson.Obj(spec, "windCurve"), out s._cms, out s._ck, out s._cz);
         s._f = new Vector3[n]; s._prev = new Vector3[n];
         return s;
     }
@@ -126,6 +138,13 @@ public class SkeletonSim
     /// <summary>Advance by dt. wind(node position) is the air's velocity there, in the model frame.</summary>
     public void Step(float dt, Func<Vector3, Vector3> wind)
     {
+        if (_cn > 0 && wind != null)
+        {
+            Vector2 c = WindGrid.CurveAt(_cms, _ck, _cz, _cn, wind(p[tip]).magnitude);
+            CurveNow = c;
+            float dk = Mathf.Sqrt(c.x) * c.y;
+            for (int i = 0; i < bk.Length; i++) { bk[i] = bk0[i] * c.x; bd[i] = bd0[i] * dk; }
+        }
         int n = Substeps(dt);
         float h = dt / n;
         _h = h;

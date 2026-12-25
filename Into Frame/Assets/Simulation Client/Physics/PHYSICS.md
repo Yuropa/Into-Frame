@@ -212,6 +212,29 @@ clock. Its falls were parabolas in 3 of 8 clips, at 1.5 to 2.3 clip seconds per 
 and a pendulum three times as long swung only 1.35 times slower where physics says 1.73. So
 frequencies stay with physical scaling and damping with the agent.
 
+## Plants against the wind speed (25 Dec, uncompiled)
+
+A plant's stiffness and damping can now change with the wind. The curve comes from a **wind
+ladder** of clips (`server/physics/probes/sweep.py`, probe `wind_sweep`, chosen for every rooted
+plant by its kind). The same first frame and the same seed are used at about 2, 5, 9, 14 and 20 m/s,
+and only the wind named in the prompt changes. Its steady lean at each rung gives lean ~ v^n.
+n = 2 is a linear spring in drag. A plant that streamlines leans less than that in a strong
+wind, so n < 2: it is effectively stiffer. The ladder is refused, and nothing changes, unless
+the lean rises with the wind across the rungs for most seeds. The video gives only the
+curve's shape. The level stays the block's own: `freq_hz`, and the slice's `ampRad` at `windMs`.
+
+| Where | What |
+|---|---|
+| block `skeleton.wind_curve` | `{"v": {"ref_ms", "ms": [...], "stiffness_scale": [...] (1 at ref_ms), "damping_ratio": [...], "damping_src", "exponent", "fail_ms" or "survives_ms"}, "src": "probe:wind_sweep:<id>", "conf"}` |
+| `sway.slices[].windCurve` and `skeletons[<key>].windCurve` | `{"ms", "stiffness", "damping", "atMs"}`: factors, both 1 at the slice's own `windMs` (`server/physics/bundle.py slice_curve`) |
+| `WindSim.compute` `Sway` | Per layer, `CurveAt(layer, |u|)` from `_SwayCurve` (an 8 x 2S float texture, read with `Load`; breakpoint count in `_SliceB.w`). It does three things: target lean / stiffness, omega x sqrt(stiffness), and zeta x damping. A kind's crown layer takes the same curve. `server/physics/wind.py` and `plant.py` (`curve_at`) do the same. |
+| `SkeletonSim` | It reads the spec's `windCurve`. Each `Step` sets k = k0 x stiffness(|u at the tip|) and d = d0 x sqrt(stiffness) x damping. `CurveNow` shows the factors in use. |
+| `IFPlantBreak` | `fail_ms` (between the last rung it stood and the first it went down on) replaces `failure.wind_ms` where the curve's conf is at least as high. `survives_ms` (it stood through every rung) is a floor under it. |
+
+All of this uses textures and plain CPU arithmetic, with no readback and no structured buffers, so it can run on WebGPU.
+Without a curve, a slice keeps the old v^2 law exactly: the factors are (1, 1).
+`IFJointSkeleton` (the few jointed models) does not follow the curve yet.
+
 ## Soft ground (20 Dec, uncompiled)
 
 `IFGround.cs` on the terrain's collider deforms the ground under every contact of every

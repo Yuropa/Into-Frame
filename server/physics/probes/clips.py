@@ -41,6 +41,8 @@ class ClipMaker:
         out = self.cache_dir / "clips" / f"{h}.mp4"
         if out.is_file():
             return out
+        if getattr(self, "cache_only", False):    # a re-read of clips already made: never start the model
+            raise FileNotFoundError(f"clip {h} is not in the cache")
         if self._gen is None:
             from pipeline.video_generation.wan22_client import make_generator
             if self.device is None:

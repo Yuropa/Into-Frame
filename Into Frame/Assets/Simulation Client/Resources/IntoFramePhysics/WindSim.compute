@@ -44,7 +44,12 @@ float4 _Gust;                       // gust_scale_m, turn_rad
 float4 _Phases[3];                  // along, cross, turn, weight
 float4 _Slice[MAX_SLICES];          // w (rad/s), zeta, ampRad / windMs^2, max lean (rad)
 float4 _SliceB[MAX_SLICES];         // turbulence intensity (0: a trunk mode), the crown's own frequency (Hz),
-                                    // cells upwind the layer reads the wind (0: its own cell), 0
+                                    // cells upwind the layer reads the wind (0: its own cell), breakpoints in its wind curve (0: none)
+// Per layer (a row), the stiffness and damping as the wind grows (physics.json sway.slices[].windCurve, read from a
+// wind ladder of clips, server/physics/probes/sweep.py): texel (j, layer) = (wind m/s, stiffness x, damping x, 0),
+// j < _SliceB[layer].w, speeds rising. Linear between breakpoints, held past the ends. 1 at the slice's windMs.
+#define MAX_CURVE 8
+Texture2D<float4>   _SwayCurve;
 float  _SwayTime;                   // the time of this substep
 float  _SwayDt;
 float  _Reset;
@@ -176,6 +181,24 @@ float2 Turbulence(float2 xz, float t, float fc)
     return float2(n1, n2);
 }
 
+// plant.py curve_at: (stiffness x, damping x) of a layer at wind speed sp; (1, 1) without a curve
+float2 CurveAt(uint layer, float sp, float count)
+{
+    int n = (int)min(count, (float)MAX_CURVE);
+    if (n < 1) return float2(1.0, 1.0);
+    float4 a = _SwayCurve.Load(int3(0, layer, 0));
+    if (sp <= a.x || n == 1) return max(a.yz, 1e-3);
+    for (int j = 1; j < MAX_CURVE; j++)
+    {
+        if (j >= n) break;
+        float4 b = _SwayCurve.Load(int3(j, layer, 0));
+        if (sp <= b.x)
+            return max(lerp(a.yz, b.yz, saturate((sp - a.x) / max(b.x - a.x, 1e-4))), 1e-3);
+        a = b;
+    }
+    return max(a.yz, 1e-3);
+}
+
 // The sway response (wind.py SwayResponse.step and plant.py PlantResponse.step): one damped
 // oscillator per cell and layer, one substep per dispatch. Dispatch with z = the number of
 // layers (twice the slices: each kind's trunk mode, then each kind's crown). A crown is also
@@ -197,9 +220,12 @@ void Sway(uint3 id : SV_DispatchThreadID)
         drive = float2(u.x * (1.0 + sb.x * n.x) - u.y * 0.6 * sb.x * n.y,
                        u.y * (1.0 + sb.x * n.x) + u.x * 0.6 * sb.x * n.y);
     }
-    float2 tgt = clamp(sl.z * sp * drive, -sl.w, sl.w);
+    // the wind curve: a plant that stiffens (streamlines) in a strong wind leans less than v^2 says, and rings faster
+    float2 kz = CurveAt(id.z, sp, sb.w);
+    float om = sl.x * sqrt(kz.x);
+    float2 tgt = clamp(sl.z * sp * drive / kz.x, -sl.w, sl.w);
     float4 s = _SwayIn[id];
-    float2 acc = sl.x * sl.x * (tgt - s.xy) - 2.0 * sl.y * sl.x * s.zw;
+    float2 acc = om * om * (tgt - s.xy) - 2.0 * sl.y * kz.y * om * s.zw;
     float2 rate = s.zw + _SwayDt * acc;
     float2 th = s.xy + _SwayDt * rate;
     if (_Reset > 0.5) { th = tgt; rate = 0.0; }

@@ -220,6 +220,20 @@ class WindField:
         return np.hypot(self.u, self.v)
 
 
+CURVE_MAX = 8                    # breakpoints WindSim.compute reads
+
+
+def curve_at(curve, sp):
+    """A slice's wind curve at wind speed(s) sp: (stiffness x, damping x), linear between its
+    breakpoints and held past the ends; (1, 1) without one. WindSim.compute CurveAt."""
+    if not curve or not curve.get("ms"):
+        return 1.0, 1.0
+    ms = np.asarray(curve["ms"], float)[:CURVE_MAX]
+    k = np.clip(np.asarray(curve["stiffness"], float)[:CURVE_MAX], 0.05, 20.0)
+    z = np.clip(np.asarray(curve.get("damping") or [1.0] * len(ms), float)[:CURVE_MAX], 0.05, 20.0)
+    return np.maximum(np.interp(sp, ms, k), 1e-3), np.maximum(np.interp(sp, ms, z), 1e-3)
+
+
 class SwayResponse:
     """How each kind of plant leans where it stands: one damped oscillator per wind cell and
     per kind ("slice"), driven by the wind in that cell,
@@ -246,9 +260,10 @@ class SwayResponse:
         sp = np.hypot(u, v)
         h = self.wind.p.dt / self.sub
         for i, s in enumerate(self.slices):
-            w = 2.0 * np.pi * s["freqHz"]
-            z = s["dampingRatio"]
-            gain = s["ampRad"] * sp / max(s["windMs"], 0.1) ** 2          # x U gives amp (|U| / windMs)^2 along U
+            ks, zs = curve_at(s.get("windCurve"), sp)
+            w = 2.0 * np.pi * s["freqHz"] * np.sqrt(ks)
+            z = s["dampingRatio"] * zs
+            gain = s["ampRad"] * sp / max(s["windMs"], 0.1) ** 2 / ks     # x U gives amp (|U| / windMs)^2 along U, over the curve's stiffness
             tx = np.clip(gain * u, -self.max_rad, self.max_rad)
             tz = np.clip(gain * v, -self.max_rad, self.max_rad)
             for _ in range(self.sub):

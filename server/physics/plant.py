@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .wind import SwayResponse, WindField, _bilinear
+from .wind import SwayResponse, WindField, _bilinear, curve_at
 
 TAU = 2.0 * np.pi
 TURBULENCE = 0.25            # turbulence intensity among trees and buildings (0.2 to 0.3 near the ground)
@@ -172,10 +172,11 @@ class PlantResponse(SwayResponse):
             else:
                 u, v = w.u, w.v
             sp = np.hypot(u, v)
-            # the trunk mode (wind.py SwayResponse.step)
-            om = TAU * s["freqHz"]
-            z = s["dampingRatio"]
-            gain = s["ampRad"] * sp / max(s["windMs"], 0.1) ** 2
+            # the trunk mode (wind.py SwayResponse.step), stiffened or softened by the wind curve
+            ks, zs = curve_at(s.get("windCurve"), sp)
+            om = TAU * s["freqHz"] * np.sqrt(ks)
+            z = s["dampingRatio"] * zs
+            gain = s["ampRad"] * sp / max(s["windMs"], 0.1) ** 2 / ks
             tx = np.clip(gain * u, -self.max_rad, self.max_rad)
             tz = np.clip(gain * v, -self.max_rad, self.max_rad)
             for _ in range(self.sub):
@@ -188,10 +189,10 @@ class PlantResponse(SwayResponse):
             amp = float(s.get("crownAmpRad") or 0.0)
             if fc <= 0 or amp <= 0 or up <= 0:
                 continue
-            om = TAU * fc
-            z = float(s.get("crownDampingRatio", 0.15))
+            om = TAU * fc * np.sqrt(ks)                                # the crown takes the same curve (one row per layer in the shader)
+            z = float(s.get("crownDampingRatio", 0.15)) * zs
             ti = float(s.get("turbulence", TURBULENCE))
-            gain = amp / max(float(s.get("crownWindMs", REF_WIND)), 0.1) ** 2
+            gain = amp / max(float(s.get("crownWindMs", REF_WIND)), 0.1) ** 2 / ks
             for k in range(self.sub):
                 n1, n2 = turbulence(w.X, w.Z, w.t + k * h, d[0], d[1], w.p.speed_ms, fc)
                 gx = gain * sp * (u * (1.0 + ti * n1) - v * 0.6 * ti * n2)

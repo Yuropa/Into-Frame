@@ -85,6 +85,10 @@ class Skeleton:
         self._lam = np.zeros(len(self.springs))
         self._h = 1.0 / 240.0
         self.clamped = 0              # bend evaluations held to the substep's limit
+        # a wind curve (bundle.slice_curve; SkeletonSim.cs): the bends' k and d follow the wind at the tip
+        self.curve = spec.get("windCurve")
+        self.bend0 = list(self.bend)
+        self.curve_now = (1.0, 1.0)
 
     # ── forces ────────────────────────────────────────────────────────────────
     def _bend_forces(self, F):
@@ -122,6 +126,13 @@ class Skeleton:
 
     def step(self, dt: float, wind=None, substeps: int | None = None):
         """wind: None, a 3-vector, an (n, 3) array, or a callable p (n, 3) -> (n, 3)."""
+        if self.curve and wind is not None:
+            from .wind import curve_at
+            tip = self.tip()
+            u = wind(self.p[tip:tip + 1])[0] if callable(wind) else np.broadcast_to(np.asarray(wind, np.float64), self.p.shape)[tip]
+            ks, zs = (float(x) for x in curve_at(self.curve, float(np.linalg.norm(u))))
+            self.curve_now = (ks, zs)
+            self.bend = [(a, b, c, k * ks, d * np.sqrt(ks) * zs) for a, b, c, k, d in self.bend0]
         n = substeps or self.substeps(dt)
         h = dt / n
         self._h = h

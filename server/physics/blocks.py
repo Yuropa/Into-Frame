@@ -257,7 +257,7 @@ def retune_skeleton(b: dict) -> bool:
     sk = b.get("skeleton")
     if not sk:
         return False
-    keep = {k: sk[k] for k in ("freq_hz", "damping_ratio", "max_deflection_deg", "stiffness_class", "bend_exponent", "crown_over_trunk") if k in sk}
+    keep = {k: sk[k] for k in ("freq_hz", "damping_ratio", "max_deflection_deg", "stiffness_class", "bend_exponent", "crown_over_trunk", "wind_curve") if k in sk}
     if sk.get("archetype") != "cantilever":
         z = float((sk.get("damping_ratio") or {}).get("v") or 0)
         old = float(sk.get("_damping_built", z) or z)
@@ -585,6 +585,15 @@ def validate(b: dict) -> list[str]:
         bad.append("floating without buoyancy")
     if "friction" in b and float(b["friction"]["dynamic"]["v"]) > float(b["friction"]["static"]["v"]) + 1e-9:
         bad.append("dynamic friction above static")
+    wc = (b.get("skeleton") or {}).get("wind_curve")
+    if wc is not None:                                               # a wind ladder's curve (probes/sweep.py)
+        c = wc.get("v") if isinstance(wc, dict) else None
+        ms = (c or {}).get("ms") or []; k = (c or {}).get("stiffness_scale") or []
+        if not isinstance(c, dict) or len(ms) < 2 or len(k) != len(ms) or any(y <= x for x, y in zip(ms, ms[1:])) \
+                or not all(0.05 <= float(x) <= 20.0 for x in k):
+            bad.append("skeleton.wind_curve malformed (speeds rising, one stiffness factor each, 0.05-20)")
+        elif c.get("damping_ratio") is not None and (len(c["damping_ratio"]) != len(ms) or not all(0.0 < float(z) <= 1.5 for z in c["damping_ratio"])):
+            bad.append("skeleton.wind_curve damping malformed")
     f = b.get("failure")
     if f is not None and not is_plant(b):
         bad.append("failure on something that is not a rooted plant")

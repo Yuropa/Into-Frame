@@ -19,6 +19,7 @@ import re
 import struct
 import sys
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
 
@@ -535,6 +536,9 @@ def build(bundle: Path, run: Path | None = None, wind_n: int = 128, wind_size_m:
         z_new = sk.get("damping_ratio") if str((sk.get("damping_ratio") or {}).get("src", "")).startswith("probe") else None
         if z_new:
             r["dampingRatio"] = float(np.clip(float(z_new["v"]), 0.02, 1.5)); probed["dampingRatio"] = z_new["src"]
+        wc = slice_curve(sk.get("wind_curve"), float(r.get("windMs") or 0.0), float(r.get("dampingRatio") or 0.0))
+        if wc:
+            r["windCurve"] = wc; probed["windCurve"] = sk["wind_curve"]["src"]
         cr = sk.get("crown_over_trunk") if str((sk.get("crown_over_trunk") or {}).get("src", "")).startswith("probe") else None
         r.update(plant.levels(r["heightM"], cls, r["freqHz"], profiles.get(key), clip, crown_ratio=float(cr["v"]) if cr else None))
         if cr:
@@ -552,7 +556,7 @@ def build(bundle: Path, run: Path | None = None, wind_n: int = 128, wind_size_m:
         r["key"] = name
         plant_levels(name, r)
         slices.append(r)
-        skeletons[name] = spec
+        skeletons[name] = dict(spec, windCurve=r["windCurve"]) if r.get("windCurve") else spec   # SkeletonSim follows the same curve
         return len(slices) - 1
 
     for kind, v in veg.items():
@@ -700,6 +704,30 @@ def _load_ground(run) -> dict | None:
         return json.loads(max(cands, key=lambda c: c.stat().st_mtime).read_text()).get("ground")
     except Exception:  # noqa: BLE001
         return None
+
+
+def slice_curve(rec: Optional[dict], wind_ms: float, damping_ratio: float) -> Optional[dict]:
+    """A block's skeleton.wind_curve (a wind ladder's reading, physics/probes/sweep.py) in the form the
+    sway slices and SkeletonSim take: {"ms", "stiffness", "damping"}, both as factors that are 1 at the
+    slice's own windMs (where its ampRad and freqHz were set), so the level stays the slice's and the
+    curve gives only how it changes with the wind. None unless a clip set it."""
+    if not rec or not str(rec.get("src", "")).startswith("probe") or not isinstance(rec.get("v"), dict):
+        return None
+    c = rec["v"]
+    ms = [float(x) for x in c.get("ms") or []]
+    k = [float(x) for x in c.get("stiffness_scale") or []]
+    if len(ms) < 2 or len(k) != len(ms) or any(b <= a for a, b in zip(ms, ms[1:])):
+        return None
+    at = wind_ms if wind_ms > 0 else float(c.get("ref_ms") or 5.0)
+    k0 = float(np.interp(at, ms, k))
+    z = c.get("damping_ratio")
+    if z and len(z) == len(ms):
+        z0 = float(np.interp(at, ms, z))
+        zs = [float(x) / max(z0, 1e-6) for x in z]
+    else:
+        zs = [1.0] * len(ms)
+    return {"ms": [round(x, 3) for x in ms], "stiffness": [round(x / max(k0, 1e-6), 4) for x in k], "damping": [round(x, 4) for x in zs],
+            "atMs": round(at, 3), "exponent": c.get("exponent")}
 
 
 def _load_skeletons(run) -> dict:

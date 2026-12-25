@@ -236,7 +236,7 @@ def wanted(b: dict, probes=None) -> list[tuple[str, Optional[str]]]:
         p = library.PROBES[name]
         if not p.applies(b):
             continue
-        if name == "gale_failure" and not blocks_mod.is_plant(b):
+        if (name == "gale_failure" or p.plants_only) and not blocks_mod.is_plant(b):
             continue
         out.append((name, ask))
     return out
@@ -282,6 +282,24 @@ def probe_run(run_dir: Path, out_dir: Path, cache_dir: Path, clips, only=None, p
         for name, ask in wanted(b, probes):
             p = library.PROBES[name]
             mine = []
+            if p.runner is not None:                 # its own loop (the wind sweep): one result for all its clips
+                if max_usd is not None and spent + 0.05 > max_usd:
+                    log(f"  {b['key']} {name}: not run, ${spent:.2f} of ${max_usd:.2f} spent")
+                    continue
+                try:
+                    r = p.runner(b, ctx, clips, out_dir / b["key"] / name, seeds=tuple(seeds) if seeds else tuple(range(p.seeds)), cache_dir=cache_dir,
+                                 use_api=use_api, max_usd=max_usd, spent=spent, log=log)
+                except Exception as exc:  # noqa: BLE001 -- one probe failing leaves the others
+                    log(f"  {b['key']} {name}: failed ({type(exc).__name__}: {str(exc)[:200]})")
+                    continue
+                spent += float(r.get("usd") or 0.0)
+                if r["accepted"]:
+                    for key, o in objs.items():
+                        if o["base"] == b["base"]:
+                            apply(o, json.loads(json.dumps(r))) if key != b["key"] else apply(o, r)
+                combined.append(r)
+                log(f"  {b['key']} {name}: applied {r.get('applied')}")
+                continue
             for seed in (seeds if seeds else range(p.seeds)):
                 if max_usd is not None and spent + 0.04 > max_usd:       # a clip and its retry
                     log(f"  {b['key']} {name}: stopped at seed {seed}, ${spent:.2f} of ${max_usd:.2f} spent")

@@ -195,7 +195,7 @@ def test_every_kind_gets_its_probes_and_plants_their_gale():
     tree = blocks.from_prior("tree", _rec("tree", "rooted", (4.0, 10.0, 4.0), 2000.0)); tree["material"] = blocks.V("green wood", "llm", 0.5)
     boat = blocks.from_prior("boat", _rec("boat", "floating", (2.0, 1.0, 4.0), 4000.0))
     bench = blocks.from_prior("bench", _rec("bench", "dynamic", (1.8, 0.8, 0.5), 60.0))
-    assert [n for n, _ in base.wanted(tree)] == ["gust_response", "gale_failure"]
+    assert [n for n, _ in base.wanted(tree)] == ["wind_sweep", "gust_response", "gale_failure"]
     assert [n for n, _ in base.wanted(boat)] == ["float_depth", "float_bob", "impact_sound"]
     assert [n for n, _ in base.wanted(bench)] == ["drop_bounce", "collide_reference", "impact_sound"]
     lamp = blocks.from_prior("lamp", _rec("streetlight", "rooted", (0.4, 4.0, 0.4), 200.0))

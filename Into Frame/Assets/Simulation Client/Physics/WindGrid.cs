@@ -53,7 +53,7 @@ public class WindGrid : MonoBehaviour
     ComputeShader _cs;
     int _kForce, _kAdvect, _kDiv, _kJacobi, _kProject, _kSway, _kClear;
     RenderTexture _velA, _velB, _pressA, _pressB, _div, _swayA, _swayB;
-    Texture2D _static;
+    Texture2D _static, _curve;      // _curve: per sway layer, its wind curve (WindSim.compute _SwayCurve)
     float[] _solid, _ground, _cpuVel;
     bool _readbackPending, _reset = true;
     float _time, _acc;
@@ -163,6 +163,7 @@ public class WindGrid : MonoBehaviour
                                      fAmp / Mathf.Pow(5f, 1.5f), Mathf.Max(BundleJson.F(slices[i], "flutterHz", 3f), 0.1f));
             _crownB[i] = new Vector4(crown ? cLen : 0f, crown ? 1f : 0f, fAmp > 0f ? 1f : 0f, 0f);
         }
+        BuildCurves(slices);
 
         _cs = SystemInfo.supportsComputeShaders ? Resources.Load<ComputeShader>("IntoFramePhysics/WindSim") : null;
         if (_cs == null)
@@ -184,6 +185,68 @@ public class WindGrid : MonoBehaviour
         _time = 0f; _acc = 0f;
         Active = this;
         return true;
+    }
+
+    public const int MaxCurve = 8;
+
+    /// <summary>The slices' wind curves (sway.slices[].windCurve: "ms", "stiffness", "damping", rising
+    /// speeds; written by server/physics/bundle.py from a wind ladder) as a small float texture, a row
+    /// per sway layer (a kind's trunk and its crown share one curve), and the breakpoint count in
+    /// _SliceB.w. A slice without one keeps the plain v^2 law. Sampled with Load only.</summary>
+    void BuildCurves(List<object> slices)
+    {
+        int rows = Mathf.Max(2 * _sliceCount, 1);
+        var px = new float[MaxCurve * rows * 4];
+        for (int i = 0; i < _sliceCount; i++)
+        {
+            int n = ReadCurve(BundleJson.Obj(slices[i], "windCurve"), out var ms, out var k, out var z);
+            _slicesB[i].w = n; _slicesB[_sliceCount + i].w = n;
+            for (int r = 0; r < 2; r++)
+            {
+                int row = r == 0 ? i : _sliceCount + i;
+                for (int j = 0; j < n; j++)
+                {
+                    int o = (row * MaxCurve + j) * 4;
+                    px[o] = ms[j]; px[o + 1] = k[j]; px[o + 2] = z[j];
+                }
+            }
+        }
+        if (_curve != null) Destroy(_curve);
+        _curve = new Texture2D(MaxCurve, rows, TextureFormat.RGBAFloat, false, true) { name = "sway wind curves", filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp };
+        _curve.SetPixelData(px, 0);
+        _curve.Apply(false, false);
+    }
+
+    /// <summary>A wind curve's breakpoints (at most MaxCurve, speeds rising, values clamped); 0 when absent
+    /// or malformed. Also used by SkeletonSim and IFPlantBreak.</summary>
+    public static int ReadCurve(object curve, out float[] ms, out float[] k, out float[] z)
+    {
+        ms = BundleJson.Floats(curve, "ms"); k = BundleJson.Floats(curve, "stiffness"); z = BundleJson.Floats(curve, "damping");
+        if (ms == null || k == null || ms.Length == 0 || k.Length != ms.Length) { ms = k = z = null; return 0; }
+        int n = Mathf.Min(ms.Length, MaxCurve);
+        var m2 = new float[n]; var k2 = new float[n]; var z2 = new float[n];
+        for (int j = 0; j < n; j++)
+        {
+            m2[j] = j > 0 ? Mathf.Max(ms[j], m2[j - 1] + 1e-3f) : Mathf.Max(ms[j], 0f);
+            k2[j] = Mathf.Clamp(k[j], 0.05f, 20f);
+            z2[j] = z != null && j < z.Length ? Mathf.Clamp(z[j], 0.05f, 20f) : 1f;
+        }
+        ms = m2; k = k2; z = z2;
+        return n;
+    }
+
+    /// <summary>(stiffness x, damping x) at wind speed sp: WindSim.compute CurveAt on the CPU.</summary>
+    public static Vector2 CurveAt(float[] ms, float[] k, float[] z, int n, float sp)
+    {
+        if (n < 1) return Vector2.one;
+        if (sp <= ms[0] || n == 1) return new Vector2(k[0], z[0]);
+        for (int j = 1; j < n; j++)
+            if (sp <= ms[j])
+            {
+                float t = Mathf.Clamp01((sp - ms[j - 1]) / Mathf.Max(ms[j] - ms[j - 1], 1e-4f));
+                return new Vector2(Mathf.Lerp(k[j - 1], k[j], t), Mathf.Lerp(z[j - 1], z[j], t));
+            }
+        return new Vector2(k[n - 1], z[n - 1]);
     }
 
     public static RenderTexture MakeRT(int n, string name, int slices = 0, FilterMode filter = FilterMode.Bilinear)
@@ -293,6 +356,7 @@ public class WindGrid : MonoBehaviour
             _cs.SetVectorArray("_Slice", _slices);
             _cs.SetVectorArray("_SliceB", _slicesB);
             _cs.SetTexture(_kSway, "_VelIn", _velA);
+            _cs.SetTexture(_kSway, "_SwayCurve", _curve);
             for (int i = 0; i < sub; i++)
             {
                 _cs.SetFloat("_SwayTime", _time + i * _dt / sub);
@@ -395,5 +459,6 @@ public class WindGrid : MonoBehaviour
         foreach (var rt in new[] { _velA, _velB, _pressA, _pressB, _div, _swayA, _swayB })
             if (rt != null) { rt.Release(); Destroy(rt); }
         if (_static != null) Destroy(_static);
+        if (_curve != null) Destroy(_curve);
     }
 }

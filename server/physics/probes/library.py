@@ -64,6 +64,10 @@ class Probe:
     sheet_extra: Optional[Callable] = None
     needs_mass: bool = True
     seeds: int = 1                       # clips asked of one object by default (a combined probe needs several)
+    # a probe that runs its own loop over many clips (the wind sweep: a ladder per seed, one review per
+    # ladder): runner(block, ctx, clips, out_dir, seeds=..., cache_dir=..., use_api=..., max_usd=..., spent=..., log=...) -> a result
+    runner: Optional[Callable] = None
+    plants_only: bool = False
 
     def applies(self, block: dict) -> bool:
         return block.get("kind") in self.kinds and ("mass_kg" in block or not self.needs_mass)
@@ -551,6 +555,21 @@ def _gale_combine(block, results, ctx):
     return ups
 
 
+# ── a wind ladder: the same plant from a light breeze to a gale (sweep.py) ────
+
+def _sweep_plan(block, ctx):
+    from physics.probes import sweep
+    if ctx.get("sweep_render") is None and ctx.get("path"):
+        sweep.sweep_render(ctx)
+    ctx.setdefault("sweep_render", ctx["render"])
+    return sweep.plan_step(block, ctx, sweep.REF_MS)
+
+
+def _sweep_runner(block, ctx, clips, out_dir, seeds=(0, 1), **kw):
+    from physics.probes import sweep
+    return sweep.run(block, ctx, clips, out_dir, seeds=seeds, **kw)
+
+
 # ── a clock in frame: a ball let go beside the object ────────────────────────
 #
 # A clip has no clock of its own, but a ball let go from rest falls on a parabola whose real
@@ -1020,8 +1039,10 @@ PROBES: dict[str, Probe] = {p.name: p for p in [
     Probe("gale_failure", "In a gale that keeps rising, does it snap (and where), go over at the root, or only bend?", ("skeleton",),
           _gale_plan, _gale_read, _gale_updates, combine=_gale_combine, seeds=3),
     Probe("swing", "Pulled aside and let go, how does it swing and die away?", ("skeleton",), _swing_plan, _swing_read, _swing_updates),
+    Probe("wind_sweep", "How does its lean grow with the wind, from a light breeze to a gale?", ("skeleton",), _sweep_plan, None, None,
+          runner=_sweep_runner, seeds=2, plants_only=True),
 ]}
 # what to ask of an object by its kind, whatever the agent posed (its questions come first). Every
 # reading here is free of the clip's speed or carries its own clock.
-DEFAULT_BY_KIND = {"skeleton": ["gust_response", "gale_failure"], "rigid": ["drop_bounce", "collide_reference", "impact_sound"],
+DEFAULT_BY_KIND = {"skeleton": ["wind_sweep", "gust_response", "gale_failure"], "rigid": ["drop_bounce", "collide_reference", "impact_sound"],
                    "floating": ["float_depth", "float_bob", "impact_sound"], "static": ["impact_sound"]}
