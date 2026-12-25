@@ -120,15 +120,95 @@ def follow_mask(frames: np.ndarray, background: np.ndarray, mask0: np.ndarray, t
     return dict(x=cx, y=cy, bottom=bottom, top=top, tilt=tilt, area=area, seen=float(np.isfinite(cx).mean()))
 
 
-def standing(frames: np.ndarray, mask0: np.ndarray, base_px, thresh: int = 34, settle: int = 6) -> dict:
+def settle(small: np.ndarray, search: float = 0.4, margin: int = 2, min_thr: float = 0.06) -> dict:
+    """Where a clip's opening re-draw is over: from the frame-to-frame change of the object's silhouette
+    (`small`: (T, h, w) bool masks, coarse). A video model often opens on a cross-fade from the given first
+    frame to a picture of its own (a new, more detailed object, another one sliding in, the backdrop
+    repainted); after that the change falls to the clip's own flutter level and stays there.
+
+    The change at frame t is |m_t xor m_t-1| over the larger of the two areas. The threshold is above the change
+    typical of the clip's second half (1.6 x its median and 1.25 x its 95th percentile, at least `min_thr`); the start is two frames after
+    the last frame in the first `search` share of the clip that changed more than that. A later jump far
+    above the flutter (a cut) ends the readable stretch.
+    {"start", "end", "thr", "base", "change" (per frame, rounded), "why"}"""
+    T = len(small)
+    c = np.zeros(T)
+    for t in range(1, T):
+        a, b = small[t - 1], small[t]
+        c[t] = float((a ^ b).sum()) / max(float(a.sum()), float(b.sum()), 1.0)
+    late = c[T // 2:] if T >= 4 else c
+    base = float(np.median(late)) if len(late) else 0.0
+    thr = max(1.6 * base, 1.25 * float(np.percentile(late, 95)) if len(late) else 0.0, min_thr)
+    lim = max(int(search * T), 1)
+    # a re-draw lasts several frames; one frame of flutter above the line is not one (a running median of three)
+    sm = np.array([np.median(c[max(t - 1, 1): t + 2]) if t else 0.0 for t in range(T)])
+    over = np.nonzero(sm[1:lim] > thr)[0] + 1
+    start = int(min(over[-1] + margin, T - 1)) if len(over) else 0
+    why = f"the opening {start} frames re-draw the object (change up to {c[1:lim].max():.2f}, flutter {base:.2f})" if start else "no opening re-draw"
+    end = T
+    cut = np.nonzero(c[max(start, lim):] > max(2.5 * thr, 0.35))[0]
+    if len(cut):
+        end = int(cut[0] + max(start, lim))
+        why += f"; a jump at frame {end} (change {c[end]:.2f}) ends it"
+    return dict(start=start, end=end, thr=round(thr, 3), base=round(base, 3), change=[round(float(x), 3) for x in c], why=why)
+
+
+def _far_lean(rx: np.ndarray, ry: np.ndarray, cx: float, foot_y: float) -> float:
+    """Where the upper part points, in degrees from upright about the foot (+ = to the right, downwind):
+    the centroid of the pixels furthest from the foot (also when it lies flat). Needs no other frame."""
+    d = np.hypot(rx - cx, foot_y - ry)
+    far = d >= 0.6 * np.percentile(d, 97)
+    return float(np.degrees(np.arctan2(rx[far].mean() - cx, foot_y - ry[far].mean())))
+
+
+def _parts(frame: np.ndarray, edge: int, ground: int, kernel: np.ndarray, zone: np.ndarray, thresh: int):
+    """One frame: (silhouette, its part on the foot, n, labels, stats, the foot's label ids, the per-row backdrop (H, 3))."""
+    import cv2
+    f = frame.astype(np.int16)
+    # three guesses at each row's backdrop, the middle one kept: a hand at one edge fools one
+    bg = np.median(np.stack([np.median(f[:, :edge], axis=1), np.median(f[:, -edge:], axis=1), np.median(f, axis=1)]), axis=0)
+    m = np.abs(f - bg[:, None, :]).max(axis=2) > thresh
+    m[ground:] = False
+    near = cv2.morphologyEx(m.astype(np.uint8), cv2.MORPH_CLOSE, kernel)        # thin stems break up in a clip's blur
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(near, connectivity=8)
+    ids = [i for i in np.unique(lab[zone & (near > 0)]) if i]
+    root = np.isin(lab, ids) & m if ids else np.zeros_like(m)
+    return m, root, n, lab, stats, ids, bg
+
+
+def rooted_silhouette(frame: np.ndarray, mask0: np.ndarray, base_px, thresh: int = 34) -> tuple[np.ndarray, np.ndarray]:
+    """(the part of `frame`'s silhouette on the foot that `mask0` stands on, a backdrop image for the frame: each row's
+    backdrop colour above the ground line, the frame itself below it). The same rules as `standing`, for one frame."""
+    H, W = frame.shape[:2]
+    ys, xs = np.nonzero(mask0)
+    h_px = float(ys.max() - ys.min() + 1)
+    foot_y = int(min(base_px[1], ys.max() + 1)); ground = int(foot_y - max(0.015 * H, 3))
+    fx = np.nonzero(mask0[max(ground - int(0.08 * h_px), 0): ground].any(axis=0))[0]
+    cx = float(np.median(fx)) if len(fx) else float(base_px[0])
+    reach = max(0.5 * (fx.max() - fx.min()) if len(fx) else 0.0, 0.06 * h_px) + 0.06 * h_px
+    k = max(int(round(0.025 * h_px)) | 1, 3)
+    zone = np.zeros((H, W), bool); zone[max(ground - int(0.10 * h_px), 0): ground, max(int(cx - reach), 0): int(cx + reach) + 1] = True
+    _, root, *_, bg = _parts(frame, max(int(0.06 * W), 6), ground, np.ones((k, k), np.uint8), zone, thresh)
+    back = frame.copy()
+    back[:ground] = np.repeat(bg[:ground, None, :], W, axis=1).clip(0, 255).astype(np.uint8)
+    return root, back
+
+
+def standing(frames: np.ndarray, mask0: np.ndarray, base_px, thresh: int = 34, settle_at=6) -> dict:
     """What still stands on its root, frame by frame: the object's silhouette against the frame's
     own backdrop (per row, from the two edges and the whole row: the video model repaints the studio),
-    and of it the part connected to the foot. All shares are of the plant as the clip first holds
-    it (the median over the frames just after `settle`).
+    and of it the part connected to the foot (its main component: leaves torn off and blown away are
+    not the plant). All shares are of the plant as the clip first holds it (the median over the frames
+    just after `settle_at`).
+
+    settle_at: a frame number, or "auto": the opening re-draw found by `settle` is skipped, the plant
+    as the clip settles on it is the reference, and frames after a later cut are dropped.
 
     {"height", "area" (rooted part, shares), "loose" (area not connected to the foot, share),
-     "lean" (degrees from the first pose, of the rooted part's upper half about the foot, positive
-     downwind = to the right), "intruder" (area that came in through the left or the top edge, share),
+     "loose_lee" (of that, the part right of the foot: downwind), "pieces" (loose pieces per frame), "lean" (degrees from the first pose, of the rooted part's upper
+     half about the foot, positive downwind = to the right), "lean_abs" (the same with no reference: the
+     pose itself), "lean_drawn" (that pose in the drawn first frame), "intruder" (area that came in
+     through the left or the top edge, share), "settled_at", "settle" (auto only),
      "h0_vs_drawn", "a0_vs_drawn" (against the drawn first frame)}"""
     import cv2
     T, H, W = frames.shape[:3]
@@ -142,51 +222,75 @@ def standing(frames: np.ndarray, mask0: np.ndarray, base_px, thresh: int = 34, s
     edge = max(int(0.06 * W), 6)
     k = max(int(round(0.025 * h_px)) | 1, 3)
     kernel = np.ones((k, k), np.uint8)
-    hh = np.zeros(T); aa = np.zeros(T); loose = np.zeros(T); lean = np.full(T, np.nan); enter = np.zeros(T)
+    hh = np.zeros(T); aa = np.zeros(T); loose = np.zeros(T); lean = np.full(T, np.nan); enter = np.zeros(T); pieces = np.zeros(T); lee = np.zeros(T)
     drawn = mask0.copy(); drawn[ground:] = False
+    small = np.zeros((T, max(H // 4, 1), max(W // 4, 1)), bool)
+    min_piece = max(int(0.0002 * h_px * h_px), 4)
+    zone = np.zeros((H, W), bool); zone[max(ground - int(0.10 * h_px), 0): ground, max(int(cx - reach), 0): int(cx + reach) + 1] = True
     for t in range(T):
-        f = frames[t].astype(np.int16)
-        # three guesses at each row's backdrop, the middle one kept: a hand at one edge fools one
-        bg = np.median(np.stack([np.median(f[:, :edge], axis=1), np.median(f[:, -edge:], axis=1), np.median(f, axis=1)]), axis=0)
-        m = np.abs(f - bg[:, None, :]).max(axis=2) > thresh
-        m[ground:] = False
-        near = cv2.morphologyEx(m.astype(np.uint8), cv2.MORPH_CLOSE, kernel)        # thin stems break up in a clip's blur
-        n, lab, stats, _ = cv2.connectedComponentsWithStats(near, connectivity=8)
-        zone = np.zeros_like(m); zone[max(ground - int(0.10 * h_px), 0): ground, max(int(cx - reach), 0): int(cx + reach) + 1] = True
-        ids = [i for i in np.unique(lab[zone & (near > 0)]) if i]
-        root = np.isin(lab, ids) & m if ids else np.zeros_like(m)
+        m, root, n, lab, stats, ids, _ = _parts(frames[t], edge, ground, kernel, zone, thresh)
+        small[t] = cv2.resize(m.astype(np.uint8), (small.shape[2], small.shape[1]), interpolation=cv2.INTER_AREA) > 0
         away = m & ~root
-        aa[t] = root.sum(); loose[t] = away.sum()
+        aa[t] = root.sum(); loose[t] = away.sum(); lee[t] = away[:, int(round(cx)):].sum()
         if root.sum() >= 12:
             ry, rx = np.nonzero(root)
             top = np.percentile(ry, 1.0)
             hh[t] = max(foot_y - top, 0.0)
             # the upper half by distance from the foot: where the plant points, also when it lies flat
-            d = np.hypot(rx - cx, foot_y - ry); far = d >= 0.6 * np.percentile(d, 97)
-            lean[t] = np.degrees(np.arctan2(rx[far].mean() - cx, foot_y - ry[far].mean()))
+            lean[t] = _far_lean(rx, ry, cx, foot_y)
         for i in range(1, n):
             x, y, w, h, a = stats[i]
+            if i not in ids and a >= min_piece:
+                pieces[t] += 1
             if i not in ids and a > 0 and ((x <= edge + 2 and w < 0.9 * W) or y <= 1):
                 enter[t] += a
-    s = slice(min(settle, T - 1), min(settle + 6, T))
+    st_auto = None
+    if settle_at == "auto":
+        st_auto = settle(small)
+        s0, end = st_auto["start"], st_auto["end"]
+        hh, aa, loose, lean, enter, pieces, lee = (x[:end] for x in (hh, aa, loose, lean, enter, pieces, lee))
+        T = end
+        s = slice(min(s0, T - 1), min(s0 + 12, T))
+    else:
+        s = slice(min(int(settle_at), T - 1), min(int(settle_at) + 6, T))
     h0 = float(np.median(hh[s])) or 1.0; a0 = float(np.median(aa[s])) or 1.0
     l0 = float(np.nanmedian(lean[:3])) if np.isfinite(lean[:3]).any() else 0.0
-    dy = np.nonzero(drawn)[0]
-    return dict(height=hh / h0, area=aa / a0, loose=loose / a0, lean=lean - l0, intruder=enter / a0, settled_at=s.start,
-                h0_vs_drawn=h0 / max(foot_y - np.percentile(dy, 1.0), 1.0) if len(dy) else 0.0, a0_vs_drawn=a0 / max(float(drawn.sum()), 1.0))
+    dy, dx = np.nonzero(drawn)
+    l_drawn = _far_lean(dx, dy, cx, foot_y) if len(dy) >= 12 else 0.0
+    out = dict(height=hh / h0, area=aa / a0, loose=loose / a0, loose_lee=lee / a0, pieces=pieces, lean=lean - l0, lean_abs=lean, lean_drawn=l_drawn,
+               intruder=enter / a0, settled_at=s.start,
+               h0_vs_drawn=h0 / max(foot_y - np.percentile(dy, 1.0), 1.0) if len(dy) else 0.0, a0_vs_drawn=a0 / max(float(drawn.sum()), 1.0))
+    if st_auto is not None:
+        out["settle"] = st_auto
+    return out
 
 
-def failure(st: dict) -> dict:
+# a redrawn plant still reads when it keeps its size: its height within this of the drawn one (the wind ladder
+# compares rungs, so a plant redrawn at the same height on every rung is still the same question); a model
+# that adds leaves to a sparse render doubles its area, so the area is looser
+REDRAWN_HEIGHT = (0.75, 1.35)
+REDRAWN_AREA = (0.4, 3.0)
+
+
+def failure(st: dict, redraw_ok: bool = False) -> dict:
     """How the plant ended, from `standing`: {"ok", "why", "outcome": "snapped" | "over" | "bent",
     "snap_at" (the stump's share of its height), "lean_deg" (the furthest it leaned while whole),
-    "at_frame"}. Not ok where the silhouette changes as no wind could change it, or says nothing clear."""
+    "at_frame"}. Not ok where the silhouette changes as no wind could change it, or says nothing clear.
+    redraw_ok: the clip may open by redrawing the plant (standing(settle_at="auto") skipped it and took
+    the settled plant as the reference); it must still be drawn at about the same height, and only what
+    enters after it settled counts as an intruder."""
     h, a, loose, lean = (np.asarray(st[k], float) for k in ("height", "area", "loose", "lean"))
     T = len(h); s0 = int(st["settled_at"])
     out: dict = dict(ok=False, why=None, outcome=None)
     if T < 24:
         return dict(out, why="the clip is too short")
-    if not 0.8 <= st["h0_vs_drawn"] <= 1.25 or not 0.55 <= st["a0_vs_drawn"] <= 1.8:
+    if redraw_ok:
+        if not REDRAWN_HEIGHT[0] <= st["h0_vs_drawn"] <= REDRAWN_HEIGHT[1] or not REDRAWN_AREA[0] <= st["a0_vs_drawn"] <= REDRAWN_AREA[1]:
+            return dict(out, why=f"the plant is redrawn at another size (height x{st['h0_vs_drawn']:.2f}, area x{st['a0_vs_drawn']:.2f} the drawn one)")
+    elif not 0.8 <= st["h0_vs_drawn"] <= 1.25 or not 0.55 <= st["a0_vs_drawn"] <= 1.8:
         return dict(out, why=f"the plant is redrawn at the start (height x{st['h0_vs_drawn']:.2f}, area x{st['a0_vs_drawn']:.2f} the drawn one)")
+    if T - s0 < 24:
+        return dict(out, why=f"only {T - s0} frames after the opening re-draw")
     end = slice(int(T * 0.85), T)
     h1, a1 = float(np.median(h[end])), float(np.median(a[end]))
     ln = lean[end][np.isfinite(lean[end])]
@@ -196,7 +300,7 @@ def failure(st: dict) -> dict:
     whole = np.nonzero((a < 0.8) | (h < 0.55))[0]
     whole = whole[whole >= s0]
     first = int(whole[0]) if len(whole) else T                      # the first frame in which something has given way
-    if np.median(st["intruder"][s0: max(first, s0 + 1)] > 0.05) > 0 or (np.asarray(st["intruder"])[: first] > 0.12).sum() >= 3:
+    if np.median(st["intruder"][s0: max(first, s0 + 1)] > 0.05) > 0 or (np.asarray(st["intruder"])[s0 if redraw_ok else 0: first] > 0.12).sum() >= 3:
         return dict(out, why="something enters the picture before the plant fails")
     if h[s0:].max() > 1.35 or a[s0:].max() > 1.7:
         return dict(out, why=f"the plant grows (height x{h[s0:].max():.2f}, area x{a[s0:].max():.2f})")

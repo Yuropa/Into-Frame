@@ -7,7 +7,7 @@
                              [--max-objects 3] [--no-api] [--seeds 0]
     scripts/physics-probe.py graft <bundle>/physics.json <physics_objects.json> --out <new physics.json> [--section failure]
     scripts/physics-probe.py sweep output/<run> --only KEY ... --out scratch/windsweep/<name> [--seeds 0 1] [--ladder 2 5 9 14 20]
-                             [--no-api] [--max-usd 3] [--spend-log scratch/windsweep/spend.jsonl] [--sheets scratch/windsweep]
+                             [--anchor] [--no-api] [--max-usd 3] [--spend-log scratch/windsweep/spend.jsonl] [--sheets scratch/windsweep]
     scripts/physics-probe.py list
 
 calibrate   reference objects with known physics (a dropped ball, a pendulum): does the clip keep time?
@@ -61,6 +61,7 @@ def main():
     sw.add_argument("--spend-log", default=None); sw.add_argument("--sheets", default=None, help="also write sheet_<key>.jpg here")
     sw.add_argument("--blocks", default=None, help="physics_objects.json to start from (default: the run's Physics Blocks)")
     sw.add_argument("--no-video", action="store_true"); sw.add_argument("--style", default="plain", choices=["plain", "visible", "words"])
+    sw.add_argument("--anchor", action="store_true", help="start the ladder from the last frame of a calm clip made from the render (the model's own drawing)")
     sw.add_argument("--cache-only", action="store_true", help="read clips already made; a missing one is an unread rung, the model never starts")
     sub.add_parser("list")
     dl = sub.add_parser("download", help="fetch a video backend's weights with the pipeline's own mechanism"); dl.add_argument("--video-model", default="wan22_5b")
@@ -157,7 +158,7 @@ def sweep_cmd(a):
                 ctx["sweep_render"] = sweep.load_render(out / key / "render.npz")
             r = sweep.run(b, ctx, clips, out / key, seeds=tuple(a.seeds), ladder=tuple(a.ladder) if a.ladder else sweep.LADDER,
                           cache_dir=ROOT / "cache" / "physics_blocks", use_api=not a.no_api, spend_log=Path(a.spend_log) if a.spend_log else None,
-                          max_usd=a.max_usd, spent=spent)
+                          max_usd=a.max_usd, spent=spent, anchor=a.anchor)
             spent += float(r.get("usd") or 0.0)
             before = json.loads(json.dumps(b))
             if r["accepted"]:

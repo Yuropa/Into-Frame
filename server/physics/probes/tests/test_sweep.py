@@ -80,6 +80,14 @@ def test_fit_reads_the_exponent_and_writes_a_curve():
     assert f2["ok"] and np.allclose(f2["curve"]["stiffness_scale"], 1.0, atol=0.02), f2
 
 
+def test_a_plant_still_in_a_breeze_is_fitted_in_degrees():
+    # Gemini Omni, tree 1 seed 0 (25 Dec): nothing measurable at 2 and 5 m/s, then 3.4 and 4.8 deg
+    pf = sweep.power_fit([2, 5, 14, 20], [-0.012, -0.012, 3.358, 4.75])
+    assert pf["space"] == "linear" and 1.2 < pf["n"] < 1.9 and pf["r2"] > 0.8, pf
+    assert sweep.power_fit([14, 20], [3.0, 4.0])["n"] is None                 # two rungs alone say nothing
+    assert sweep.power_fit([2, 5, 9, 14], [1, 2, 3, 4])["space"] == "log"
+
+
 def test_fit_rejects_a_sweep_the_model_ignored():
     f = sweep.fit([_ladder(n=None, noise=0.1, seed=s) for s in range(2)])
     assert not f["ok"] and "curve" not in f, f
@@ -167,23 +175,43 @@ class _LadderClips:
     fps = FPS
     video_model = "fake"
 
-    def __init__(self, tmp, render, lean, frames=97):
-        self.tmp, self.r, self.lean, self.frames = Path(tmp), render, lean, frames
+    def __init__(self, tmp, render, lean, frames=97, redraw=False, leaf_dir=1.0):
+        self.tmp, self.r, self.lean, self.frames, self.redraw, self.leaf_dir = Path(tmp), render, lean, frames, redraw, leaf_dir
 
     def make(self, image, prompt, seed=0, negative=""):
         import cv2
         v = float(re.search(r"about (\d+(?:\.\d+)?) m/s", prompt).group(1))
         out = self.tmp / f"ladder_{v:g}_{seed}.mp4"
         vw = cv2.VideoWriter(str(out), cv2.VideoWriter_fourcc(*"mp4v"), FPS, self.r["size"])
+        rng = np.random.default_rng(int(v * 10) + seed)
+        leaves = []
         for t in range(self.frames):
             ramp = min(t / 24.0, 1.0)
             deg = self.lean(v) * ramp + 0.15 * self.lean(v) * math.sin(2 * math.pi * 0.7 * t / FPS) * ramp
-            vw.write(cv2.cvtColor(_draw_plant(self.r, deg), cv2.COLOR_RGB2BGR))
+            img = _draw_plant(self.r, deg)
+            if self.redraw:
+                # as Gemini Omni does: a cross-fade over frames 4-20 from the render to its own, leafier plant (and a second
+                # one sliding in from the left on the way), then leaves torn off and blown downwind, more the stronger the wind
+                own = _draw_plant(self.r, deg, crown=34, w=self.r["size"][0])
+                if t < 20:
+                    u = float(np.clip((t - 4) / 16.0, 0.0, 1.0))
+                    other = _draw_plant(dict(self.r, base_px=(self.r["base_px"][0] - 260 + 16 * t, self.r["base_px"][1])), 0.0, crown=30)
+                    mix = own if u >= 1.0 else np.where((other != self.r["background"]).any(axis=2, keepdims=True) & (u < 0.9), other, own)
+                    img = (img.astype(float) * (1 - u) + mix.astype(float) * u).astype(np.uint8)
+                else:
+                    img = own
+                    for _ in range(rng.poisson(0.08 * v)):
+                        fx, fy = self.r["base_px"]
+                        leaves.append([fx + rng.normal(0, 20), fy - self.r["height_px"] * rng.uniform(0.6, 1.0)])
+                    for lf in leaves:
+                        lf[0] += 0.9 * v * self.leaf_dir; lf[1] += rng.normal(0.5, 1.0)
+                        cv2.circle(img, (int(lf[0]), int(lf[1])), 3, (40, 110, 40), -1)
+            vw.write(cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
         vw.release()
         return out
 
 
-def _draw_plant(r, top_deg):
+def _draw_plant(r, top_deg, crown=26, w=None):
     import cv2
     img = r["background"].copy()
     fx, fy = r["base_px"]; h = r["height_px"]
@@ -195,7 +223,7 @@ def _draw_plant(r, top_deg):
     cv2.polylines(img, [pts.astype(np.int32)], False, (90, 60, 30), 10)
     for s in (0.55, 0.7, 0.85, 1.0):
         c = pts[int(round(s * 23))]
-        cv2.circle(img, (int(c[0]), int(c[1])), 26, (40, 110, 40), -1)
+        cv2.circle(img, (int(c[0]), int(c[1])), crown, (40, 110, 40), -1)
     return img
 
 
@@ -231,6 +259,66 @@ def test_the_whole_sweep_on_drawn_clips():
             else:
                 assert not res["seeds"][0]["validity"]["ok"] and res["updates"] == [] and "seed" in res["fit"]["why"], res["fit"]
                 assert all(v is not None for v in res["fit"]["lean_deg"].values())          # the readings stay on record
+
+
+def test_settle_skips_an_opening_redraw():
+    T, h, w = 96, 40, 64
+    m = np.zeros((T, h, w), bool)
+    rng = np.random.default_rng(0)
+    for t in range(T):
+        m[t, 10:38, 28:36] = True                                            # the plant
+        if t < 18:
+            x = 2 + 2 * t; m[t, 12:38, x: x + 10] = True                     # another slides in and merges
+        flick = rng.random((h, w)) < 0.02                                    # the flutter of the rest of the clip
+        m[t, 8:38, 24:40] |= flick[8:38, 24:40]
+    se = __import__("physics.probes.measure", fromlist=["settle"]).settle(m)
+    assert 17 <= se["start"] <= 22 and se["end"] == T, se["why"]
+    calm = __import__("physics.probes.measure", fromlist=["settle"]).settle(m[30:])
+    assert calm["start"] == 0, calm["why"]                                   # nothing to skip
+
+
+def test_a_redrawn_plant_with_flying_leaves_still_reads():
+    """A clip that opens on a cross-fade to a bigger, leafier plant (with a second one sliding past) and sheds leaves
+    downwind: the reader skips the opening, reads only the plant on its foot, and the lean still rises with the wind."""
+    b = blocks.from_prior("t", _rec())
+    b["base"] = "t"
+    r0 = _plant_render()
+    with tempfile.TemporaryDirectory() as tmp:
+        ctx = dict(render=r0, sweep_render=r0, ref_scale=1.0, fps=FPS)
+        res = sweep.run(json.loads(json.dumps(b)), ctx, _LadderClips(tmp, r0, lambda v: 0.6 * v ** 1.2, redraw=True), Path(tmp) / "out",
+                        seeds=(0,), use_api=False, log=lambda *_: None)
+        rd = res["seeds"][0]["readings"]
+        assert all(rd[k]["ok"] for k in rd), {k: rd[k].get("why") for k in rd}
+        assert all(rd[k]["settle"]["start"] >= 15 for k in rd), {k: rd[k]["settle"] for k in rd}
+        leans = [rd[k]["lean_deg"] for k in sorted(rd, key=float)]
+        assert all(y > x for x, y in zip(leans, leans[1:])), leans
+        assert res["accepted"], res["fit"].get("why")
+        db = [rd[k]["debris"]["share"] for k in sorted(rd, key=float)]
+        assert db[-1] > db[0], db                                            # more leaves torn off in a gale, counted apart
+        assert res["fit"]["debris_rho"] > 0.5, res["fit"].get("debris_share")
+        assert all(rd[k]["debris"]["downwind"] > 0.8 for k in rd if rd[k]["debris"]["share"] >= sweep.DEBRIS_READ)
+        # the same clip with its leaves blown into the wind is not read
+        up = _LadderClips(tmp, r0, lambda v: 0.6 * v ** 1.2, redraw=True, leaf_dir=-1.0).make(r0["image"], "A gale (about 20 m/s)", seed=0)
+        bad = sweep.read_step(r0, up, FPS)
+        assert not bad["ok"] and "into the wind" in bad["why"], (bad.get("why"), bad.get("debris"))
+
+
+def test_the_ladder_can_start_from_a_calm_clips_last_frame():
+    b = blocks.from_prior("t", _rec())
+    b["base"] = "t"
+    r0 = _plant_render()
+    with tempfile.TemporaryDirectory() as tmp:
+        ctx = dict(render=r0, sweep_render=r0, ref_scale=1.0, fps=FPS)
+        res = sweep.run(json.loads(json.dumps(b)), ctx, _LadderClips(tmp, r0, lambda v: 0.6 * v ** 1.2), Path(tmp) / "out", seeds=(0,),
+                        use_api=False, log=lambda *_: None, anchor=True)
+        assert res["anchor"]["used"], res["anchor"]
+        assert (Path(tmp) / "out" / "anchor.npz").is_file() and (Path(tmp) / "out" / "render.npz").is_file()
+        ra = sweep.load_render(Path(tmp) / "out" / "anchor.npz")
+        assert ra["mask"].sum() > 0.7 * r0["mask"].sum() and not np.array_equal(ra["image"], r0["image"])
+        assert res["accepted"], res["fit"].get("why")
+        # a calm clip that sheds or leans is not a first frame
+        loud = _LadderClips(tmp, r0, lambda v: 30.0).make(r0["image"], "Calm (about 2 m/s)", seed=5)
+        assert sweep.anchor_render(r0, loud, FPS)[0] is None
 
 
 def test_plants_get_the_sweep_by_kind():
