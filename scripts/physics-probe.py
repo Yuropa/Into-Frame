@@ -8,6 +8,8 @@
     scripts/physics-probe.py graft <bundle>/physics.json <physics_objects.json> --out <new physics.json> [--section failure]
     scripts/physics-probe.py sweep output/<run> --only KEY ... --out scratch/windsweep/<name> [--seeds 0 1] [--ladder 2 5 9 14 20]
                              [--anchor] [--no-api] [--max-usd 3] [--spend-log scratch/windsweep/spend.jsonl] [--sheets scratch/windsweep]
+    scripts/physics-probe.py sweep output/<run> --ramp --only KEY ... --out scratch/omni/ramp [--seeds 0 1] [--clip-seconds 10]
+                             [--ramp-styles words numbers] [--anchor] [--render-from scratch/omni/final] ...
     scripts/physics-probe.py list
 
 calibrate   reference objects with known physics (a dropped ball, a pendulum): does the clip keep time?
@@ -15,7 +17,9 @@ blocks      the physics block of every built object of a run (priors + one agent
 run         blocks, then for the objects that move the agent poses questions, probes answer them with
             clips, and the answers go into the blocks (physics_objects.json)
 sweep       the wind ladder (probes/sweep.py) on named plants, from the run's own Physics Blocks (no agent call
-            for the blocks): physics_objects.json with the curve applied, sweep.json with every rung
+            for the blocks): physics_objects.json with the curve applied, sweep.json with every rung.
+            --ramp: one clip per take in a wind rising from calm to a gale (probes/ramp.py), its time read as wind
+            speed and binned into rungs for the same fit; a take per seed, the styles taken in turn
 graft       a copy of a bundle's physics.json with one section of its blocks taken from newer ones
 Video needs the GPU: run under `flock scratch/gpu.lock`. The run directory is only read.
 """
@@ -63,6 +67,10 @@ def main():
     sw.add_argument("--no-video", action="store_true"); sw.add_argument("--style", default="plain", choices=["plain", "visible", "words"])
     sw.add_argument("--anchor", action="store_true", help="start the ladder from the last frame of a calm clip made from the render (the model's own drawing)")
     sw.add_argument("--cache-only", action="store_true", help="read clips already made; a missing one is an unread rung, the model never starts")
+    sw.add_argument("--ramp", action="store_true", help="one clip per take in a wind rising from calm to a gale (probes/ramp.py)")
+    sw.add_argument("--clip-seconds", type=int, default=None, help="the ramp clip's length (default 10); the calm anchor clip keeps the maker's own")
+    sw.add_argument("--ramp-styles", nargs="+", default=None, choices=["words", "numbers"], help="the schedule named in words or in speeds, per take in turn")
+    sw.add_argument("--render-from", default=None, help="a sweep's out dir: take <dir>/<key>/render.npz as the first frame where --out has none")
     sub.add_parser("list")
     dl = sub.add_parser("download", help="fetch a video backend's weights with the pipeline's own mechanism"); dl.add_argument("--video-model", default="wan22_5b")
     for p in (c, r, sw):
@@ -154,11 +162,19 @@ def sweep_cmd(a):
             if ctx is None:
                 print(f"{key}: no model file, skipped"); continue
             ctx["sweep_style"] = a.style
-            if (out / key / "render.npz").is_file():        # the first frame the clips were made from
-                ctx["sweep_render"] = sweep.load_render(out / key / "render.npz")
-            r = sweep.run(b, ctx, clips, out / key, seeds=tuple(a.seeds), ladder=tuple(a.ladder) if a.ladder else sweep.LADDER,
-                          cache_dir=ROOT / "cache" / "physics_blocks", use_api=not a.no_api, spend_log=Path(a.spend_log) if a.spend_log else None,
+            given = [out / key / "render.npz"] + ([Path(a.render_from) / key / "render.npz"] if a.render_from else [])
+            have = next((g for g in given if g.is_file()), None)
+            if have is not None:                             # the first frame the clips were made from
+                ctx["sweep_render"] = sweep.load_render(have)
+                print(f"{key}: first frame from {have}")
+            common = dict(cache_dir=ROOT / "cache" / "physics_blocks", use_api=not a.no_api, spend_log=Path(a.spend_log) if a.spend_log else None,
                           max_usd=a.max_usd, spent=spent, anchor=a.anchor)
+            if a.ramp:
+                from physics.probes import ramp
+                r = ramp.run(b, ctx, clips, out / key, seeds=tuple(a.seeds), styles=tuple(a.ramp_styles or ramp.STYLES),
+                             seconds=int(a.clip_seconds or ramp.SECONDS), **common)
+            else:
+                r = sweep.run(b, ctx, clips, out / key, seeds=tuple(a.seeds), ladder=tuple(a.ladder) if a.ladder else sweep.LADDER, **common)
             spent += float(r.get("usd") or 0.0)
             before = json.loads(json.dumps(b))
             if r["accepted"]:
@@ -174,7 +190,7 @@ def sweep_cmd(a):
                 from PIL import ImageDraw
                 d = ImageDraw.Draw(sheet); y = 0
                 for s, im in zip(r["seeds"], ims):
-                    d.text((6, y + 5), f"{key}  seed {s['seed']}  ({getattr(clips, 'video_model', 'no video')}): own check "
+                    d.text((6, y + 5), f"{key}  seed {s['seed']}{' ' + s['style'] if s.get('style') else ''}  ({getattr(clips, 'video_model', 'no video')}): own check "
                            f"{'ok' if s['validity']['ok'] else s['validity']['why']}; review {s['review']['reply'].get('decision')}", fill=(0, 0, 0))
                     sheet.paste(im, (0, y + 22)); y += im.height + 22
                 Path(a.sheets).mkdir(parents=True, exist_ok=True)
@@ -186,7 +202,7 @@ def sweep_cmd(a):
     bad = {k: blocks.validate(objs[k]) for k in a.only if k in objs and blocks.validate(objs[k])}
     doc["sweeps"] = [r["id"] for r in results]
     (out / "physics_objects.json").write_text(json.dumps(blocks.strip_tracks(doc), indent=1))
-    (out / "sweep.json").write_text(json.dumps(blocks.strip_tracks(results), indent=1, default=str))
+    (out / ("ramp.json" if a.ramp else "sweep.json")).write_text(json.dumps(blocks.strip_tracks(results), indent=1, default=str))
     for r in results:
         f = r["fit"]
         print(f"{r['key']}: {'ACCEPTED' if r['accepted'] else 'rejected'} {f.get('why') or ''} lean {f.get('lean_deg')} n {f.get('n')} "

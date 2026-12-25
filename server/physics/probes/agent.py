@@ -109,11 +109,38 @@ def by_rule(result: dict) -> dict:
                 usd=0.0, cached=False, by="rule")
 
 
+# a reading from the soundtrack alone (update["source"] == "audio": what the struck object sounds like) stands on its own
+# checks (enough blows, not clipped, one class clearly): the picture redrawing the object, or the review rejecting the
+# clip for what it shows, does not block it; it lands with its confidence scaled by this when the review did not accept
+AUDIO_UNREVIEWED = 0.7
+
+
+def picture_accepted(reply: dict) -> bool:
+    return reply.get("decision") == "accept" and bool(reply.get("same_object", True)) and bool(reply.get("answers_question", True))
+
+
 def allowed(update: dict, reply: dict) -> bool:
-    """Whether the review lets this update through."""
+    """Whether the review lets this update through. An audio reading passes on its own gate (audio_allowed)."""
+    if update.get("source") == "audio":
+        return audio_allowed(update, reply)
     if reply.get("decision") != "accept" or not reply.get("same_object", True) or not reply.get("answers_question", True):
         return False
     trust = reply.get("trust")
     if not isinstance(trust, dict):                 # a malformed reply trusts nothing
         return False
     return bool(trust.get(TRUST_FOR.get(update.get("kind"), "timing"), False))
+
+
+def audio_allowed(update: dict, reply: dict) -> bool:
+    """The audio gate: the update exists only where the soundtrack's own checks passed, so only a reply that is not a
+    review at all blocks it (none, or not a dict). The picture's verdict (same_object, decision) only lowers its confidence."""
+    return isinstance(reply, dict) and bool(reply)
+
+
+def conf_for(update: dict, reply: dict) -> float:
+    """The confidence an allowed update lands with: an audio reading whose clip's picture the review did not accept
+    keeps AUDIO_UNREVIEWED of it."""
+    c = float(update.get("conf", 0.0))
+    if update.get("source") == "audio" and not picture_accepted(reply or {}):
+        return round(c * AUDIO_UNREVIEWED, 3)
+    return c

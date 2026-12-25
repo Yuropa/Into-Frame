@@ -80,6 +80,38 @@ def test_pending_request_is_not_resent():
             assert "never finished" in str(e)
 
 
+def test_one_clip_can_ask_for_its_own_length():
+    """generate(seconds=10) is another clip (another key) at its own price; the generator's own length keeps the old key;
+    the API's range is enforced before anything is sent. ClipMaker keys a 10 s clip by its frames, a default one as before."""
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        gen = g.GeminiOmniGenerator(store=d / "store", cap_usd=0.0)
+        im = Image.new("RGB", (64, 40))
+        g.api_key = lambda: None
+        for secs in (None, 5, 10):
+            try:
+                gen.generate(im, "a tree", "", d / "t", seconds=secs)
+            except RuntimeError:
+                pass
+        keys = sorted(p.name for p in (d / "store").iterdir())
+        assert len(keys) == 2, keys                                  # None and 5 are the same request
+        assert abs(gen.price(10) - 10 * g.USD_PER_S["720p"]) < 1e-9 and gen.price() == 5 * g.USD_PER_S["720p"]
+        try:
+            gen.generate(im, "a tree", "", d / "t", seconds=20)
+            raise AssertionError("asked for 20 s")
+        except ValueError:
+            pass
+        from physics.probes.clips import ClipMaker
+        cm = ClipMaker(d / "c", d / "ct", video_model="gemini_omni")
+        assert cm.frames_for(None) == cm.frames == 120 and cm.frames_for(10) == 240
+        try:
+            cm.frames_for(2.5)
+            raise AssertionError("asked for 2.5 s")
+        except ValueError:
+            pass
+        assert ClipMaker(d / "c", d / "ct", video_model="ltx2").frames_for(10) % 8 == 1
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

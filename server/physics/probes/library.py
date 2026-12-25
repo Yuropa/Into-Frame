@@ -570,6 +570,19 @@ def _sweep_runner(block, ctx, clips, out_dir, seeds=(0, 1), **kw):
     return sweep.run(block, ctx, clips, out_dir, seeds=seeds, **kw)
 
 
+def _ramp_plan(block, ctx):
+    from physics.probes import ramp, sweep
+    if ctx.get("sweep_render") is None and ctx.get("path"):
+        sweep.sweep_render(ctx)
+    ctx.setdefault("sweep_render", ctx["render"])
+    return ramp.plan_ramp(block, ctx)
+
+
+def _ramp_runner(block, ctx, clips, out_dir, seeds=(0, 1), **kw):
+    from physics.probes import ramp
+    return ramp.run(block, ctx, clips, out_dir, seeds=seeds, **kw)
+
+
 # ── a clock in frame: a ball let go beside the object ────────────────────────
 #
 # A clip has no clock of its own, but a ball let go from rest falls on a parabola whose real
@@ -994,11 +1007,12 @@ def _sound_updates(block, reading, ctx):
         return []
     from pipeline.soundscape.materials import acoustic_class
     cls = reading["cls"]
-    ups = [dict(path=["acoustic"], value=cls, kind="threshold", conf=0.5,
+    # source "audio": read from the soundtrack alone, so a picture that redrew the object does not block it (agent.allowed)
+    ups = [dict(path=["acoustic"], value=cls, kind="threshold", conf=0.5, source="audio",
                 note=f"struck, it rings {reading['ring_s']:.2f} s to -30 dB, centred at {reading['centroid_hz']} Hz, tonal share {reading['tonal']}")]
     cur = str((block.get("material") or {}).get("v") or "")
     if acoustic_class(cur) != cls:
-        ups.append(dict(path=["material"], value=f"{cls} (heard)", kind="threshold", conf=0.45,
+        ups.append(dict(path=["material"], value=f"{cls} (heard)", kind="threshold", conf=0.45, source="audio",
                         note=f"the agent's {cur!r} sounds like {acoustic_class(cur)}; struck, it sounds like {cls}"))
     return ups
 
@@ -1041,6 +1055,9 @@ PROBES: dict[str, Probe] = {p.name: p for p in [
     Probe("swing", "Pulled aside and let go, how does it swing and die away?", ("skeleton",), _swing_plan, _swing_read, _swing_updates),
     Probe("wind_sweep", "How does its lean grow with the wind, from a light breeze to a gale?", ("skeleton",), _sweep_plan, None, None,
           runner=_sweep_runner, seeds=2, plants_only=True),
+    # one clip in a wind rising from calm to a gale, its time read as wind speed (probes/ramp.py); asked for by name, not by default
+    Probe("wind_ramp", "As the wind rises from calm to a gale, how does its lean grow?", ("skeleton",), _ramp_plan, None, None,
+          runner=_ramp_runner, seeds=2, plants_only=True),
 ]}
 # what to ask of an object by its kind, whatever the agent posed (its questions come first). Every
 # reading here is free of the clip's speed or carries its own clock.

@@ -36,9 +36,28 @@ class ClipMaker:
         self.made = 0
         self.stats: list[dict] = []          # per generated clip: seconds, peak VRAM where the backend reports it
 
-    def make(self, image: np.ndarray, prompt: str, seed: int = 0, negative: str = NEGATIVE) -> Path:
+    def frames_for(self, seconds=None) -> int:
+        """The clip's frame count for a length in seconds (None: the maker's own). LTX-2 takes 8k+1 frames and
+        Wan 2.2 4k+1; CogVideoX and Cosmos have one fixed length and keep it."""
+        if seconds is None:
+            return self.frames
+        n = int(round(float(seconds) * self.fps))
+        if self.video_model == "gemini_omni":
+            from pipeline.video_generation.gemini_omni_client import SECONDS_RANGE
+            if not SECONDS_RANGE[0] <= float(seconds) <= SECONDS_RANGE[1] or float(seconds) != int(seconds):
+                raise ValueError(f"gemini_omni takes whole seconds from {SECONDS_RANGE[0]} to {SECONDS_RANGE[1]}, not {seconds}")
+            return n
+        if self.video_model in ("ltx2", "wan22_5b"):
+            q = 8 if self.video_model == "ltx2" else 4
+            return max(q * int(round((n - 1) / q)) + 1, q + 1)
+        return self.frames
+
+    def make(self, image: np.ndarray, prompt: str, seed: int = 0, negative: str = NEGATIVE, seconds=None) -> Path:
+        """seconds: this clip's length (None: the maker's own). The cache key holds the frame count, so a clip of the
+        maker's own length keeps the key it always had."""
         from PIL import Image
-        key = [prompt, negative, seed, self.frames, self.steps, hashlib.sha256(image.tobytes()).hexdigest(), image.shape]
+        frames = self.frames_for(seconds)
+        key = [prompt, negative, seed, frames, self.steps, hashlib.sha256(image.tobytes()).hexdigest(), image.shape]
         if self.video_model != "ltx2":       # ltx2 keeps the key it always had, so its cached clips still hit
             key.append(self.video_model)
         h = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:20]
@@ -61,9 +80,10 @@ class ClipMaker:
             self._gen = make_generator(self.video_model, self.device, **kw)
         t0 = time.time()
         self.temp_dir.mkdir(parents=True, exist_ok=True)
+        kw = dict(seconds=int(round(frames / self.fps))) if self.video_model == "gemini_omni" else {}
         path = self._gen.generate(image=Image.fromarray(image), prompt=prompt, negative_prompt=negative, temp_path=self.temp_dir,
-                                  seed=seed, width=image.shape[1], height=image.shape[0], num_frames=self.frames,
-                                  frame_rate=self.fps, num_inference_steps=self.steps)
+                                  seed=seed, width=image.shape[1], height=image.shape[0], num_frames=frames,
+                                  frame_rate=self.fps, num_inference_steps=self.steps, **kw)
         out.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, out)
         dt = time.time() - t0

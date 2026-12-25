@@ -94,6 +94,8 @@ def run_probe(probe: library.Probe, block: dict, ctx: dict, clips, out_dir: Path
     last = result["attempts"][-1]
     result.update({k: last[k] for k in ("id", "prompt", "clip", "sheet", "reading", "updates", "review")})
     result["accepted"] = last["review"]["reply"]["decision"] == "accept"
+    # a reading from the soundtrack alone is not held back by what the picture showed (agent.audio_allowed)
+    result["audio_only"] = not result["accepted"] and any(u.get("source") == "audio" and agent_mod.allowed(u, last["review"]["reply"]) for u in last["updates"] or [])
     result["applied"] = []
     return result
 
@@ -144,9 +146,11 @@ def apply(block: dict, result: dict) -> list[dict]:
             continue
         if u.get("bound") == "max" and isinstance(cur_v, (int, float)) and cur_v <= value:
             continue
-        if cur is not None and cur_src.split(":")[0] not in ("prior", "scaling") and u["conf"] < cur_conf:
+        conf = agent_mod.conf_for(u, reply)
+        if cur is not None and cur_src.split(":")[0] not in ("prior", "scaling") and conf < cur_conf:
             continue
-        _set(block, path, blocks_mod.V(value, f"probe:{result['id']}", u["conf"], u.get("unit", ""), f"[{u['kind']}] {u.get('note', '')}"))
+        note = f"[{u['kind']}] {u.get('note', '')}" + (" (heard; the picture was not accepted)" if conf < float(u.get("conf", 0.0)) else "")
+        _set(block, path, blocks_mod.V(value, f"probe:{result['id']}", conf, u.get("unit", ""), note))
         applied.append(dict(path=".".join(path), was=cur_v, now=blocks_mod._round(value), kind=u["kind"]))
     if applied:
         block.setdefault("probes", []).append(result["id"])
@@ -316,7 +320,7 @@ def probe_run(run_dir: Path, out_dir: Path, cache_dir: Path, clips, only=None, p
                     continue
                 spent += sum(float((t.get("review") or {}).get("usd") or 0.0) for t in r["attempts"] if not (t.get("review") or {}).get("cached"))
                 mine.append(r)
-                if r["accepted"] and not multi:
+                if (r["accepted"] or r.get("audio_only")) and not multi:
                     for key, o in objs.items():                    # every variant of the model takes the reading
                         if o["base"] == b["base"]:
                             apply(o, json.loads(json.dumps(r))) if key != b["key"] else apply(o, r)

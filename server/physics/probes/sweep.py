@@ -143,6 +143,30 @@ def anchor_render(render: dict, video: Path, fps: float) -> tuple[Optional[dict]
     return out, f"the last frame of a calm clip ({Path(video).name}: settled from {rd['settle']['start_s']:.1f} s, lean {rd['lean_deg']:+.1f} deg, height x{hr:.2f} the render)"
 
 
+def anchor_from_calm(block: dict, ctx: dict, clips, out_dir: Path, seeds=(0,), ladder=LADDER, fps: float = 24.0,
+                     log: Callable[[str], None] = print) -> tuple[dict, dict]:
+    """(ctx with the anchored first frame where the calm clip gives one, a record of it). The calm clip is the ladder's
+    lowest rung from the plain render on the first seed, at the clip maker's own length, so the sweep and the ramp
+    share it (and a cached one is found)."""
+    from physics.probes import library
+    r0 = sweep_render(ctx)
+    plan = plan_step(block, ctx, min(ladder))
+    try:
+        calm = clips.make(plan["shot"]["image"], plan["prompt"] + plan["tail"], seed=int(seeds[0]), negative=library.NEGATIVE)
+        shutil.copyfile(calm, Path(out_dir) / "anchor_calm.mp4")
+        ra, why = anchor_render(r0, Path(out_dir) / "anchor_calm.mp4", fps)
+    except FileNotFoundError as exc:
+        ra, why = None, str(exc)
+    anchored = dict(used=ra is not None, why=why, calm_prompt=plan["prompt"])
+    log(f"  {block['key']} sweep anchor: " + (why if ra is not None else f"not used, the render stays the first frame ({why})"))
+    if ra is not None:
+        save_render(ra, Path(out_dir) / "anchor.npz")
+        from PIL import Image
+        Image.fromarray(ra["image"]).save(Path(out_dir) / "anchor.png")
+        ctx = dict(ctx, sweep_render=ra)
+    return ctx, anchored
+
+
 # ── one clip ────────────────────────────────────────────────────────────────
 
 def _decay_z(dec: Optional[dict]) -> Optional[float]:
@@ -495,9 +519,6 @@ def review(block: dict, sheet, prompts: dict, readings: dict, cache_dir: Optiona
            model_id: str = "anthropic:claude-sonnet-5-5") -> dict:
     """One agent look at one seed's whole ladder. {"reply" (agent.py's form: decision, same_object,
     answers_question, trust), "usd", "cached", "by"}."""
-    import io
-    from pipeline.scene_plan.client import PlanModel
-    from physics.probes import agent as agent_mod
     user = (f"Each row is one clip, 6 frames through it, time-stamped; rows run from the weakest wind (top) to the strongest (bottom). "
             f"The left column names the wind asked for and what was measured (lean: the crown's steady angle about the trunk's foot, "
             f"less the drawn plant's own, + = to the right, downwind; sway: its motion about that; debris: torn-off leaves as a share of the plant; "
@@ -508,16 +529,26 @@ def review(block: dict, sheet, prompts: dict, readings: dict, cache_dir: Optiona
             "plant at the same size is expected and is not by itself a reason to reject a row. Say whether the rows show the response "
             "growing with the wind, and which rows should not be read. The rows you list in bad_rows are dropped before the fit: decide "
             "accept or reject on the rows that remain.")
+    return ask(block, sheet, SYSTEM, user, TOOL, SCHEMA, cache_dir, spend_log=spend_log, model_id=model_id, prefix="sweep_review",
+               what="wind_sweep review", purpose="Record whether this wind ladder shows the plant answering the wind.")
+
+
+def ask(block: dict, sheet, system: str, user: str, tool: str, schema: dict, cache_dir: Optional[Path], spend_log: Optional[Path] = None,
+        model_id: str = "anthropic:claude-sonnet-5-5", prefix: str = "sweep_review", what: str = "wind_sweep review", purpose: str = "") -> dict:
+    """One cached agent look at a sheet: {"reply" (agent.py's form), "model", "usd", "cached", "by"}. Kept by everything that
+    went into it (the sheet's bytes included); a reply cut off before its decision is asked once more, and not kept."""
+    import io
+    from pipeline.scene_plan.client import PlanModel
+    from physics.probes import agent as agent_mod
     buf = io.BytesIO(); sheet.save(buf, format="JPEG", quality=80)
-    key = hashlib.sha256(json.dumps([model_id, SYSTEM, user, SCHEMA, hashlib.sha256(buf.getvalue()).hexdigest()], sort_keys=True).encode()).hexdigest()[:20]
-    cache = Path(cache_dir) / f"sweep_review_{key}.json" if cache_dir else None
+    key = hashlib.sha256(json.dumps([model_id, system, user, schema, hashlib.sha256(buf.getvalue()).hexdigest()], sort_keys=True).encode()).hexdigest()[:20]
+    cache = Path(cache_dir) / f"{prefix}_{key}.json" if cache_dir else None
     if cache is not None and cache.is_file():
         rec = json.loads(cache.read_text()); rec["cached"] = True
         return rec
     usd = 0.0
-    for _ in range(2):                              # a reply cut off before its decision is asked once more
-        reply = PlanModel(model_id).read_photo(sheet, SYSTEM, user, TOOL, SCHEMA, max_tokens=2400,
-                                               purpose="Record whether this wind ladder shows the plant answering the wind.")
+    for _ in range(2):
+        reply = PlanModel(model_id).read_photo(sheet, system, user, tool, schema, max_tokens=2400, purpose=purpose)
         usd += float(reply.usd or 0.0)
         if (reply.data or {}).get("decision") in ("accept", "reject"):
             break
@@ -530,8 +561,8 @@ def review(block: dict, sheet, prompts: dict, readings: dict, cache_dir: Optiona
     if spend_log is not None:
         Path(spend_log).parent.mkdir(parents=True, exist_ok=True)
         with open(spend_log, "a") as fh:
-            fh.write(json.dumps(dict(t=time.strftime("%Y-%m-%dT%H:%M:%S"), what="wind_sweep review", key=block["key"], usd=rec["usd"], model=rec["model"])) + "\n")
-    if cache is not None and valid:                 # a cut-off reply is not kept: the next run asks again
+            fh.write(json.dumps(dict(t=time.strftime("%Y-%m-%dT%H:%M:%S"), what=what, key=block["key"], usd=rec["usd"], model=rec["model"])) + "\n")
+    if cache is not None and valid:
         cache.parent.mkdir(parents=True, exist_ok=True)
         cache.write_text(json.dumps(rec, indent=1))
     return rec
@@ -557,23 +588,7 @@ def run(block: dict, ctx: dict, clips, out_dir: Path, seeds=(0, 1), ladder=LADDE
     r0 = sweep_render(ctx)
     save_render(r0, out_dir / "render.npz")                    # the rungs can be read again without a renderer
     fps = float(ctx["fps"])
-    anchored = None
-    if anchor and clips is not None:
-        # one calm clip from the render (the ladder's lowest rung, the first seed), and the ladder from its last frame
-        plan = plan_step(block, ctx, min(ladder))
-        try:
-            calm = clips.make(plan["shot"]["image"], plan["prompt"] + plan["tail"], seed=int(seeds[0]), negative=library.NEGATIVE)
-            shutil.copyfile(calm, out_dir / "anchor_calm.mp4")
-            ra, why = anchor_render(r0, out_dir / "anchor_calm.mp4", fps)
-        except FileNotFoundError as exc:
-            ra, why = None, str(exc)
-        anchored = dict(used=ra is not None, why=why, calm_prompt=plan["prompt"])
-        log(f"  {block['key']} sweep anchor: " + (why if ra is not None else f"not used, the render stays the first frame ({why})"))
-        if ra is not None:
-            save_render(ra, out_dir / "anchor.npz")
-            from PIL import Image
-            Image.fromarray(ra["image"]).save(out_dir / "anchor.png")
-            ctx = dict(ctx, sweep_render=ra)
+    ctx, anchored = (anchor_from_calm(block, ctx, clips, out_dir, seeds, ladder, fps, log) if anchor and clips is not None else (ctx, None))
     per_seed, records, usd = [], [], 0.0
     for seed in seeds:
         rungs, rows, prompts, readings = [], [], {}, {}

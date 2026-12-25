@@ -33,7 +33,8 @@ from pathlib import Path
 MODEL = "gemini-omni-1.2-flash"
 URL = "https://generativelanguage.googleapis.com/v1beta"
 FPS = 24.0
-SECONDS = 5                    # clip length asked for (the API takes 3 to 15 s)
+SECONDS = 5                    # clip length asked for by default (the API takes 3 to 15 s; generate(seconds=) for one clip)
+SECONDS_RANGE = (3, 15)
 RESOLUTION = "720p"
 USD_PER_S = {"360p": 0.0233, "720p": 0.0695, "1080p": 0.104, "4k": 0.209}   # 5,792 tokens/s at 720p, $12 per 1M (2026-12)
 POLL_S, TIMEOUT_S = 10.0, 1200.0
@@ -111,8 +112,8 @@ class GeminiOmniGenerator:
     def model_names(cls) -> list[str]:
         return []                                  # nothing to download
 
-    def price(self) -> float:
-        return USD_PER_S[self.resolution] * self.seconds
+    def price(self, seconds=None) -> float:
+        return USD_PER_S[self.resolution] * int(seconds or self.seconds)
 
     def _post(self, key: str, body: dict) -> dict:
         import requests
@@ -159,13 +160,17 @@ class GeminiOmniGenerator:
         return r.content
 
     def generate(self, image, prompt: str, negative_prompt: str, temp_path: Path, seed: int = 0, width: int = 768, height: int = 512,
-                 num_frames: int = 0, frame_rate: float = FPS, num_inference_steps: int = 0, on_progress=None) -> str:
-        """num_frames and num_inference_steps are ignored (the clip is `seconds` long at FPS); width and height are the output size."""
+                 num_frames: int = 0, frame_rate: float = FPS, num_inference_steps: int = 0, on_progress=None, seconds=None) -> str:
+        """num_frames and num_inference_steps are ignored (the clip is `seconds` long at FPS: this call's, or the generator's
+        own); width and height are the output size. A clip of the generator's own length keeps the key it always had."""
+        secs = int(seconds or self.seconds)
+        if not SECONDS_RANGE[0] <= secs <= SECONDS_RANGE[1]:
+            raise ValueError(f"{self.model}: {secs} s is outside the API's {SECONDS_RANGE[0]}-{SECONDS_RANGE[1]} s")
         padded, box = pad_to(image)
         buf = io.BytesIO(); padded.save(buf, format="JPEG", quality=95)
         img = buf.getvalue()
         text = prompt + (f" Avoid: {negative_prompt}." if negative_prompt else "")
-        req = dict(model=self.model, prompt=text, seed=int(seed), seconds=self.seconds, resolution=self.resolution,
+        req = dict(model=self.model, prompt=text, seed=int(seed), seconds=secs, resolution=self.resolution,
                    image_sha=hashlib.sha256(img).hexdigest(), box=box, size=[int(width), int(height)])
         h = hashlib.sha256(json.dumps(req, sort_keys=True).encode()).hexdigest()[:20]
         where = self.store / h
@@ -184,29 +189,29 @@ class GeminiOmniGenerator:
                 raise RuntimeError("gemini_omni: no spend cap set (cap_usd or IF_VIDEO_USD); refusing to pay for a clip")
             from pipeline.object_modelling.budget import Budget
             bud = Budget(self.ledger, self.cap)
-            rid = bud.reserve(f"clip {h}", self.price())
+            rid = bud.reserve(f"clip {h}", self.price(secs))
             rec.write_text(json.dumps(dict(req, pending=True, sent=time.strftime("%Y-%m-%d %H:%M:%S")), indent=1))
             body = dict(model=self.model,
                         input=[dict(type="image", data=base64.b64encode(img).decode(), mime_type="image/jpeg"), dict(type="text", text=text)],
-                        response_format=dict(type="video", aspect_ratio="16:9", resolution=self.resolution, duration=f"{self.seconds}s"))
+                        response_format=dict(type="video", aspect_ratio="16:9", resolution=self.resolution, duration=f"{secs}s"))
             t0 = time.time()
             # if anything below fails, money may have been spent: the reservation stands in the ledger and the record stays pending
             doc = self._post(key, body)
             (where / "reply.json").write_text(json.dumps(strip_bytes(doc), indent=1))
             doc = self._wait(key, doc, where)
             raw.write_bytes(self._bytes(key, find_video(doc)))
-            self._settle(bud, rid, h)
+            self._settle(bud, rid, h, secs)
             rec.write_text(json.dumps(dict(req, pending=False, sent=json.loads(rec.read_text())["sent"],
-                                           seconds=round(time.time() - t0, 1), usd=round(self.price(), 4)), indent=1))
+                                           took_s=round(time.time() - t0, 1), usd=round(self.price(secs), 4)), indent=1))
         Path(temp_path).mkdir(parents=True, exist_ok=True)
         out = Path(temp_path) / f"omni_{h}.mp4"
         self._fit(raw, out, padded.size, box, (int(width), int(height)), frame_rate or FPS)
-        self.last = dict(api_clip=h, store=str(where), usd=round(self.price(), 4), fps=frame_rate or FPS, size=[int(width), int(height)])
+        self.last = dict(api_clip=h, store=str(where), usd=round(self.price(secs), 4), clip_seconds=secs, fps=frame_rate or FPS, size=[int(width), int(height)])
         return str(out)
 
-    def _settle(self, bud, rid: str, h: str) -> None:
-        row = {"id": rid, "what": f"clip {h}", "usd": self.price(), "state": "spent", "model": self.model,
-               "seconds": self.seconds, "resolution": self.resolution, "time": time.strftime("%H:%M:%S")}
+    def _settle(self, bud, rid: str, h: str, secs=None) -> None:
+        row = {"id": rid, "what": f"clip {h}", "usd": self.price(secs), "state": "spent", "model": self.model,
+               "seconds": int(secs or self.seconds), "resolution": self.resolution, "time": time.strftime("%H:%M:%S")}
         bud._locked(lambda f: f.write(json.dumps(row) + "\n"))
 
     @staticmethod
