@@ -1,4 +1,4 @@
-"""Clips for probes: image-to-video with a named backend (`ltx2` | `wan22_5b` | `cogvideox_5b` | `cosmos2_5_2b`), one generator
+"""Clips for probes: image-to-video with a named backend (`ltx2` | `wan22_5b` | `cogvideox_5b` | `cosmos2_5_2b` | `gemini_omni`, paid), one generator
 kept open across clips, each clip cached by what was asked and by which model made it."""
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ NEGATIVE = ("camera movement, panning, zooming, handheld shake, new objects, sce
 
 class ClipMaker:
     def __init__(self, cache_dir: Path, temp_dir: Path, frames: int = 97, fps: float = 24.0, steps: int = 30, device=None,
-                 video_model: str = "ltx2", log: Callable[[str], None] = print):
+                 video_model: str = "ltx2", log: Callable[[str], None] = print, video_usd: float = 0.0):
         self.cache_dir, self.temp_dir = Path(cache_dir), Path(temp_dir)
         self.frames, self.fps, self.steps, self.device, self.log = frames, fps, steps, device, log
         self.video_model = video_model or "ltx2"
@@ -27,6 +27,10 @@ class ClipMaker:
         elif self.video_model == "cosmos2_5_2b":     # the model's own: 93 frames at 16 fps, 36 steps
             from pipeline.video_generation.cosmos_client import FPS, FRAMES, STEPS
             self.frames, self.fps, self.steps = FRAMES, FPS, max(int(steps), STEPS)
+        elif self.video_model == "gemini_omni":      # paid per second: SECONDS at FPS, no steps; every clip is also kept in cache/video_api
+            from pipeline.video_generation.gemini_omni_client import FPS, SECONDS
+            self.frames, self.fps, self.steps = int(SECONDS * FPS), FPS, 0
+        self.video_usd = float(video_usd)       # gemini_omni's spend cap for this run (0: it refuses to pay)
         self._gen = None
         self.seconds = 0.0
         self.made = 0
@@ -52,6 +56,8 @@ class ClipMaker:
             if self.video_model == "ltx2":
                 from pipeline.video_generation.video_generation import DEFAULT_QUANTIZATION
                 kw = dict(quantization=DEFAULT_QUANTIZATION, camera_lora_strength=1.0)
+            elif self.video_model == "gemini_omni":
+                kw = dict(cap_usd=self.video_usd)
             self._gen = make_generator(self.video_model, self.device, **kw)
         t0 = time.time()
         self.temp_dir.mkdir(parents=True, exist_ok=True)

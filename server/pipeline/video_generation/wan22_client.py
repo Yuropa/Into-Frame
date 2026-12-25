@@ -17,7 +17,7 @@ from typing import Optional
 REPO = "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
 # what diffusers loads; the repository's pictures and example image are left out
 FILES = "model_index.json,scheduler/*,text_encoder/*,tokenizer/*,transformer/*,vae/*"
-VIDEO_MODELS = ("ltx2", "wan22_5b", "cogvideox_5b", "cosmos2_5_2b")
+VIDEO_MODELS = ("ltx2", "wan22_5b", "cogvideox_5b", "cosmos2_5_2b", "gemini_omni")
 
 
 class Wan22VideoGenerator:
@@ -106,6 +106,9 @@ def make_generator(video_model: str, device, **ltx_kwargs):
     if video_model == "cosmos2_5_2b":
         from pipeline.video_generation.cosmos_client import CosmosGenerator
         return CosmosGenerator(device)
+    if video_model == "gemini_omni":         # paid, over the Gemini API: kw store / ledger / cap_usd
+        from pipeline.video_generation.gemini_omni_client import GeminiOmniGenerator
+        return GeminiOmniGenerator(device, **ltx_kwargs)
     if video_model in (None, "", "ltx2"):
         from pipeline.video_generation.ltx2_client import LTX2VideoGenerator
         return LTX2VideoGenerator(device, **ltx_kwargs)
@@ -113,6 +116,8 @@ def make_generator(video_model: str, device, **ltx_kwargs):
 
 
 def model_names_for(video_model: Optional[str]) -> list[str]:
+    if video_model == "gemini_omni":
+        return []
     if video_model == "wan22_5b":
         return Wan22VideoGenerator.model_names()
     if video_model == "cogvideox_5b":

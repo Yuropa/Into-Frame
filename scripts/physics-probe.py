@@ -38,7 +38,7 @@ def _device(name):
 def clip_maker(a):
     from physics.probes.clips import ClipMaker
     return ClipMaker(ROOT / "cache" / "physics_probes", ROOT / "cache" / "physics_probes" / "tmp", frames=a.frames, steps=a.steps,
-                     video_model=a.video_model, device=_device(getattr(a, "device", None)))
+                     video_model=a.video_model, device=_device(getattr(a, "device", None)), video_usd=getattr(a, "video_usd", 0.0))
 
 
 def main():
@@ -66,7 +66,8 @@ def main():
     dl = sub.add_parser("download", help="fetch a video backend's weights with the pipeline's own mechanism"); dl.add_argument("--video-model", default="wan22_5b")
     for p in (c, r, sw):
         p.add_argument("--frames", type=int, default=97); p.add_argument("--steps", type=int, default=30)
-        p.add_argument("--video-model", default="ltx2", choices=["ltx2", "wan22_5b", "cogvideox_5b", "cosmos2_5_2b"])
+        p.add_argument("--video-model", default="ltx2", choices=["ltx2", "wan22_5b", "cogvideox_5b", "cosmos2_5_2b", "gemini_omni"])
+        p.add_argument("--video-usd", type=float, default=0.0, help="gemini_omni (paid): the most its clips may cost in total (cache/video_api/gemini_omni/spend.jsonl)")
         p.add_argument("--device", default=None, help="e.g. cuda:1 (physical index; default: the card with the most free memory)")
     a = ap.parse_args()
     if a.cmd == "download":
