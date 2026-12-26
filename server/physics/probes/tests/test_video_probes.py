@@ -166,8 +166,10 @@ def test_the_ring_names_the_material():
         return out + 1e-4 * rng.standard_normal(len(out))
     metal = library.classify_ring(library.measure_blows(blows(1.2, 1800)))
     assert metal["cls"] == "metal", metal
-    wood = library.classify_ring(library.measure_blows(blows(0.12, 600, tonal=False)))
-    assert wood["cls"] in ("wood", "stone"), wood
+    wood = library.classify_ring(library.measure_blows(blows(0.12, 600, tonal=True)))
+    assert wood["cls"] == "wood", wood
+    dull = library.classify_ring([dict(ring_s=0.22, centroid_hz=820, tonal=0.0, over_floor_db=60.0)] * 4)   # a sandstone boulder on Gemini
+    assert dull["cls"] is None and "cannot tell" in dull["why"], dull
     assert library.classify_ring([])["cls"] is None
     b = blocks.from_prior("bench", _rec("bench", "dynamic", (1.8, 0.8, 0.5), 60.0))
     b["material"] = blocks.V("timber", "llm", 0.6)

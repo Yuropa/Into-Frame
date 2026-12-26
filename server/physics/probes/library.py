@@ -1130,6 +1130,9 @@ def _sound_plan(block, ctx):
     return dict(shot=s, prompt=prompt, meta={})
 
 
+DULL_TONAL = 0.05                  # under this tonal share a short mid knock names no material
+
+
 def classify_ring(info: list[dict]) -> dict:
     """The acoustic class from per-blow measurements ({"ring_s", "centroid_hz", "tonal", "over_floor_db"})."""
     if not info:
@@ -1143,15 +1146,18 @@ def classify_ring(info: list[dict]) -> dict:
         cls = "glass" if cen >= 4500 and ring < 0.8 else "metal"
     elif ring < 0.12 and cen >= 1500:
         cls = "stone"
+    elif ring < 0.25 and 250 <= cen < 2500 and ton >= DULL_TONAL:
+        cls = "wood"                       # a hollow knock: short, mid, with some tone to it
     elif ring < 0.25 and 250 <= cen < 2500:
-        cls = "wood"
+        cls = None                         # a toneless knock: wood, stone on soft ground and earth all sound like this
+        out["why"] = "a dull knock without a tone: wood or stone, the ear cannot tell which"
     elif ring < 0.25 and cen < 250:
         cls = "earth"
     else:
         cls = None
     out["cls"] = cls
     if cls is None:
-        out["why"] = "the ring fits no class clearly"
+        out.setdefault("why", "the ring fits no class clearly")
     return out
 
 
