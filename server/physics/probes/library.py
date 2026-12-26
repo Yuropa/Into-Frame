@@ -68,6 +68,10 @@ class Probe:
     # ladder): runner(block, ctx, clips, out_dir, seeds=..., cache_dir=..., use_api=..., max_usd=..., spent=..., log=...) -> a result
     runner: Optional[Callable] = None
     plants_only: bool = False
+    # a review's retry may reword the prompt; a probe that measures what the model chooses to show (where a block
+    # lets go, how high it bounces, how deep it floats) keeps its own neutral words and only changes the seed,
+    # since a rewording tends to name the outcome ("it stays still until the slope is steep")
+    retry_rewords: bool = True
 
     def applies(self, block: dict) -> bool:
         return block.get("kind") in self.kinds and ("mass_kg" in block or not self.needs_mass)
@@ -1244,14 +1248,14 @@ def _sound_sheet(reading, video, size):
 PROBES: dict[str, Probe] = {p.name: p for p in [
     Probe("sway_steady", "How does it lean and where does it bend in a steady breeze?", ("skeleton",), _sway_plan(False), _sway_read, _sway_updates),
     Probe("gust_response", "How far does a gust push it, and how does it come back?", ("skeleton",), _sway_plan(True), _sway_read, _gust_updates),
-    Probe("drop_bounce", "Dropped on hard ground, how much does it bounce?", ("rigid",), _drop_plan, _drop_read, _drop_updates),
+    Probe("drop_bounce", "Dropped on hard ground, how much does it bounce?", ("rigid",), _drop_plan, _drop_read, _drop_updates, retry_rewords=False),
     Probe("slide_slope", "Does it slide on a slope a little steeper than its friction allows, and how readily?", ("rigid",), _slide_plan, _slide_read, _slide_updates),
     Probe("slide_tilt", "On a plank that tilts steadily steeper, at what slope does a block of its material let go?", ("rigid", "static"),
-          _tilt_plan, _tilt_read, _tilt_updates, combine=_tilt_combine, sheet_extra=_tilt_sheet, seeds=2),
+          _tilt_plan, _tilt_read, _tilt_updates, combine=_tilt_combine, sheet_extra=_tilt_sheet, seeds=2, retry_rewords=False),
     Probe("fall_drag", "In a long fall, does the air slow it to a steady speed?", ("rigid",), _fall_plan, _fall_read, _fall_updates),
     Probe("float_bob", "After a wave passes, how does it bob and settle?", ("floating",), _bob_plan, _bob_read, _bob_updates),
     Probe("float_depth", "Set down on calm water, how deep does it float?", ("floating",), _float_plan, _float_read, _float_updates,
-          combine=_float_combine, seeds=2),
+          combine=_float_combine, seeds=2, retry_rewords=False),
     Probe("collide_reference", "Hit by a heavy ball of known mass, how much does it move?", ("rigid",), _collide_plan, _collide_read, _collide_updates),
     Probe("impact_sound", "Struck with a hammer, what does it sound like it is made of?", ("rigid", "floating", "static"), _sound_plan, _sound_read, _sound_updates,
           sheet_extra=_sound_sheet, needs_mass=False),

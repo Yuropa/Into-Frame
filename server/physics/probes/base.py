@@ -88,9 +88,10 @@ def run_probe(probe: library.Probe, block: dict, ctx: dict, clips, out_dir: Path
             d["decision"] = "reject"
             d["note"] = f"(reply had no valid decision) {d.get('note') or ''}"
         log(f"  {block['key']} {probe.name} #{attempt}: reading ok={reading.get('ok')} ({reading.get('why') or ''}) -> {d['decision']} by {rv['by']}: {str(d.get('note'))[:140]}")
-        if d["decision"] == "retry" and attempt < max_retries and str(d.get("retry_prompt") or "").strip():
-            prompt = str(d["retry_prompt"]).strip()
-            continue
+        if d["decision"] == "retry" and attempt < max_retries and (str(d.get("retry_prompt") or "").strip() or not probe.retry_rewords):
+            if probe.retry_rewords:
+                prompt = str(d["retry_prompt"]).strip()
+            continue                                   # else the same words on the next seed
         break
     last = result["attempts"][-1]
     result.update({k: last[k] for k in ("id", "prompt", "clip", "sheet", "reading", "updates", "review")})

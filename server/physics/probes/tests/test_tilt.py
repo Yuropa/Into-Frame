@@ -104,6 +104,31 @@ def test_combine():
     assert "slide_tilt" in library.DEFAULT_BY_KIND["rigid"] and library.PROBES["slide_tilt"].applies(_block())
 
 
+def test_retry_keeps_the_probes_own_words():
+    """A review's retry on a measuring probe runs the same prompt on the next seed, never the review's rewording."""
+    from physics.probes import base
+    p = library.PROBES["slide_tilt"]
+    assert p.retry_rewords is False and library.PROBES["drop_bounce"].retry_rewords is False and library.PROBES["impact_sound"].retry_rewords
+
+    class Fake:
+        fps = FPS
+        def __init__(self, d): self.d = Path(d); self.calls = []
+        def make(self, image, prompt, seed=0, negative="", seconds=None):
+            self.calls.append((prompt, seed)); out = self.d / f"c{seed}.mp4"
+            _clip(out, slip_deg=30.0); return out
+    import physics.probes.agent as ag
+    keep = ag.by_rule
+    ag.by_rule = lambda rec: dict(by="rule", reply=dict(decision="retry", retry_prompt="It stays completely still until the slope is steep.", note="x",
+                                                        trust=dict(ratio=True, angle=True, timing=False)))
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            f = Fake(d)
+            base.run_probe(p, _block(), _ctx(), f, Path(d) / "out", seed=0, use_api=False, log=lambda *_: None)
+    finally:
+        ag.by_rule = keep
+    assert len(f.calls) == 2 and f.calls[0][0] == f.calls[1][0] and [s for _, s in f.calls] == [0, 1], f.calls
+
+
 if __name__ == "__main__":
     for name, f in list(globals().items()):
         if name.startswith("test_"):
