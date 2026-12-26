@@ -55,7 +55,8 @@ def run_probe(probe: library.Probe, block: dict, ctx: dict, clips, out_dir: Path
         return result
     for attempt in range(max_retries + 1):
         pid = probe_id(block["key"], probe.name, prompt, seed + attempt)
-        video = clips.make(plan["shot"]["image"], prompt + library.TAIL, seed=seed + attempt, negative=library.NEGATIVE)
+        video = clips.make(plan["shot"]["image"], prompt + library.TAIL, seed=seed + attempt, negative=library.NEGATIVE,
+                           **({"seconds": plan["seconds"]} if plan.get("seconds") else {}))
         local = out_dir / f"{probe.name}_{attempt}.mp4"
         shutil.copyfile(video, local)
         try:

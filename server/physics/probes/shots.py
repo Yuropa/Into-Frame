@@ -102,6 +102,37 @@ def add_ramp(shot: dict, angle_deg: float, length_m: float = 3.0, x_share: float
     return shot
 
 
+PLANK = (28, 96, 214)          # blue: the side of a plank that tilts (its top is the surface named in the prompt)
+
+
+def add_plank(shot: dict, angle_deg: float, length_m: float = 3.0, foot_x_share: float = 0.86, thick_m: float = 0.10) -> dict:
+    """A plank whose right end (the foot) rests on the ground at `foot_x_share`, rising to the left at
+    `angle_deg`: a thin grey top face over a blue side, so the plank's line can be followed by colour
+    while it tilts. The marker keeps the foot, the top end and the angle; a block put on it with
+    add_block(on_ramp=True) sits on the top face."""
+    import cv2
+    W, H = shot["size"]; ppm = shot["px_per_m"]; gr = shot["ground_row"]
+    a = math.radians(angle_deg)
+    fx, fy = W * foot_x_share, float(gr)
+    tx, ty = fx - length_m * math.cos(a) * ppm, fy - length_m * math.sin(a) * ppm
+    nx, ny = math.sin(a), -math.cos(a)                     # out of the top face (the plank runs down to the right)
+    t = thick_m * ppm
+    side = np.array([[tx, ty], [fx, fy], [fx - nx * t, fy - ny * t], [tx - nx * t, ty - ny * t]], np.float64)
+    top = np.array([[tx, ty], [fx, fy], [fx + nx * 0.25 * t, fy + ny * 0.25 * t], [tx + nx * 0.25 * t, ty + ny * 0.25 * t]], np.float64)
+    # the side hangs below the top face: shift the whole plank up so its lowest corner is on the ground
+    lift = max(side[:, 1].max() - gr, 0.0)
+    side[:, 1] -= lift; top[:, 1] -= lift; fy -= lift; ty -= lift
+    im = shot["image"]
+    cv2.fillPoly(im, [side.astype(np.int32)], PLANK, cv2.LINE_AA)
+    cv2.fillPoly(im, [top.astype(np.int32)], (128, 124, 118), cv2.LINE_AA)
+    # the block sits on the top face measured from the top end, as on a ramp
+    shot["markers"]["ramp"] = dict(top_px=(float(tx + nx * 0.25 * t), float(ty + ny * 0.25 * t)), foot_px=(float(fx), float(fy)), angle_deg=float(angle_deg),
+                                   length_m=float(length_m))
+    shot["markers"]["plank"] = dict(foot_px=(float(fx), float(fy)), top_px=(float(tx), float(ty)), angle_deg=float(angle_deg), length_m=float(length_m),
+                                    colour=list(PLANK), thick_m=float(thick_m))
+    return shot
+
+
 def add_block(shot: dict, on_ramp: bool = True, side_m: float = 0.3, along_m: float = 0.25, colour=BALL, name: str = "block") -> dict:
     """A block resting on the ramp, `along_m` down from its top (or on the ground)."""
     import cv2

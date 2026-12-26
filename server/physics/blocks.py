@@ -320,7 +320,7 @@ AGENT_SCHEMA = {
             "snapped_mass_share": {"type": "number", "description": "The share of the plant's above-ground mass that comes away when it snaps there (a conifer's top is a small share, a flower head may be half)."}},
             "required": ["species", "manner", "wind_ms", "spread", "snap_share", "snap_at", "snapped_mass_share"]},
         "questions": {"type": "array", "maxItems": 2, "items": {"type": "object", "properties": {
-            "probe": {"type": "string", "enum": ["sway_steady", "gust_response", "drop_bounce", "slide_slope", "fall_drag", "float_bob", "swing", "gale_failure"]},
+            "probe": {"type": "string", "enum": ["sway_steady", "gust_response", "drop_bounce", "slide_slope", "slide_tilt", "fall_drag", "float_bob", "swing", "gale_failure"]},
             "ask": {"type": "string", "description": "The question in one sentence: what about this object's motion you want to see."},
             "why": {"type": "string", "description": "Which value above you are least sure of and how the answer would change it."}},
             "required": ["probe", "ask", "why"]}},
@@ -352,7 +352,7 @@ def _agent_user(rows: list[dict]) -> str:
             "the physics (ground, water surface and painted backdrops are left out):\n\n" + "\n".join(lines) +
             "\n\nReturn one entry per key, with the same key. Probes you can ask for: sway_steady (a held thing in a constant breeze: "
             "how far it leans, where it bends), gust_response (one gust then calm: how many swings to settle), drop_bounce (dropped "
-            "on hard ground: how much it bounces), slide_slope (on a ramp: whether and how readily it slides), fall_drag (a long "
+            "on hard ground: how much it bounces), slide_slope (on a ramp: whether and how readily it slides), slide_tilt (on a plank tilting steadily steeper: the slope at which it lets go), fall_drag (a long "
             "fall: whether the air slows it), float_bob (on water after a wave: how it bobs and settles), swing (a hanging thing "
             "pulled aside and let go: its period against its length, how it dies away), gale_failure (a plant in a rising gale: "
             "whether it snaps, goes over or only bends, and where it breaks; never at what wind).")

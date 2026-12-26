@@ -197,7 +197,7 @@ def test_every_kind_gets_its_probes_and_plants_their_gale():
     bench = blocks.from_prior("bench", _rec("bench", "dynamic", (1.8, 0.8, 0.5), 60.0))
     assert [n for n, _ in base.wanted(tree)] == ["wind_sweep", "gust_response", "gale_failure"]
     assert [n for n, _ in base.wanted(boat)] == ["float_depth", "float_bob", "impact_sound"]
-    assert [n for n, _ in base.wanted(bench)] == ["drop_bounce", "collide_reference", "impact_sound"]
+    assert [n for n, _ in base.wanted(bench)] == ["drop_bounce", "slide_tilt", "collide_reference", "impact_sound"]
     lamp = blocks.from_prior("lamp", _rec("streetlight", "rooted", (0.4, 4.0, 0.4), 200.0))
     assert "gale_failure" not in [n for n, _ in base.wanted(lamp)]                    # not a plant
     bench["questions"] = [dict(probe="slide_slope", ask="does it slide?")]

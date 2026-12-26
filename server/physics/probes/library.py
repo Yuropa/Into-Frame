@@ -310,6 +310,203 @@ def _slide_updates(block, reading, ctx):
     return ups
 
 
+# ── on a plank that tilts ────────────────────────────────────────────────────
+#
+# One clip in place of a ladder of ramps: a plank pivots about its foot from almost flat to steep
+# while a block of the object's material rests on it. The angle at which the block lets go is
+# read from the plank's own line in the same frame, so no clock enters: tan of that angle is the
+# static friction (mu_s = tan theta at the slip). A block that never lets go bounds it from below.
+
+TILT_START_DEG = 6.0
+TILT_SECONDS = 10
+
+
+def _tilt_plan(block, ctx):
+    s = shots.studio((1024, 576), span_m=2.6, ground_share=0.10)
+    shots.add_plank(s, TILT_START_DEG, length_m=3.0, foot_x_share=0.86)
+    r = ctx["render"]
+    h = float(r["height_units"]) * float(ctx["ref_scale"])
+    side = float(np.clip(h, 0.2, 0.32))
+    shots.add_block(s, on_ramp=True, side_m=side, along_m=0.35)
+    nm = name_of(block); mat = str((block.get("material") or {}).get("v") or "") or f"the same material as a {nm}"
+    prompt = (f"Side view. A long plank with a rough grey concrete top and blue painted sides lies almost flat, its right end resting on the floor. "
+              f"An orange block made of {mat} sits on the concrete near the plank's raised left end. Over ten seconds a thin cable slowly and "
+              f"steadily lifts the left end, so the plank pivots about its right end and gets steeper and steeper, from almost flat to very steep. "
+              f"The block stays where it is while the slope is gentle; once the slope is too steep for {mat} on concrete it starts to slide down "
+              f"the plank, exactly as a real block of {mat} would.")
+    return dict(shot=s, prompt=prompt, seconds=TILT_SECONDS,
+                meta=dict(start_deg=TILT_START_DEG, side_m=side, stand_in="a block of the object's material (a model of the object would roll or topple)"))
+
+
+def _plank_line(frame, colour, area0: float):
+    """The plank's slope (degrees, rising to the left), its foot (the lower right end) and its unit axis
+    down the slope, from the largest patch of its side colour; None when it is not there."""
+    import cv2
+    m = measure.colour_mask(frame, colour, 0.12).astype(np.uint8)
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
+    if n <= 1:
+        return None
+    i = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    if stats[i, cv2.CC_STAT_AREA] < 0.3 * area0:
+        return None
+    ys, xs = np.nonzero(lab == i)
+    p = np.c_[xs, ys].astype(np.float64); c = p.mean(axis=0)
+    w, v = np.linalg.eigh(np.cov((p - c).T))
+    u = v[:, 1]
+    if u[0] < 0:
+        u = -u                                        # down the slope: to the right (and down, image y grows downward)
+    proj = (p - c) @ u
+    foot = c + u * proj.max()
+    return dict(angle=float(math.degrees(math.atan2(u[1], u[0]))), foot=foot, u=u, area=float(len(xs)),
+                long=float(np.ptp(proj)), wide=float(2.0 * math.sqrt(max(w[0], 0.0)) * 2.0))
+
+
+def _tilt_read(block, plan, video, ctx):
+    s = plan["shot"]; pk = s["markers"]["plank"]; mk = s["markers"]["block"]
+    frames = measure.decode(Path(video), s["size"])
+    T = len(frames); fps = float(ctx["fps"]); ppm = s["px_per_m"]
+    side_px = mk["side_m"] * ppm
+    area0 = float(measure.colour_mask(s["image"], pk["colour"], 0.12).sum())
+    lines = [_plank_line(f, pk["colour"], area0) for f in frames]
+    seen_p = float(np.mean([ln is not None for ln in lines]))
+    tr = measure.follow_colour(frames, mk["colour"], mk["centre_px"], 0.5 * side_px)
+    out = dict(ok=False, why=None, plank_seen=round(seen_p, 3), block_seen=round(tr["seen"], 3), frames=T)
+    if seen_p < 0.85:
+        out["why"] = f"the plank is lost in {1 - seen_p:.0%} of the frames"; return out
+    ang = np.array([ln["angle"] if ln else np.nan for ln in lines])
+    ang = measure.fill(ang)
+    from scipy.ndimage import median_filter
+    ang_s = median_filter(ang, size=5, mode="nearest")
+    x, y = tr["x"], tr["y"]
+    along = np.full(T, np.nan); off = np.full(T, np.nan)
+    for t, ln in enumerate(lines):
+        if ln is None or not np.isfinite(x[t]):
+            continue
+        d = ln["foot"] - np.array([x[t], y[t]])
+        along[t] = float(d @ ln["u"])                                  # how far up the plank from its foot
+        off[t] = float(abs(d[0] * ln["u"][1] - d[1] * ln["u"][0]))     # how far off the plank's line
+    k0 = min(max(int(0.15 * fps), 2), T - 1); k1 = min(k0 + max(int(0.4 * fps), 4), T)
+    a_start = float(np.nanmedian(ang_s[k0:k1])); a_max = float(np.nanmax(ang_s))
+    s0 = float(np.nanmedian(along[k0:k1])) if np.isfinite(along[k0:k1]).any() else np.nan
+    out.update(angle_start=round(a_start, 1), angle_max=round(a_max, 1), along_start_m=round(s0 / ppm, 3) if np.isfinite(s0) else None,
+               track=dict(angle=[round(float(v), 2) for v in ang_s], along_m=[round(float(v) / ppm, 3) if np.isfinite(v) else None for v in along],
+                          off_m=[round(float(v) / ppm, 3) if np.isfinite(v) else None for v in off]))
+    if not np.isfinite(s0):
+        out["why"] = "the block is not on the plank at the start"; return out
+    if a_max - a_start < 12.0:
+        out["why"] = f"the plank tilts only {a_max - a_start:.0f} deg (from {a_start:.0f})"; return out
+    thr = 0.3 * side_px
+    onset = None
+    for t in range(k0, T):
+        lost_after = not np.isfinite(along[t]) and t > k1 and np.isfinite(along[max(t - 3, 0):t]).sum() >= 2 \
+            and float(np.nanmin(along[max(t - 3, 0):t])) < s0 - thr          # it ran off the plank's foot between frames
+        if lost_after or (np.isfinite(along[t]) and along[t] < s0 - thr):
+            ahead = along[t: min(t + int(0.4 * fps), T)]
+            ahead = ahead[np.isfinite(ahead)]
+            if lost_after or len(ahead) < 2 or float(ahead[-1]) < along[t] - 0.5 * thr or float(ahead.min()) < s0 - 2.0 * thr:
+                back = t                                   # back to where the run down the plank began
+                while back > k0 and np.isfinite(along[back - 1]) and np.isfinite(along[back]) and along[back - 1] - along[back] > 0.004 * ppm:
+                    back -= 1
+                onset = back
+                break
+    pre = slice(k0, onset if onset is not None else T)
+    if onset is not None and onset - k0 < int(0.5 * fps):
+        out.update(ok=False, why=f"the block slides at once ({(onset - k0) / fps:.1f} s in, at {ang_s[onset]:.0f} deg)", slides=True)
+        return out
+    if onset is not None:
+        held = along[pre][np.isfinite(along[pre])]
+        if len(held) and float(np.abs(held - s0).max()) > thr:
+            out["why"] = "the block jumps along the plank before it slides (it is redrawn)"; return out
+    ar_all = tr["area"][k0: min((onset if onset is not None else T) + int(0.4 * fps), T)]
+    ar_all = ar_all[np.isfinite(ar_all)]
+    if len(ar_all) and not (0.5 <= float(np.percentile(ar_all, 5) / ar_all[0]) and float(np.percentile(ar_all, 95) / ar_all[0]) <= 1.8):
+        out["why"] = "the block changes size"; return out
+    pre_seen = float(np.isfinite(x[pre]).mean()) if (onset or T) > k0 else 0.0
+    if pre_seen < 0.8:
+        out["why"] = f"the block is lost in {1 - pre_seen:.0%} of the frames before it moves"; return out
+    ar = tr["area"][pre]; ar = ar[np.isfinite(ar)]
+    if len(ar) and not (0.5 <= float(np.percentile(ar, 5) / ar[0]) and float(np.percentile(ar, 95) / ar[0]) <= 1.8):
+        out["why"] = "the block changes size"; return out
+    if float(np.nanmax(off[pre])) > 1.2 * side_px + pk["thick_m"] * ppm:
+        out["why"] = "the block leaves the plank's line before it slides (it is lifted or redrawn)"; return out
+    seg = ang_s[pre]
+    if len(seg) >= 8:
+        from scipy.stats import spearmanr
+        rho = float(spearmanr(np.arange(len(seg)), seg).correlation)
+        out["tilt_rank"] = round(rho, 3)
+        if not rho >= 0.6:
+            out["why"] = f"the plank does not tilt steadily before the block moves (rank {rho:.2f})"; return out
+    if onset is None:
+        out.update(ok=True, slides=False, angle_deg=round(a_max, 1), tan_theta=round(math.tan(math.radians(a_max)), 3))
+        return out
+    a_on = float(np.nanmedian(ang_s[max(onset - 2, 0): onset + 1]))
+    after = off[onset: min(onset + int(0.8 * fps), T)]
+    tumbles = bool(np.isfinite(after).any() and float(np.nanmax(after)) > 1.5 * side_px)
+    out.update(ok=True, slides=True, onset_frame=int(onset), onset_s=round(onset / fps, 2), angle_deg=round(a_on, 1),
+               tan_theta=round(math.tan(math.radians(a_on)), 3), tumbles=tumbles)
+    return out
+
+
+def _tilt_updates(block, reading, ctx):
+    if not reading.get("ok"):
+        return []
+    t = float(reading["tan_theta"]); a = reading["angle_deg"]
+    if not reading.get("slides"):
+        return [dict(path=["friction", "static"], value=t, kind="threshold", conf=0.3, bound="min",
+                     note=f"it still holds when the plank reaches {a:.0f} deg: static friction is at least tan = {t}")]
+    if reading.get("tumbles") and a >= 40.0:
+        return [dict(path=["friction", "static"], value=t, kind="threshold", conf=0.3, bound="min",
+                     note=f"it tips over rather than slides at {a:.0f} deg: static friction is at least tan = {t}")]
+    return [dict(path=["friction", "static"], value=float(np.clip(t, 0.05, 1.5)), kind="angle", conf=0.45,
+                 note=f"it lets go when the plank reaches {a:.0f} deg (from {reading['angle_start']:.0f}, {reading['onset_s']} s in): mu_s = tan = {t}")]
+
+
+def _tilt_sheet(reading, video, size):
+    """The plank's angle and the block's place on it over the clip, for the review."""
+    from PIL import Image
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    tk = reading.get("track") or {}
+    fig, ax = plt.subplots(figsize=(size[0] / 100, 1.8), dpi=100)
+    ax.plot(tk.get("angle") or [], color="tab:blue", lw=1.2)
+    ax2 = ax.twinx()
+    ax2.plot([v if v is not None else np.nan for v in tk.get("along_m") or []], color="tab:orange", lw=1.2)
+    if reading.get("onset_frame") is not None:
+        ax.axvline(reading["onset_frame"], color="k", ls="--", lw=0.8)
+    ax.set_title(f"measured: plank angle (blue, deg) {reading.get('angle_start')} -> {reading.get('angle_max')}; block up the plank (orange, m); "
+                 + (f"lets go at {reading.get('angle_deg')} deg (frame {reading.get('onset_frame')})" if reading.get("slides") else "never lets go"), fontsize=7)
+    ax.tick_params(labelsize=6); ax2.tick_params(labelsize=6); ax.set_xlabel("frame", fontsize=6)
+    fig.tight_layout(pad=0.3); fig.canvas.draw()
+    img = Image.frombuffer("RGBA", fig.canvas.get_width_height(), fig.canvas.buffer_rgba()).convert("RGB")
+    plt.close(fig)
+    return img
+
+
+def _tilt_combine(block, results, ctx):
+    """The takes together: the median slip angle of the takes the review trusts; a take that never let go is only a floor."""
+    from physics.probes.agent import allowed
+    slips, floors = [], []
+    for r in results:
+        reply = ((r.get("review") or {}).get("reply")) or {}
+        for u in r.get("updates") or []:
+            if u["path"] != ["friction", "static"] or not allowed(u, reply):
+                continue
+            (floors if u.get("bound") == "min" else slips).append(float(u["value"]))
+    if slips:
+        v = float(np.median(slips))
+        if floors and max(floors) > v * 1.15:
+            return []                                  # one take held past where another let go: they disagree
+        spread = float(np.ptp(slips)) if len(slips) > 1 else None
+        conf = 0.55 if spread is not None and spread <= 0.15 else (0.35 if spread is not None else 0.45)
+        return [dict(path=["friction", "static"], value=v, kind="angle", conf=conf,
+                     note=f"the median of {len(slips)} take(s) letting go on a tilting plank: tan = {[round(x, 3) for x in slips]}")]
+    if floors:
+        return [dict(path=["friction", "static"], value=max(floors), kind="threshold", conf=0.3, bound="min",
+                     note=f"no take let go: static friction is at least {max(floors):.3f}")]
+    return []
+
+
 # ── a long fall through air ──────────────────────────────────────────────────
 
 def _fall_plan(block, ctx):
@@ -1043,6 +1240,8 @@ PROBES: dict[str, Probe] = {p.name: p for p in [
     Probe("gust_response", "How far does a gust push it, and how does it come back?", ("skeleton",), _sway_plan(True), _sway_read, _gust_updates),
     Probe("drop_bounce", "Dropped on hard ground, how much does it bounce?", ("rigid",), _drop_plan, _drop_read, _drop_updates),
     Probe("slide_slope", "Does it slide on a slope a little steeper than its friction allows, and how readily?", ("rigid",), _slide_plan, _slide_read, _slide_updates),
+    Probe("slide_tilt", "On a plank that tilts steadily steeper, at what slope does a block of its material let go?", ("rigid", "static"),
+          _tilt_plan, _tilt_read, _tilt_updates, combine=_tilt_combine, sheet_extra=_tilt_sheet, seeds=2),
     Probe("fall_drag", "In a long fall, does the air slow it to a steady speed?", ("rigid",), _fall_plan, _fall_read, _fall_updates),
     Probe("float_bob", "After a wave passes, how does it bob and settle?", ("floating",), _bob_plan, _bob_read, _bob_updates),
     Probe("float_depth", "Set down on calm water, how deep does it float?", ("floating",), _float_plan, _float_read, _float_updates,
@@ -1061,5 +1260,5 @@ PROBES: dict[str, Probe] = {p.name: p for p in [
 ]}
 # what to ask of an object by its kind, whatever the agent posed (its questions come first). Every
 # reading here is free of the clip's speed or carries its own clock.
-DEFAULT_BY_KIND = {"skeleton": ["wind_sweep", "gust_response", "gale_failure"], "rigid": ["drop_bounce", "collide_reference", "impact_sound"],
+DEFAULT_BY_KIND = {"skeleton": ["wind_sweep", "gust_response", "gale_failure"], "rigid": ["drop_bounce", "slide_tilt", "collide_reference", "impact_sound"],
                    "floating": ["float_depth", "float_bob", "impact_sound"], "static": ["impact_sound"]}
