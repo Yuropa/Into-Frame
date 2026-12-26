@@ -46,6 +46,21 @@ ONSET_MAX_MS = 11.0                           # the motion must have begun risin
 ONSET_SHARE = 0.15                            # the onset: where the motion has climbed this share of the way from its calm level to its top
 RISE_RHO = 0.5                                # the motion or the shedding must rise with the mapped wind at least this well
 STYLES = ("words", "numbers")
+# a crown redrawn partway through (fuller, sparser) on the same trunk is still the same plant: it is read across, with less
+# weight, when its height holds and its trunk stays where it was, as wide, and single. A redraw that changes the height,
+# moves the trunk or adds a second one is another plant and is not read.
+REDRAW_HEIGHT = (0.82, 1.18)                  # the bin's height against the settled plant's
+REDRAW_TRUNK_SHIFT = (0.025, 0.75)            # the trunk's centre may move this share of the drawn height, or of its own width (the larger)
+REDRAW_TRUNK_WIDTH = (0.6, 1.6)               # the trunk's width against the settled one
+SAME_CROWN = (0.7, 1.35)                      # a bin whose area is outside this (against the settled plant's) is a redrawn crown
+REDRAWN_WEIGHT = 0.5                          # its weight in the fit
+# the redraw itself: where the area steps by more than STEP_AREA within +-STEP_WIN_S, the frames are not read (the drawing is
+# changing under them), and the pose is re-zeroed across it by its step (the lean just after it less the lean just before):
+# the new drawing's own asymmetry is not the wind's. That step also holds whatever the wind added while it lasted, so a redraw
+# that lasts while the wind rises more than REDRAW_MAX_MS leaves the pose after it unknown: those bins are not read.
+STEP_AREA = 0.08
+STEP_WIN_S = 0.25
+REDRAW_MAX_MS = 2.5
 NO_TEXT = " There is no text, caption, number, label, sign or arrow anywhere in the picture."
 
 
@@ -157,6 +172,75 @@ def schedule_check(t_s: np.ndarray, wind: np.ndarray, change: np.ndarray, loose:
     return out
 
 
+def redraws(area: np.ndarray, lab: np.ndarray, wind: np.ndarray, s0: int, end: int, fps: float) -> dict:
+    """The redraws partway through a clip, from its rooted area (a share of the settled plant's): stretches where the area
+    steps by more than STEP_AREA within +-STEP_WIN_S. {"events": [{"a", "b" (frames, b exclusive), "t_s", "ms" (the mapped
+    wind across it), "area" [before, after], "step_deg" (the pose's step across it), "ok", "why"}], "busy" (per frame: in
+    a redraw), "offset" (per frame: the re-zero, the steps of the redraws before it summed), "lost_from" (the first frame
+    after a redraw whose pose is unknown, or None)}."""
+    n = len(area)
+    k = max(int(round(STEP_WIN_S * fps)), 2)
+    d = np.zeros(n)
+    for t in range(max(s0 + k, k), max(end - k, 0)):
+        a, b = area[t - k], area[t + k]
+        if np.isfinite(a) and np.isfinite(b):
+            d[t] = abs(b - a) / max(a, b, 1e-6)
+    busy = d > STEP_AREA
+    events, t = [], s0
+    while t < end:
+        if not busy[t]:
+            t += 1; continue
+        a = t
+        while t < end and (busy[t] or busy[t: t + k].any()):                    # short gaps join one redraw
+            t += 1
+        b = t
+        while b > a and not busy[b - 1]:
+            b -= 1
+        events.append([a, b])
+    offset = np.zeros(n); lost = None; out_ev = []
+    for a, b in events:
+        busy[a:b] = True
+        pre = lab[max(a - k, s0): a]; post = lab[b: min(b + k, end)]
+        pre, post = pre[np.isfinite(pre)], post[np.isfinite(post)]
+        ar = [area[max(a - k, s0): a], area[b: min(b + k, end)]]
+        ev = dict(a=int(a), b=int(b), t_s=[round(a / fps, 2), round(b / fps, 2)], ms=[round(float(wind[a]), 2), round(float(wind[min(b, n - 1)]), 2)],
+                  area=[round(float(np.nanmedian(x)), 3) if np.isfinite(x).any() else None for x in ar], step_deg=None, ok=False, why=None)
+        if len(pre) < 3 or len(post) < 3:
+            ev["why"] = "the pose is not read on both sides of it"
+        elif float(wind[min(b, n - 1)] - wind[a]) > REDRAW_MAX_MS:
+            ev["why"] = (f"it lasts {(b - a) / fps:.1f} s while the wind rises {wind[min(b, n - 1)] - wind[a]:.1f} m/s: the new drawing's own pose "
+                         f"cannot be told from the wind's")
+        else:
+            ev.update(ok=True, step_deg=round(float(np.median(post) - np.median(pre)), 3))
+            offset[b:] += ev["step_deg"]
+        if not ev["ok"] and lost is None:
+            lost = int(a)
+        out_ev.append(ev)
+    return dict(events=out_ev, busy=busy, offset=offset, lost_from=lost)
+
+
+def same_tree(st: dict, f: np.ndarray) -> tuple[bool, str]:
+    """Whether the frames f still show the settled plant, whatever its crown does: about the same height, the trunk where it
+    was, as wide, and one. (ok, why)."""
+    h = np.asarray(st["height"], float)[f]
+    hm = float(np.nanmedian(h)) if np.isfinite(h).any() else float("nan")
+    if not (hm == hm) or not REDRAW_HEIGHT[0] <= hm <= REDRAW_HEIGHT[1]:
+        return False, f"the plant is redrawn at another height (x{hm:.2f} the settled plant's)"
+    x0, w0, _ = st.get("trunk0") or (float("nan"),) * 3
+    tx, tw, tr = (np.asarray(st[k], float)[f] for k in ("trunk_x", "trunk_w", "trunk_runs"))
+    if not (x0 == x0) or not np.isfinite(tx).any():
+        return False, "its trunk is not seen"
+    xm, wm, rm = (float(np.nanmedian(v)) for v in (tx, tw, tr))
+    tol = max(REDRAW_TRUNK_SHIFT[0] * float(st.get("h_px") or 0.0), REDRAW_TRUNK_SHIFT[1] * w0, 2.0)
+    if abs(xm - x0) > tol:
+        return False, f"its trunk moves {xm - x0:+.0f} px along the ground"
+    if not REDRAW_TRUNK_WIDTH[0] <= wm / max(w0, 1e-6) <= REDRAW_TRUNK_WIDTH[1]:
+        return False, f"its trunk is drawn x{wm / max(w0, 1e-6):.2f} as wide"
+    if rm >= 1.5:
+        return False, f"a second trunk stands on its foot ({rm:.0f} stems)"
+    return True, f"the same trunk at x{hm:.2f} the height"
+
+
 def read_ramp(render: dict, video: Path, fps: float, calm_s: float = CALM_S, top_ms: float = TOP_MS, edges=BIN_EDGES) -> dict:
     """{"ok", "why", "duration_s", "settle", "zero" (where the upright pose came from), "outcome", "bins": [{"ms", "lo", "hi", "ok", "why",
     "lean_deg", "sway_deg", "peak_deg", "whole", "debris", "motion", "t_s" [first, last]}], "schedule", "series" (per frame, for the sheet)}.
@@ -187,13 +271,18 @@ def read_ramp(render: dict, video: Path, fps: float, calm_s: float = CALM_S, top
     pieces = np.zeros(n); pieces[:end] = np.asarray(st["pieces"], float)
     intr = np.zeros(n); intr[:end] = np.asarray(st["intruder"], float)
     change = np.zeros(n); change[:len(se["change"])] = np.asarray(se["change"], float)[:n]
+    rdw = redraws(area, lab, wind, s0, end, fps)
+    busy = rdw["busy"]
+    out["redraws"] = rdw["events"]
     calm = np.arange(s0, end)[wind[s0:end] <= ZERO_MS]
-    calm = calm[np.isfinite(lab[calm])]
+    first_rd = min((e["a"] for e in rdw["events"]), default=end)
+    calm = calm[np.isfinite(lab[calm]) & (calm < first_rd)]                       # the calm pose of the plant as it was first drawn
     if len(calm) >= 6:
         zero = float(np.median(lab[calm])); out["zero"] = dict(src="the clip's own calm", deg=round(zero, 3), frames=int(len(calm)))
     else:
         zero = float(st["lean_drawn"]); out["zero"] = dict(src="the drawn first frame", deg=round(zero, 3), frames=0)
-    rel = lab - zero
+    rel = lab - zero - rdw["offset"]                                             # re-zeroed across each redraw by its own step
+    carried = lab - zero                                                          # the same, not re-zeroed (recorded only)
     out["series"] = dict(t=[round(float(x), 3) for x in t_s], wind=[round(float(x), 2) for x in wind],
                          lean=[None if not np.isfinite(x) else round(float(x), 3) for x in rel], motion=[round(float(x), 4) for x in change],
                          debris=[round(float(x), 4) for x in loose], start=s0, end=end)
@@ -232,10 +321,24 @@ def read_ramp(render: dict, video: Path, fps: float, calm_s: float = CALM_S, top
         if (intr[f] > 0.12).sum() >= 3 or np.median(intr[f] > 0.05) > 0:
             rec["why"] = "something enters the picture"
             continue
-        am = float(np.nanmedian(area[f])) if np.isfinite(area[f]).any() else float("nan")
-        if not (am == am) or not ab[0] <= am <= ab[1]:
-            rec["why"] = f"the plant is redrawn in it (area x{am:.2f} the settled plant's)"
+        if rdw["lost_from"] is not None and f[-1] >= rdw["lost_from"]:
+            ev = next(e for e in rdw["events"] if e["a"] == rdw["lost_from"])
+            rec["why"] = f"after a redraw at {ev['t_s'][0]:.1f}-{ev['t_s'][1]:.1f} s: {ev['why']}"
             continue
+        f = f[~busy[f]]                                                           # not while the drawing changes under it
+        if len(f) < need:
+            rec["why"] = "the plant is being redrawn in it"
+            continue
+        am = float(np.nanmedian(area[f])) if np.isfinite(area[f]).any() else float("nan")
+        same, how = same_tree(st, f)
+        if not same:
+            rec["why"] = how
+            continue
+        if not (am == am) or am <= 0:
+            rec["why"] = "the plant's foot is lost in it"
+            continue
+        if not (SAME_CROWN[0] <= am <= SAME_CROWN[1] and ab[0] <= am <= ab[1]):
+            rec.update(crown_redrawn=round(am, 3), weight=REDRAWN_WEIGHT, redraw_note=f"crown redrawn (area x{am:.2f}), {how}")
         db = rec["debris"]
         if db["share"] >= sweep.DEBRIS_READ and db["downwind"] < sweep.DEBRIS_LEE:
             rec["why"] = f"its torn-off leaves blow into the wind (only {db['downwind']:.0%} of them downwind)"
@@ -247,8 +350,10 @@ def read_ramp(render: dict, video: Path, fps: float, calm_s: float = CALM_S, top
         hv = h[good]; tt = f[good].astype(float)
         trend = np.polyval(np.polyfit(tt, hv, 1), tt) if len(hv) >= 4 else np.full(len(hv), hv.mean())
         pk = float(np.percentile(np.abs(hv), 98))
+        cv = carried[f][good]
         rec.update(ok=True, lean_deg=round(float(np.median(hv)), 3), sway_deg=round(float(np.std(hv - trend)), 3),
-                   peak_deg=round(pk if np.median(hv) >= 0 else -pk, 3), whole=whole_all if down_at is None else True)
+                   peak_deg=round(pk if np.median(hv) >= 0 else -pk, 3), whole=whole_all if down_at is None else True,
+                   lean_not_rezeroed_deg=round(float(np.median(cv)), 3) if np.any(rdw["offset"][f] != 0) else None)
     out["schedule"] = schedule_check(t_s, wind, change, loose, s0, end, fps, bins, calm_s)
     read = [b for b in out["bins"] if b["ok"]]
     if not out["schedule"]["ok"]:
@@ -265,7 +370,8 @@ def rungs_of(reading: dict) -> list[dict]:
     """The bins as the sweep's rungs (fit / validity): a take whose clip or schedule is not read gives no readable rung."""
     rs = []
     for b in reading.get("bins") or []:
-        r = {k: b.get(k) for k in ("ms", "ok", "why", "lean_deg", "sway_deg", "peak_deg", "whole", "damping_ratio", "crown", "debris")}
+        r = {k: b.get(k) for k in ("ms", "ok", "why", "lean_deg", "sway_deg", "peak_deg", "whole", "damping_ratio", "crown", "debris", "crown_redrawn")}
+        r["weight"] = float(b.get("weight") or 1.0)
         if not reading.get("ok") and r["ok"]:
             r.update(ok=False, why=reading.get("why"))
         rs.append(r)
@@ -301,6 +407,10 @@ def ramp_sheet(frames: np.ndarray, fps: float, reading: dict, title: str = "", w
             t.append(f"{b['t_s'][0]:.1f}-{b['t_s'][1]:.1f} s")
         if b.get("ok") and b.get("lean_deg") is not None:
             t += [f"lean {b['lean_deg']:+.2f} deg", f"sway {b['sway_deg']:.2f} deg", f"peak {b['peak_deg']:+.1f} deg"]
+            if b.get("crown_redrawn"):
+                t.append(f"crown redrawn x{b['crown_redrawn']:.2f} (w {b.get('weight')})")
+            if b.get("lean_not_rezeroed_deg") is not None:
+                t.append(f"not re-zeroed {b['lean_not_rezeroed_deg']:+.2f}")
         elif b.get("ok"):
             t.append(f"DOWN ({reading.get('outcome')})")
         else:
@@ -340,6 +450,8 @@ def _trace_plot(reading: dict, W: int, H: int):
     d.rectangle((x0, y0, x1, y1), outline=(180, 180, 180))
     a, b = int(s.get("start", 0)), int(s.get("end", len(t)))
     d.rectangle((X(t[0]), y0, X(t[min(a, len(t) - 1)]), y1), fill=(235, 235, 235))     # the opening re-draw, skipped
+    for e in reading.get("redraws") or []:                                              # redraws partway through, skipped
+        d.rectangle((X(t[min(e["a"], len(t) - 1)]), y0, X(t[min(e["b"], len(t) - 1)]), y1), fill=(250, 225, 200) if e.get("ok") else (250, 200, 200))
     for col, y, lab in (((200, 40, 40), L, "lean"), ((40, 90, 200), mo, "motion"), ((40, 150, 40), db, "debris")):
         v = y[a:b]; tt = t[a:b]; ok = np.isfinite(v)
         if ok.sum() < 2:
@@ -364,7 +476,7 @@ TOOL = "record_wind_ramp_review"
 SCHEMA = {
     "type": "object",
     "properties": {
-        "same_object": {"type": "boolean", "description": "Every frame of the row (after an opening cross-fade, where there is one) shows the same plant at the same size, with nothing added or swapped."},
+        "same_object": {"type": "boolean", "description": "Every frame of the row (after an opening cross-fade, where there is one) shows the same plant: the same trunk in the same place at about the same height, nothing added or swapped (a crown redrawn fuller or sparser on that trunk still counts)."},
         "wind_rises": {"type": "boolean", "description": "Going along the row the plant leans and moves more: the wind grows through the clip."},
         "downwind": {"type": "boolean", "description": "It leans, and its leaves fly, to the right (the wind blows from the left)."},
         "text_in_frame": {"type": "boolean", "description": "Any text, numbers, captions, labels or arrows are drawn in the picture."},
@@ -383,17 +495,21 @@ SYSTEM = ("You check generated video clips used to set how a plant in a 3D scene
 
 def review(block: dict, sheet, prompt: str, reading: dict, cache_dir: Optional[Path], spend_log: Optional[Path] = None,
            model_id: str = "anthropic:claude-sonnet-5-5") -> dict:
-    bins = {f"{b['ms']:g}": {k: b.get(k) for k in ("ok", "why", "lean_deg", "sway_deg", "peak_deg", "whole", "motion", "debris")} for b in reading.get("bins") or []}
+    bins = {f"{b['ms']:g}": {k: b.get(k) for k in ("ok", "why", "lean_deg", "sway_deg", "peak_deg", "whole", "motion", "debris", "crown_redrawn")} for b in reading.get("bins") or []}
     user = (f"The row is frames from one clip: its first frame, one in the middle of each wind-speed bin, and its last, each stamped with "
             f"its time and the wind the schedule puts there. Under each bin's frame is what was measured in it (lean: the crown's steady angle "
             f"about the trunk's foot, from the plant's own pose in the calm opening, + = to the right, downwind; sway: its motion about that; "
             f"motion: how much its outline changes from frame to frame; debris: torn-off leaves as a share of the plant). The plot under it "
             f"shows them over the clip; the grey stretch is an opening re-draw that is skipped.\n\nPlant: {block['key']} "
             f"({block.get('what_it_is') or block['class']}), about {block['size_m'][1]:.1f} m tall.\nPrompt: \"{prompt}\"\n"
-            f"Clip read: {json.dumps(dict(ok=reading.get('ok'), why=reading.get('why'), settle=reading.get('settle'), zero=reading.get('zero'), outcome=reading.get('outcome'), schedule={k: v for k, v in (reading.get('schedule') or {}).items() if k not in ('motion', 'debris')}))[:1400]}\n"
+            f"Clip read: {json.dumps(dict(ok=reading.get('ok'), why=reading.get('why'), settle=reading.get('settle'), zero=reading.get('zero'), outcome=reading.get('outcome'), schedule={k: v for k, v in (reading.get('schedule') or {}).items() if k not in ('motion', 'debris')}, redraws=[{k: e.get(k) for k in ('t_s', 'ms', 'area', 'step_deg', 'ok', 'why')} for e in reading.get('redraws') or []]))[:2000]}\n"
             f"Per bin: {json.dumps(bins)[:2400]}\n\n"
             "The first frame may be a flat render; a repainted backdrop, a relit plant, or an opening cross-fade to a more detailed drawing of "
-            "the same plant at the same size is expected and is not by itself a reason to reject. Say whether the clip shows the response growing "
+            "the same plant at the same size is expected and is not by itself a reason to reject. A crown redrawn fuller or sparser partway "
+            "through, on the same trunk in the same place at about the same height, is still the same plant: the reader skips the frames "
+            "where the drawing changes, re-zeroes the lean across it (redraws in 'Clip read'), and reads the bins after it with less weight "
+            "(crown_redrawn). Count it as another plant (same_object false) only if the trunk moves, a second trunk appears, or the height "
+            "changes; list a bin in bad_bins if the redrawn crown sits to one side of the trunk in a way the wind could not have done. Say whether the clip shows the response growing "
             "with the wind, and which bins should not be read. The bins you list in bad_bins are dropped before the fit: decide accept or reject "
             "on the bins that remain.")
     rec = sweep.ask(block, sheet, SYSTEM, user, TOOL, SCHEMA, cache_dir, spend_log=spend_log, model_id=model_id, prefix="ramp_review",
@@ -408,20 +524,25 @@ def review(block: dict, sheet, prompt: str, reading: dict, cache_dir: Optional[P
 
 def run(block: dict, ctx: dict, clips, out_dir: Path, seeds=(0, 1), styles=STYLES, seconds: int = SECONDS, calm_s: float = CALM_S,
         top_ms: float = TOP_MS, cache_dir: Optional[Path] = None, use_api: bool = True, spend_log: Optional[Path] = None,
-        max_usd: Optional[float] = None, spent: float = 0.0, log: Callable[[str], None] = print, anchor: bool = True) -> dict:
+        max_usd: Optional[float] = None, spent: float = 0.0, log: Callable[[str], None] = print, anchor: bool = True,
+        takes=None, anchor_seed: Optional[int] = None) -> dict:
     """Every take (a seed; the styles taken in turn): its clip, its reading, one review, then the sweep's fit over the takes'
     bins and its updates. Returns a result base.apply takes: {"id", "key", "probe": "wind_ramp", "updates", "review",
-    "accepted", "fit", "seeds": [...], "usd"}."""
+    "accepted", "fit", "seeds": [...], "usd"}.
+    takes: [(seed, style)] in place of seeds and styles taken in turn (takes made at different times read together);
+    anchor_seed: the seed of the calm clip the anchored first frame comes from (default the first take's)."""
     from physics.probes import library
     out_dir = Path(out_dir); out_dir.mkdir(parents=True, exist_ok=True)
     r0 = sweep.sweep_render(ctx)
     sweep.save_render(r0, out_dir / "render.npz")
     fps = float(ctx["fps"])
-    ctx, anchored = (sweep.anchor_from_calm(block, ctx, clips, out_dir, seeds, sweep.LADDER, fps, log) if anchor and clips is not None else (ctx, None))
-    per_take, records, usd = [], [], 0.0
     styles = tuple(styles) or STYLES
-    for i, seed in enumerate(seeds):
-        style = styles[i % len(styles)]
+    takes = [(int(a), str(b)) for a, b in takes] if takes else [(int(sd), styles[i % len(styles)]) for i, sd in enumerate(seeds)]
+    seeds = tuple(sd for sd, _ in takes)
+    a_seeds = (int(anchor_seed),) if anchor_seed is not None else seeds
+    ctx, anchored = (sweep.anchor_from_calm(block, ctx, clips, out_dir, a_seeds, sweep.LADDER, fps, log) if anchor and clips is not None else (ctx, None))
+    per_take, records, usd = [], [], 0.0
+    for seed, style in takes:
         plan = plan_ramp(block, ctx, style, seconds, calm_s, top_ms)
         name = f"take{seed}_{style}"
         if clips is None:

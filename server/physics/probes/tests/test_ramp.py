@@ -61,8 +61,9 @@ class _RampClips:
     fps = FPS
     video_model = "fake"
 
-    def __init__(self, tmp, render, lean, delay_s=0.0, sway=True, shed=True, redraw=False):
+    def __init__(self, tmp, render, lean, delay_s=0.0, sway=True, shed=True, redraw=False, draw=None):
         self.tmp, self.r, self.lean, self.delay, self.sway, self.shed, self.redraw = Path(tmp), render, lean, delay_s, sway, shed, redraw
+        self.draw = draw                                         # draw(t, deg) -> frame, in place of the plain plant (a redraw partway through)
         self.calls = []
 
     def make(self, image, prompt, seed=0, negative="", seconds=None):
@@ -79,7 +80,7 @@ class _RampClips:
             t = i / FPS
             v = 1.5 if calm else float(ramp.wind_at(t - self.delay, secs - self.delay))
             deg = self.lean(v) + (0.12 * v * math.sin(2 * math.pi * 0.9 * t + seed) if self.sway else 0.0)
-            img = _draw_plant(self.r, deg)
+            img = self.draw(t, deg) if self.draw is not None and not calm else _draw_plant(self.r, deg)
             if self.redraw and i < 16:
                 u = i / 16.0
                 other = _draw_plant(dict(self.r, base_px=(self.r["base_px"][0] - 200 + 12 * i, self.r["base_px"][1])), 0.0, crown=30)
@@ -158,6 +159,122 @@ def test_the_ramp_skips_an_opening_redraw():
         rd = res["seeds"][0]["reading"]
         assert rd["settle"]["start"] >= 12, rd["settle"]
         assert rd["ok"], rd.get("why")
+
+
+def _redrawn_at(r, at_s, **how):
+    """draw(t, deg): the plain plant until at_s, then redrawn: crown (radius), tall (x the height), shift (px along the ground),
+    second (a second trunk this many px downwind), side (px the crown's circles sit to the right of the stem: a lopsided crown)."""
+    def draw(t, deg):
+        if t < at_s:
+            return _draw_plant(r, deg)
+        rr = dict(r, height_px=r["height_px"] * how.get("tall", 1.0), base_px=(r["base_px"][0] + how.get("shift", 0.0), r["base_px"][1]))
+        img = _draw_plant(rr, deg, crown=how.get("crown", 26))
+        if how.get("side"):
+            import cv2
+            fx, fy = rr["base_px"]; h = rr["height_px"]; th = math.radians(deg)
+            for s_ in (0.7, 0.85, 1.0):
+                cv2.circle(img, (int(fx + h * math.tan(th) * s_ * s_ + how["side"]), int(fy - h * s_)), 22, (40, 110, 40), -1)
+        if how.get("second"):
+            other = _draw_plant(dict(rr, base_px=(rr["base_px"][0] + how["second"], rr["base_px"][1]), height_px=0.8 * rr["height_px"]), deg)
+            img = np.where((other != r["background"]).any(axis=2, keepdims=True), other, img)
+        return img
+    return draw
+
+
+def test_a_crown_redrawn_on_the_same_trunk_is_read_across_with_less_weight():
+    """The crown is redrawn fuller at 4 s (area about x1.8) on the same trunk at about the same height: the bins after it are
+    read, with REDRAWN_WEIGHT, the frames of the redraw itself are not, and the lean still follows the wind."""
+    b = _block()
+    r0 = _plant_render()
+    lean = lambda v: 0.04 * v ** 1.8                                                # noqa: E731
+    with tempfile.TemporaryDirectory() as tmp:
+        ctx = dict(render=r0, sweep_render=r0, ref_scale=1.0, fps=FPS)
+        res = ramp.run(json.loads(json.dumps(b)), ctx, _RampClips(tmp, r0, lean, draw=_redrawn_at(r0, 4.0, crown=36)), Path(tmp) / "out",
+                       seeds=(0, 1), use_api=False, log=lambda *_: None, anchor=False)
+        rd = res["seeds"][0]["reading"]
+        assert rd["ok"], rd.get("why")
+        ev = rd["redraws"]
+        assert len(ev) == 1 and ev[0]["ok"] and 3.5 <= ev[0]["t_s"][0] <= 4.0 and ev[0]["area"][1] > 1.35, ev
+        late = [x for x in rd["bins"] if x["lo"] >= ramp.wind_at(ev[0]["t_s"][1] + 0.3, 10.0)]
+        assert late and all(x["ok"] and x.get("crown_redrawn") and x["weight"] == ramp.REDRAWN_WEIGHT for x in late), late
+        for x in late:                                                              # the drawn lean, the redraw's own step taken out
+            assert abs(x["lean_deg"] - lean(x["ms"])) < 0.25 * lean(x["ms"]) + 0.6, (x["ms"], x["lean_deg"], lean(x["ms"]))
+        assert all(x.get("weight", 1.0) == 1.0 for x in rd["bins"] if x["ok"] and x["hi"] <= ramp.wind_at(3.4, 10.0))
+        assert res["accepted"], res["fit"].get("why")
+        assert res["fit"]["redrawn_share"] > 0, res["fit"]
+        # the same clips without the redraw: the fit is surer
+        plain = ramp.run(json.loads(json.dumps(b)), dict(ctx), _RampClips(tmp, r0, lean), Path(tmp) / "plain", seeds=(0, 1), use_api=False,
+                         log=lambda *_: None, anchor=False)
+        assert plain["accepted"] and plain["fit"]["conf"] > res["fit"]["conf"], (plain["fit"]["conf"], res["fit"]["conf"])
+
+
+def test_a_lopsided_redraw_is_re_zeroed_by_its_own_step():
+    """Redrawn at 4 s with extra crown to one side of the stem (no wind could do that in a frame): the pose steps there, and the
+    bins after it are read from the new drawing's own pose, not with the step added to the wind's lean."""
+    b = _block()
+    r0 = _plant_render()
+    lean = lambda v: 0.04 * v ** 1.8                                                # noqa: E731
+    with tempfile.TemporaryDirectory() as tmp:
+        ctx = dict(render=r0, sweep_render=r0, ref_scale=1.0, fps=FPS)
+        res = ramp.run(json.loads(json.dumps(b)), ctx, _RampClips(tmp, r0, lean, draw=_redrawn_at(r0, 4.0, side=40)), Path(tmp) / "out",
+                       seeds=(0,), use_api=False, log=lambda *_: None, anchor=False)
+        rd = res["seeds"][0]["reading"]
+        ev = [e for e in rd["redraws"] if e["ok"]]
+        assert ev and ev[0]["step_deg"] > 3.0, rd["redraws"]
+        late = [x for x in rd["bins"] if x["ok"] and x["lo"] >= ramp.wind_at(ev[0]["t_s"][1] + 0.3, 10.0)]
+        assert len(late) >= 2, rd["bins"]
+        for x in late:
+            assert abs(x["lean_deg"] - lean(x["ms"])) < 0.25 * lean(x["ms"]) + 1.0, (x["ms"], x["lean_deg"], lean(x["ms"]))
+            assert x["lean_not_rezeroed_deg"] - x["lean_deg"] > 2.5, x                # the step would have read as wind
+
+
+def test_a_redraw_that_changes_the_plant_stays_rejected():
+    """Redrawn taller, on a trunk moved along the ground, with a second trunk, or slowly while the wind rises: the bins after are
+    not read, whatever the crown does."""
+    b = _block()
+    r0 = _plant_render()
+    lean = lambda v: 0.04 * v ** 1.8                                                # noqa: E731
+    with tempfile.TemporaryDirectory() as tmp:
+        ctx = dict(render=r0, sweep_render=r0, ref_scale=1.0, fps=FPS)
+        for name, how, want in (("taller", dict(tall=1.22), ("another height",)), ("moved", dict(shift=14.0), ("trunk moves", "settled clip")),
+                                ("second", dict(second=22.0), ("second trunk", "settled clip"))):
+            res = ramp.run(json.loads(json.dumps(b)), dict(ctx), _RampClips(tmp, r0, lean, draw=_redrawn_at(r0, 4.0, **how)), Path(tmp) / name,
+                           seeds=(0,), use_api=False, log=lambda *_: None, anchor=False)
+            rd = res["seeds"][0]["reading"]
+            late = [x for x in rd["bins"] if x["lo"] >= ramp.wind_at(4.9, 10.0)]
+            assert late and not any(x["ok"] for x in late), (name, [(x["ms"], x["ok"], x.get("why")) for x in late])
+            assert any(w in str(x.get("why")) for x in late for w in want), (name, [x.get("why") for x in late])
+            assert not res["accepted"], name
+    # the same-plant rule itself, on frames a clip's jump would not end: height, trunk place, width, count
+    T = 30
+    st = dict(height=np.ones(T), trunk_x=np.full(T, 100.0), trunk_w=np.full(T, 10.0), trunk_runs=np.ones(T), trunk0=(100.0, 10.0, 1.0), h_px=200.0)
+    f = np.arange(T)
+    assert ramp.same_tree(st, f)[0]
+    assert ramp.same_tree(dict(st, height=np.full(T, 1.15), trunk_x=np.full(T, 104.0)), f)[0]          # within the bounds
+    for bad, why in ((dict(height=np.full(T, 1.25)), "height"), (dict(trunk_x=np.full(T, 112.0)), "trunk moves"),
+                     (dict(trunk_w=np.full(T, 18.0)), "as wide"), (dict(trunk_runs=np.full(T, 2.0)), "second trunk")):
+        ok, w = ramp.same_tree(dict(st, **bad), f)
+        assert not ok and why in w, (bad, w)
+    # a redraw that lasts while the wind rises: its pose after it is unknown
+    n = int(10 * FPS)
+    area = np.ones(n); area[96:168] = np.linspace(1.0, 1.9, 72); area[168:] = 1.9
+    lab = np.zeros(n)
+    wind = ramp.wind_at(np.arange(n) / FPS, 10.0)
+    rdw = ramp.redraws(area, lab, wind, 0, n, FPS)
+    assert rdw["lost_from"] is not None and not rdw["events"][0]["ok"] and "cannot be told" in rdw["events"][0]["why"], rdw["events"]
+
+
+def test_redrawn_rungs_weigh_less_in_the_fit():
+    assert sweep._wmedian([1.0, 2.0, 10.0], [1, 1, 1]) == 2.0 and sweep._wmedian([1.0, 3.0], [1, 1]) == 2.0
+    assert sweep._wmedian([1.0, 3.0], [1.0, 0.5]) < 2.0
+    from physics.probes.tests.test_sweep import _ladder
+    a, c = _ladder(n=1.4, seed=0, noise=0.2), _ladder(n=1.0, seed=1, noise=0.2)
+    full = sweep.fit([a, c])
+    for r in c[2:]:
+        r["weight"] = 0.5
+    less = sweep.fit([a, c])
+    assert full["ok"] and less["ok"] and less["conf"] < full["conf"] and less["redrawn_share"] > 0, (full.get("conf"), less.get("conf"))
+    assert full["redrawn_share"] == 0
 
 
 def test_audio_readings_pass_their_own_gate():

@@ -161,6 +161,27 @@ def _far_lean(rx: np.ndarray, ry: np.ndarray, cx: float, foot_y: float) -> float
     return float(np.degrees(np.arctan2(rx[far].mean() - cx, foot_y - ry[far].mean())))
 
 
+TRUNK_BAND = (0.02, 0.14)          # the rows read for the trunk: this share of the drawn height above the ground line
+
+
+def _trunk(root: np.ndarray, rows: slice, gap: int = 2) -> tuple[float, float, float]:
+    """(centre column, width in px, number of separate stems) of the rooted part in the band just above the ground:
+    each row's runs of plant (gaps of `gap` px or less closed), the medians over the rows that hold any. nan where none do."""
+    xs, ws, runs = [], [], []
+    for row in root[rows]:
+        c = np.flatnonzero(row)
+        if not len(c):
+            continue
+        cuts = np.flatnonzero(np.diff(c) > gap) + 1
+        seg = [q for q in np.split(c, cuts) if len(q) >= 2]
+        if not seg:
+            continue
+        xs.append(float(np.mean(np.concatenate(seg)))); ws.append(float(sum(len(q) for q in seg))); runs.append(len(seg))
+    if not xs:
+        return float("nan"), float("nan"), float("nan")
+    return float(np.median(xs)), float(np.median(ws)), float(np.median(runs))
+
+
 def _parts(frame: np.ndarray, edge: int, ground: int, kernel: np.ndarray, zone: np.ndarray, thresh: int):
     """One frame: (silhouette, its part on the foot, n, labels, stats, the foot's label ids, the per-row backdrop (H, 3))."""
     import cv2
@@ -209,7 +230,9 @@ def standing(frames: np.ndarray, mask0: np.ndarray, base_px, thresh: int = 34, s
      half about the foot, positive downwind = to the right), "lean_abs" (the same with no reference: the
      pose itself), "lean_drawn" (that pose in the drawn first frame), "intruder" (area that came in
      through the left or the top edge, share), "settled_at", "settle" (auto only),
-     "h0_vs_drawn", "a0_vs_drawn" (against the drawn first frame)}"""
+     "h0_vs_drawn", "a0_vs_drawn" (against the drawn first frame),
+     "trunk_x", "trunk_w", "trunk_runs" (per frame: the rooted part's centre column, width and number of separate stems in
+     the band just above the ground, TRUNK_BAND), "trunk0" (their medians over the frames the shares are of), "h_px"}"""
     import cv2
     T, H, W = frames.shape[:3]
     ys, xs = np.nonzero(mask0)
@@ -227,11 +250,14 @@ def standing(frames: np.ndarray, mask0: np.ndarray, base_px, thresh: int = 34, s
     small = np.zeros((T, max(H // 4, 1), max(W // 4, 1)), bool)
     min_piece = max(int(0.0002 * h_px * h_px), 4)
     zone = np.zeros((H, W), bool); zone[max(ground - int(0.10 * h_px), 0): ground, max(int(cx - reach), 0): int(cx + reach) + 1] = True
+    band = slice(max(int(ground - TRUNK_BAND[1] * h_px), 0), max(int(ground - TRUNK_BAND[0] * h_px), 1))
+    tx = np.full(T, np.nan); tw = np.full(T, np.nan); tr = np.full(T, np.nan)
     for t in range(T):
         m, root, n, lab, stats, ids, _ = _parts(frames[t], edge, ground, kernel, zone, thresh)
         small[t] = cv2.resize(m.astype(np.uint8), (small.shape[2], small.shape[1]), interpolation=cv2.INTER_AREA) > 0
         away = m & ~root
         aa[t] = root.sum(); loose[t] = away.sum(); lee[t] = away[:, int(round(cx)):].sum()
+        tx[t], tw[t], tr[t] = _trunk(root, band)
         if root.sum() >= 12:
             ry, rx = np.nonzero(root)
             top = np.percentile(ry, 1.0)
@@ -248,7 +274,7 @@ def standing(frames: np.ndarray, mask0: np.ndarray, base_px, thresh: int = 34, s
     if settle_at == "auto":
         st_auto = settle(small)
         s0, end = st_auto["start"], st_auto["end"]
-        hh, aa, loose, lean, enter, pieces, lee = (x[:end] for x in (hh, aa, loose, lean, enter, pieces, lee))
+        hh, aa, loose, lean, enter, pieces, lee, tx, tw, tr = (x[:end] for x in (hh, aa, loose, lean, enter, pieces, lee, tx, tw, tr))
         T = end
         s = slice(min(s0, T - 1), min(s0 + 12, T))
     else:
@@ -259,7 +285,9 @@ def standing(frames: np.ndarray, mask0: np.ndarray, base_px, thresh: int = 34, s
     l_drawn = _far_lean(dx, dy, cx, foot_y) if len(dy) >= 12 else 0.0
     out = dict(height=hh / h0, area=aa / a0, loose=loose / a0, loose_lee=lee / a0, pieces=pieces, lean=lean - l0, lean_abs=lean, lean_drawn=l_drawn,
                intruder=enter / a0, settled_at=s.start,
-               h0_vs_drawn=h0 / max(foot_y - np.percentile(dy, 1.0), 1.0) if len(dy) else 0.0, a0_vs_drawn=a0 / max(float(drawn.sum()), 1.0))
+               h0_vs_drawn=h0 / max(foot_y - np.percentile(dy, 1.0), 1.0) if len(dy) else 0.0, a0_vs_drawn=a0 / max(float(drawn.sum()), 1.0),
+               trunk_x=tx, trunk_w=tw, trunk_runs=tr, h_px=h_px,
+               trunk0=tuple(float(np.nanmedian(x[s])) if np.isfinite(x[s]).any() else float("nan") for x in (tx, tw, tr)))
     if st_auto is not None:
         out["settle"] = st_auto
     return out

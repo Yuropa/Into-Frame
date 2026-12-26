@@ -277,6 +277,16 @@ def isotonic(y, w=None) -> np.ndarray:
     return np.concatenate([[b[0]] * b[2] for b in blocks]) if blocks else np.zeros(0)
 
 
+def _wmedian(vals, w) -> float:
+    """The weighted median; with equal weights, numpy's median."""
+    v, w = np.asarray(vals, float), np.asarray(w, float)
+    if np.ptp(w) == 0:
+        return float(np.median(v))
+    o = np.argsort(v); v, w = v[o], w[o]
+    c = np.cumsum(w) - 0.5 * w
+    return float(np.interp(0.5 * w.sum(), c, v))
+
+
 def validity(steps: list[dict], min_steps: int = 4, min_rise_deg: float = 1.0, min_ratio: float = 2.0, min_rho: float = 0.7) -> dict:
     """Whether one ladder (or the pooled ladder) shows a lean that rises with the wind.
     steps: [{"ms", "lean_deg", "whole"}] (ok readings only; a step where it broke carries no lean).
@@ -353,8 +363,9 @@ def fit(seeds: list[list[dict]], prior_damping: Optional[float] = None, ladder=L
     rungs = sorted({float(r["ms"]) for s in seeds for r in s})
     med, wts = [], []
     for ms in rungs:
-        vals = [r["lean_deg"] for s in seeds for r in s if r.get("ok") and r["ms"] == ms and r.get("lean_deg") is not None]
-        med.append(float(np.median(vals)) if vals else None); wts.append(len(vals))
+        rs = [r for s in seeds for r in s if r.get("ok") and r["ms"] == ms and r.get("lean_deg") is not None]
+        vals = [r["lean_deg"] for r in rs]; ww = [float(r.get("weight") or 1.0) for r in rs]     # a rung read on a redrawn crown counts less
+        med.append(_wmedian(vals, ww) if vals else None); wts.append(float(sum(ww)))
     out["lean_deg"] = {f"{ms:g}": (round(m, 3) if m is not None else None) for ms, m in zip(rungs, med)}
     pooled = validity([dict(ms=ms, lean_deg=m) for ms, m in zip(rungs, med) if m is not None])
     out["pooled"] = pooled
@@ -392,8 +403,12 @@ def fit(seeds: list[list[dict]], prior_damping: Optional[float] = None, ladder=L
         return out
     n = pf["n"]
     spread = out["n_spread"] if out["n_spread"] is not None else 0.6          # one seed: as unsure as a wide spread
+    used = [r for s in good for r in s if r.get("ok") and r.get("lean_deg") is not None]
+    redrawn = sum(float(r.get("weight") or 1.0) < 1.0 for r in used) / max(len(used), 1)
+    out["redrawn_share"] = round(redrawn, 3)
     conf = float(np.clip(0.15 + 0.3 * max(pf["r2"], 0.0) - 0.25 * min(spread, 1.0) + 0.05 * (len(good) - 1)
-                         - (0.05 if pf.get("space") == "linear" else 0.0), 0.1, 0.45))           # two rungs that lean: less sure
+                         - (0.05 if pf.get("space") == "linear" else 0.0)                       # two rungs that lean: less sure
+                         - 0.1 * redrawn, 0.1, 0.45))                                           # read on redrawn crowns: less sure
     out["fit_space"] = pf.get("space")
     out["conf"] = round(conf, 3)
     ms = [float(x) for x in ladder]

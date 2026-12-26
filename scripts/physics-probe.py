@@ -9,7 +9,7 @@
     scripts/physics-probe.py sweep output/<run> --only KEY ... --out scratch/windsweep/<name> [--seeds 0 1] [--ladder 2 5 9 14 20]
                              [--anchor] [--no-api] [--max-usd 3] [--spend-log scratch/windsweep/spend.jsonl] [--sheets scratch/windsweep]
     scripts/physics-probe.py sweep output/<run> --ramp --only KEY ... --out scratch/omni/ramp [--seeds 0 1] [--clip-seconds 10]
-                             [--ramp-styles words numbers] [--anchor] [--render-from scratch/omni/final] ...
+                             [--ramp-styles words numbers | --takes 0:words 1:numbers] [--anchor [--anchor-seed 0]] [--render-from scratch/omni/final] ...
     scripts/physics-probe.py list
 
 calibrate   reference objects with known physics (a dropped ball, a pendulum): does the clip keep time?
@@ -70,6 +70,8 @@ def main():
     sw.add_argument("--ramp", action="store_true", help="one clip per take in a wind rising from calm to a gale (probes/ramp.py)")
     sw.add_argument("--clip-seconds", type=int, default=None, help="the ramp clip's length (default 10); the calm anchor clip keeps the maker's own")
     sw.add_argument("--ramp-styles", nargs="+", default=None, choices=["words", "numbers"], help="the schedule named in words or in speeds, per take in turn")
+    sw.add_argument("--takes", nargs="+", default=None, help="--ramp: the takes as seed:style (e.g. 0:words 1:numbers 2:numbers), in place of --seeds and --ramp-styles")
+    sw.add_argument("--anchor-seed", type=int, default=None, help="--ramp --anchor: the seed of the calm clip the first frame comes from (default the first take's)")
     sw.add_argument("--render-from", default=None, help="a sweep's out dir: take <dir>/<key>/render.npz as the first frame where --out has none")
     sub.add_parser("list")
     dl = sub.add_parser("download", help="fetch a video backend's weights with the pipeline's own mechanism"); dl.add_argument("--video-model", default="wan22_5b")
@@ -171,8 +173,9 @@ def sweep_cmd(a):
                           max_usd=a.max_usd, spent=spent, anchor=a.anchor)
             if a.ramp:
                 from physics.probes import ramp
+                tk = [(int(x.split(":")[0]), x.split(":")[1]) for x in a.takes] if a.takes else None
                 r = ramp.run(b, ctx, clips, out / key, seeds=tuple(a.seeds), styles=tuple(a.ramp_styles or ramp.STYLES),
-                             seconds=int(a.clip_seconds or ramp.SECONDS), **common)
+                             seconds=int(a.clip_seconds or ramp.SECONDS), takes=tk, anchor_seed=a.anchor_seed, **common)
             else:
                 r = sweep.run(b, ctx, clips, out / key, seeds=tuple(a.seeds), ladder=tuple(a.ladder) if a.ladder else sweep.LADDER, **common)
             spent += float(r.get("usd") or 0.0)
