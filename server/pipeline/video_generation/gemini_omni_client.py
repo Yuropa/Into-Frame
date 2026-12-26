@@ -38,6 +38,8 @@ SECONDS_RANGE = (3, 15)
 RESOLUTION = "720p"
 USD_PER_S = {"360p": 0.0233, "720p": 0.0695, "1080p": 0.104, "4k": 0.209}   # 5,792 tokens/s at 720p, $12 per 1M (2026-12)
 POLL_S, TIMEOUT_S = 10.0, 1200.0
+BACKGROUND = True              # ask for a background interaction: the POST returns its id at once and the clip is polled for
+                               # (held-open requests began hanging for 10 min with no reply, 2026-12-26)
 
 
 def api_key() -> str | None:
@@ -179,7 +181,17 @@ class GeminiOmniGenerator:
         (where / "first_frame.jpg").write_bytes(img)
         if not raw.is_file():
             rec = where / "request.json"
-            if rec.is_file() and json.loads(rec.read_text()).get("pending"):
+            old = json.loads(rec.read_text()) if rec.is_file() else {}
+            if old.get("pending") and old.get("interaction"):
+                # paid for already and Google gave its id: collect it, never send it again
+                key = api_key()
+                if not key:
+                    raise RuntimeError("gemini_omni: no key to collect a pending clip with")
+                doc = self._wait(key, {"id": old["interaction"]}, where)
+                raw.write_bytes(self._bytes(key, find_video(doc)))
+                rec.write_text(json.dumps(dict(old, pending=False, collected=time.strftime("%Y-%m-%d %H:%M:%S")), indent=1))
+                self._settle_pending(h, secs)
+            elif old.get("pending"):
                 raise RuntimeError(f"{self.model}: an earlier request for this clip never finished; look at {where} "
                                    f"(reply.json) and remove its 'pending' mark to pay for it again")
             key = api_key()
@@ -194,20 +206,35 @@ class GeminiOmniGenerator:
             body = dict(model=self.model,
                         input=[dict(type="image", data=base64.b64encode(img).decode(), mime_type="image/jpeg"), dict(type="text", text=text)],
                         response_format=dict(type="video", aspect_ratio="16:9", resolution=self.resolution, duration=f"{secs}s"))
+            if BACKGROUND:
+                body["background"] = True
             t0 = time.time()
             # if anything below fails, money may have been spent: the reservation stands in the ledger and the record stays pending
             doc = self._post(key, body)
             (where / "reply.json").write_text(json.dumps(strip_bytes(doc), indent=1))
+            if doc.get("id") or doc.get("name"):          # kept at once, so a later failure can collect instead of paying again
+                rec.write_text(json.dumps(dict(json.loads(rec.read_text()), interaction=doc.get("id") or doc.get("name")), indent=1))
             doc = self._wait(key, doc, where)
             raw.write_bytes(self._bytes(key, find_video(doc)))
             self._settle(bud, rid, h, secs)
-            rec.write_text(json.dumps(dict(req, pending=False, sent=json.loads(rec.read_text())["sent"],
+            rec.write_text(json.dumps(dict(json.loads(rec.read_text()), pending=False,
                                            took_s=round(time.time() - t0, 1), usd=round(self.price(secs), 4)), indent=1))
         Path(temp_path).mkdir(parents=True, exist_ok=True)
         out = Path(temp_path) / f"omni_{h}.mp4"
         self._fit(raw, out, padded.size, box, (int(width), int(height)), frame_rate or FPS)
         self.last = dict(api_clip=h, store=str(where), usd=round(self.price(secs), 4), clip_seconds=secs, fps=frame_rate or FPS, size=[int(width), int(height)])
         return str(out)
+
+    def _settle_pending(self, h: str, secs) -> None:
+        """Settle the open reservation of a clip collected later (the ledger's last row for its id stands)."""
+        if not self.ledger.is_file():
+            return
+        rows = [json.loads(x) for x in self.ledger.read_text().splitlines() if x.strip()]
+        last = {r["id"]: r for r in rows}
+        for rid, r in last.items():
+            if r.get("what") == f"clip {h}" and r.get("state") == "reserved":
+                from pipeline.object_modelling.budget import Budget
+                self._settle(Budget(self.ledger, max(self.cap, 1e9)), rid, h, secs)
 
     def _settle(self, bud, rid: str, h: str, secs=None) -> None:
         row = {"id": rid, "what": f"clip {h}", "usd": self.price(secs), "state": "spent", "model": self.model,
