@@ -492,6 +492,9 @@ stages:
 
   - name: Panorama Lighting
     stage: PanoramaLightingStage
+    # LuxDiT loads its VAE and scheduler from the Hugging Face cache copy of
+    # THUDM/CogVideoX-5b-I2V (vae/ and scheduler/ only, ~0.9 GB): deleting that repo from
+    # the cache (it is also the cogvideox_5b video backend) breaks this stage offline.
     # LuxDiT runs on the PHOTOGRAPH (a perspective image, which is what it is trained
     # on), not on a 90-degree strip of the equirectangular panorama. On every sample
     # capture the strip gave a dusk-looking map whose sun sat 80-130 degrees from
