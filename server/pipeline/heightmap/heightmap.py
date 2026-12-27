@@ -119,6 +119,8 @@ class HeightMapConfiguration(PipelineStageConfiguration):
         densify_far_fraction: float = 0.5,
         wall_far_fraction: float = 0.33,
         wall_max_distance_m: float = 0.0,
+        wall_photo_only: bool = True,
+        wall_photo_margin_deg: float = 15.0,
         region_closing_iterations: int = 2,
         single_sample_blur_sigma: float = 1.5,
         reclaimed_certainty_factor: float = 0.5,
@@ -286,6 +288,9 @@ class HeightMapConfiguration(PipelineStageConfiguration):
         self.densify_far_fraction = float(densify_far_fraction)
         self.wall_far_fraction = float(wall_far_fraction)
         self.wall_max_distance_m = float(wall_max_distance_m)
+        # Faces are raised to their crest only inside the photographed cone (plus this margin); see the generator.
+        self.wall_photo_only = bool(wall_photo_only)
+        self.wall_photo_margin_deg = float(wall_photo_margin_deg)
         # Binary closing iterations applied to the ground-valid classification
         # before it gates which pixels count as ground (see
         # HeightMapGenerator._ground_valid_mask). Per-pixel semantic segmentation
@@ -663,7 +668,9 @@ class HeightMapStage(PipelineStage):
             wall_bin_m=cfg.wall_bin_m,
             densify_radius_m=cfg.densify_radius_m,
             densify_min_samples=cfg.densify_min_samples,
-            densify_min_distance_m=cfg.densify_min_distance_m, densify_far_fraction=cfg.densify_far_fraction, wall_far_fraction=cfg.wall_far_fraction, wall_max_distance_m=cfg.wall_max_distance_m, far_start_m=(float(far_start) if far_start else None),
+            densify_min_distance_m=cfg.densify_min_distance_m, densify_far_fraction=cfg.densify_far_fraction, wall_far_fraction=cfg.wall_far_fraction, wall_max_distance_m=cfg.wall_max_distance_m,
+            wall_photo_u_range=(self._photo_u_range(context) if cfg.wall_photo_only else None),
+            wall_photo_margin_deg=cfg.wall_photo_margin_deg, far_start_m=(float(far_start) if far_start else None),
             region_closing_iterations=cfg.region_closing_iterations,
             single_sample_blur_sigma=cfg.single_sample_blur_sigma,
             debug_dir=self.temp,
@@ -678,6 +685,11 @@ class HeightMapStage(PipelineStage):
                 f"Densified: {n_dens:,} cell(s) beyond {cfg.densify_min_distance_m:.0f} m took the mean of the real "
                 f"samples within {win:.2f} m ({n_fwd:,} forward-projected cell(s) in all)"
             )
+        unseen = getattr(HeightMapGenerator, "_last_wall_unseen", 0)
+        HeightMapGenerator._last_wall_unseen = 0
+        if unseen:
+            self.log_info(f"Walls: {unseen:,} cell(s) of face outside the photographed cone (+{cfg.wall_photo_margin_deg:.0f} deg) "
+                          f"left at the depth's height, not raised to a crest the photograph never showed")
         wall_report = getattr(HeightMapGenerator, "_last_wall_report", None)
         HeightMapGenerator._last_wall_report = None
         if wall_report:
@@ -1096,6 +1108,19 @@ class HeightMapStage(PipelineStage):
         import trimesh
         trimesh.PointCloud(points, colors=point_colors).export(str(out_path))
         return int(points.shape[0])
+
+    @staticmethod
+    def _photo_u_range(context):
+        """The photographed cone as a [u0, u1] fraction of the panorama's width, or None."""
+        try:
+            from util.captured_cone import captured_cone_from_context
+            cone = captured_cone_from_context(context, 4096, 2048)
+        except Exception:  # noqa: BLE001
+            return None
+        if cone is None:
+            return None
+        u0, u1 = cone.u_range
+        return u0 / 4096.0, u1 / 4096.0
 
     def has_expected_output(self, context: PipelineContext) -> bool:
         _, _, output_key = self._resolved_keys()

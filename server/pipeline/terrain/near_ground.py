@@ -440,7 +440,8 @@ def harmonise_plate(tile: PIL.Image.Image, plate_rgb: np.ndarray, ground_rgb: np
 
 
 def plate_detail_from_tiles(material: SplatMaterial, plate: PIL.Image.Image, plate_factor: float, half: float,
-                            sigma_m: float = 0.6, chroma: float = 0.5) -> tuple[PIL.Image.Image, Optional[PIL.Image.Image]]:
+                            sigma_m: float = 0.6, chroma: float = 0.5, ground_rgb: Optional[np.ndarray] = None,
+                            match_de: float = 10.0) -> tuple[PIL.Image.Image, Optional[PIL.Image.Image]]:
     """The plate with its detail finer than `sigma_m` replaced by the region tiles'
     (the material's macro-coloured tiled layers, weighted as the blend maps weight
     them under the plate): the plate keeps its layout, the ground under the player
@@ -450,7 +451,13 @@ def plate_detail_from_tiles(material: SplatMaterial, plate: PIL.Image.Image, pla
     player) on what the photograph and its own ground tile show as fine sand.
 
     Each tile is resampled to a whole number of repeats per plate cell (within a
-    few per cent of its own scale), so the plate stays seamless. Returns the new
+    few per cent of its own scale), so the plate stays seamless. The blend maps' weights are scaled
+    (and, where they give the tiles none under the plate, replaced) by how calm each one's detail is (this runs because the plate was far
+    busier than the photograph, so the calmest tile is the likeliest; weight 1/std^2 of
+    the detail's lightness) and by how near its mean colour is to `ground_rgb` (the
+    photographed ground's colours, 0..1, any shape ending in 3; exp(-dE / match_de) in
+    Lab), not mixed equally: a mossy slope typed as mountain took a cracked-rock tile at
+    half strength over all of its walkable ground. Returns the new
     plate (RGBA, the plate's own alpha) and a packed PBR map mixed the same way
     from the tiles' (None when no tile has one). The tiles' colour detail is taken
     at `chroma` strength (their own colour patches read as blotches at the plate's
@@ -466,7 +473,7 @@ def plate_detail_from_tiles(material: SplatMaterial, plate: PIL.Image.Image, pla
     tiled = [(i, l) for i, l in enumerate(material.layers) if not l.equirect and getattr(l, "macro", True)]
     if not tiled:
         return plate, None
-    ws, details, pbrs = [], [], []
+    ws, details, pbrs, means = [], [], [], []
     sig = sigma_m / (2.0 * half / tf) * S
     for i, layer in tiled:
         bm = material.blend_maps[i // 4]
@@ -474,12 +481,20 @@ def plate_detail_from_tiles(material: SplatMaterial, plate: PIL.Image.Image, pla
         n = max(1, int(round(float(layer.tile_factor) / tf)))
         tex = _sample(layer.tile, PU * n, PV * n, wrap=True)[..., :3]
         lab = rgb2lab(tex.clip(0, 1))
+        means.append(lab.reshape(-1, 3).mean(0))
         d = lab - gaussian_filter(lab, (sig, sig, 0.0), mode="wrap")
         d[..., 1:] *= chroma                 # the tiles' colour patches (grey-blue on red sand) at half strength
         details.append(d)
         pbrs.append(_sample(layer.pbr, PU * n, PV * n, wrap=True) if getattr(layer, "pbr", None) is not None else None)
     W = np.stack(ws)
-    W = np.where(W.sum(0, keepdims=True) > 1e-3, W, 1.0)
+    calm = np.array([float(d[..., 0].std()) for d in details])
+    fallback = (calm.min() / np.maximum(calm, 1e-6)) ** 2
+    if ground_rgb is not None and np.size(ground_rgb) >= 3:
+        g = rgb2lab(np.asarray(ground_rgb, dtype=np.float64).reshape(-1, 1, 3).clip(0, 1)).reshape(-1, 3)
+        de = np.array([np.linalg.norm(np.median(g, 0) - m) for m in means])
+        fallback = fallback * np.exp(-(de - de.min()) / max(float(match_de), 1e-3))
+    W = W * fallback[:, None, None]
+    W = np.where(W.sum(0, keepdims=True) > 1e-3, W, fallback[:, None, None])
     W = W / W.sum(0, keepdims=True)
     arr = np.asarray(plate.convert("RGBA"), dtype=np.float32) / 255.0
     lab = rgb2lab(arr[..., :3])

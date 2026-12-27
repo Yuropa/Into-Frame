@@ -131,6 +131,7 @@ def grass_area_mask(
     photo_box: "tuple[float, float, float, float] | None" = None,
     near_prior_radius_m: float = 8.0,
     near_prior_band_m: float = 5.0,
+    green_terrain_greenness: float = 0.08,
 ) -> np.ndarray:
     """Boolean (grid_resolution, grid_resolution) mask of cells that should carry grass.
 
@@ -213,6 +214,17 @@ def grass_area_mask(
         greenness = cell_greenness(
             panorama_rgb, row, col, sampled, map_shape=(pano_h, pano_w)
         )
+        # TERRAIN ("mountain", "hill", "rock") that the panorama shows clearly green is a vegetated slope, not
+        # bare rock: a mossy hillside the segmenter called mountain had 8.6% of its photographed ground typed
+        # grass and lost its grass altogether. Such cells count as vegetation from here on (bare rock and scree
+        # sit near zero on this scale, well under the bar).
+        if green_terrain_greenness < np.inf:
+            green_rock = sampled & (cell_type == int(RegionType.TERRAIN)) & (greenness >= green_terrain_greenness)
+            if green_rock.any():
+                cell_type = np.where(green_rock, np.int16(int(RegionType.VEGETATION)), cell_type)
+                mask = mask | green_rock
+                if stats is not None:
+                    stats["green_terrain_cells"] = int(green_rock.sum())
         # Only a SAMPLED cell has a real measurement behind it. An unsampled cell
         # reads -inf from cell_greenness, which would make this a veto on "no data"
         # -- the opposite of what the nadir fill below is for.

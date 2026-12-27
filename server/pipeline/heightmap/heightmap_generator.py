@@ -70,6 +70,8 @@ class HeightMapGenerator:
         densify_far_fraction: float = 0.5,
         wall_far_fraction: float = 0.33,
         wall_max_distance_m: float = 0.0,
+        wall_photo_u_range: Optional[tuple] = None,
+        wall_photo_margin_deg: float = 15.0,
         far_start_m: Optional[float] = None,
         region_closing_iterations: int = 2,
         single_sample_blur_sigma: float = 1.5,
@@ -565,6 +567,21 @@ class HeightMapGenerator:
                     & (fwd_crest > height_map + 0.5 * wall_relief_m)
                     & (fwd_rock_frac >= wall_rock_fraction)
                 )
+                # Only where the photograph (or just past its edge) shows the face. Behind the viewer the panorama
+                # is generated and its crags are the generator's: an invented dark crag behind an Iceland slope rose
+                # as a 58 m wall 14 m behind the camera. There the depth's own heights stand, unraised.
+                if wall_photo_u_range is not None and wall.any():
+                    cell_m_p = grid_size_meters / grid_resolution
+                    ax_p = (np.arange(grid_resolution) + 0.5) * cell_m_p - half
+                    zz_p, xx_p = np.meshgrid(ax_p, ax_p, indexing="ij")
+                    u_cell = (np.arctan2(xx_p, zz_p) + np.pi) / (2 * np.pi)
+                    u0p, u1p = float(wall_photo_u_range[0]), float(wall_photo_u_range[1])
+                    m_u = float(wall_photo_margin_deg) / 360.0
+                    mid, hw = 0.5 * (u0p + u1p), 0.5 * (u1p - u0p) + m_u
+                    du = np.abs((u_cell - mid + 0.5) % 1.0 - 0.5)
+                    outside = wall & (du > hw)
+                    HeightMapGenerator._last_wall_unseen = int(outside.sum())
+                    wall &= ~outside
                 if wall.any():
                     zi_w, xi_w = np.nonzero(wall)
                     cx = (xi_w + 0.5) * cell_m_w - half

@@ -71,6 +71,8 @@ class SceneGenerationConfiguration(PipelineStageConfiguration):
         water_only_classes: list[str] | None = None,
         water_draft_fraction: float = 0.15,
         landform_draft_fraction: float = 0.03,
+        footprint_seat_classes: list[str] | None = None,
+        footprint_max_relief: float = 1.5,
         always_mesh_classes: list[str] | None = None,
         outpainted_classes: list[str] | None = None,
         skip_far_objects: bool = True,
@@ -239,6 +241,12 @@ class SceneGenerationConfiguration(PipelineStageConfiguration):
         # A modelled landform standing in water (a sea stack) is sunk by this part of
         # its height, so the underside's rim is below the surface all the way round.
         self.landform_draft_fraction = float(landform_draft_fraction)
+        # A rigid thing that lies on the ground (a rock) sits at the lowest ground under its footprint, not at the
+        # ground under its centre: on a steep slope the centre's height left a slab's downhill side metres in the
+        # air. A painted copy whose footprint spans more relief than footprint_max_relief times its own height
+        # would be mostly buried uphill and is dropped; one the photograph shows is kept, seated low.
+        self.footprint_seat_classes = frozenset(footprint_seat_classes if footprint_seat_classes is not None else ["rock"])
+        self.footprint_max_relief = float(footprint_max_relief)
         # Sent to the client as the target world-space depth of the terrain
         # center below the viewer; the client pushes the whole scene down to match.
         self.eye_height_meters = eye_height_meters
@@ -986,6 +994,8 @@ class SceneGenerationStage(PipelineStage):
         snap_counts = {"mesh": 0, "height_map": 0, "unsnapped": 0}
         last_hit = {"water": False}
         dropped_in_water: dict[str, int] = {}
+        dropped_on_slope: dict[str, int] = {}
+        seated_low: list[float] = []
         dropped_off_water: dict[str, int] = {}
         unsnapped_examples: list[str] = []
 
@@ -1932,6 +1942,19 @@ class SceneGenerationStage(PipelineStage):
                     dropped_in_water[cls] = dropped_in_water.get(cls, 0) + 1
                     continue
                 on_water = terrain_y is not None and last_hit["water"]
+                if (terrain_y is not None and not on_water and landmark_ground_y is None
+                        and cls in self.config.footprint_seat_classes and width > 0):
+                    r = 0.5 * float(width)
+                    ring = [ground_y_at(position[0] + r * np.cos(a), position[2] + r * np.sin(a), scene.skybox_rotation)
+                            for a in np.linspace(0.0, 2 * np.pi, 8, endpoint=False)]
+                    ys = [float(terrain_y)] + [float(y) for y in ring if y is not None]
+                    relief = max(ys) - min(ys)
+                    if (metadata or {}).get("synthetic") and relief > self.config.footprint_max_relief * max(float(height), 0.1):
+                        dropped_on_slope[cls] = dropped_on_slope.get(cls, 0) + 1
+                        continue
+                    if min(ys) < terrain_y - 1e-3:
+                        seated_low.append(float(terrain_y) - min(ys))
+                        terrain_y = min(ys)
                 if cls in self.config.water_only_classes and not on_water and (metadata or {}).get("synthetic"):
                     dropped_off_water[cls] = dropped_off_water.get(cls, 0) + 1
                     continue
@@ -2707,6 +2730,15 @@ class SceneGenerationStage(PipelineStage):
                 "Dropped painted off the water: "
                 + ", ".join(f"{n} {c}" for c, n in sorted(dropped_off_water.items(), key=lambda kv: -kv[1]))
             )
+        if dropped_on_slope:
+            self.log_info(
+                "Dropped painted where the ground under them climbs more than "
+                f"{self.config.footprint_max_relief:g}x their height: "
+                + ", ".join(f"{n} {c}" for c, n in sorted(dropped_on_slope.items(), key=lambda kv: -kv[1]))
+            )
+        if seated_low:
+            self.log_info(f"Seated {len(seated_low)} object(s) at the lowest ground under their footprint "
+                          f"(down by up to {max(seated_low):.1f} m)")
         if dropped_in_water:
             self.log_info(
                 "Dropped on the water surface: "

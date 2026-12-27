@@ -520,8 +520,11 @@ class SceneContinuityStage(PipelineStage):
             groups = {"trees": (trees, True, leaf), "stone": ({lay.QUAY, lay.WALL}, False, stone), **{k: ({k}, True, leaf) for k in apart}}
         p = grade.photo_view(Path(run), json.loads(json.dumps(scene.encode(), default=lambda v: v.tolist() if hasattr(v, "tolist") else str(v))), self.output / "build" / "grade")
         img = np.asarray(photo.resize(p["ids"].shape[::-1]), np.float32) / 255.0
-        got = grade.gains(img, p, groups, fit.get("object_gains") or {}, float(fit.get("object_gain") or 1.0))
+        skipped: dict = {}
+        got = grade.gains(img, p, groups, fit.get("object_gains") or {}, float(fit.get("object_gain") or 1.0), skipped=skipped)
         rec["grade"] = got
+        for name, raw in skipped.items():
+            self.log_info(f"  colour of {name} left as it is: the photograph under it asks x{raw}, past both limits (another thing's colour)")
         varied = vary
         for name, g in got.items():
             members = groups[name][0]

@@ -55,14 +55,16 @@ def keep_hue(g: np.ndarray, least: float, most: float) -> np.ndarray:
     return np.clip(g, least, most)
 
 
-def gains(photo: np.ndarray, p: dict, groups: dict, now: dict, common: float = 1.0, min_px: int = 400, min_leaf_share: float = 0.7) -> dict:
+def gains(photo: np.ndarray, p: dict, groups: dict, now: dict, common: float = 1.0, min_px: int = 400, min_leaf_share: float = 0.7,
+          skipped: dict | None = None) -> dict:
     """{group: {"gain", "photo", "built", "after", "n_px"}}: per channel, in linear light, the photograph's median over
     the built one, on top of the gain a group has `now` ({mesh key: gain}, else `common`). groups: name -> (mesh keys,
     leafy?, (least, most) change); a leafy group is measured on photographed leaves, any other on what is not, and one
     whose leafy is None on all its pixels (a flowering plant: blooms and leaves together). A leafy group is only
     measured where it stands on the photograph's leaves: when less than `min_leaf_share` of the photographed pixels
     under it are leaves (dark conifers against a sunlit meadow, trees placed where the photograph has none), what
-    shows between its models is not its colour, and it is left as it is."""
+    shows between its models is not its colour, and it is left as it is. A group whose wanted gain falls below
+    `least` in one channel and above `most` in another is left as it is too (its raw gain goes in `skipped`)."""
     leaves, want, built, out = foliage(photo), np.clip(photo, 0, 1) ** 2.2, np.clip(p["built"], 0, 1) ** 2.2, {}
     index = {k[1]: i for i, k in enumerate(p["keys"], 1) if isinstance(k, (list, tuple)) and len(k) == 2 and k[0] == "mesh"}
     for name, (keys, leafy, (least, most)) in groups.items():
@@ -72,7 +74,14 @@ def gains(photo: np.ndarray, p: dict, groups: dict, now: dict, common: float = 1
         if not here or int(m.sum()) < min_px or (leafy and m.sum() < min_leaf_share * under.sum()):
             continue
         a, b = np.median(want[m], axis=0), np.median(built[m], axis=0)
-        g = keep_hue(a / np.maximum(b, 1e-4), least, most)
+        raw = a / np.maximum(b, 1e-4)
+        if raw.min() < least and raw.max() > most:
+            # One channel asked below the floor and another above the ceiling: what the photograph has under the
+            # model is another thing's colour (sky behind a slab, water past a hull), not this model's in other light.
+            if skipped is not None:
+                skipped[name] = [round(float(v), 3) for v in raw]
+            continue
+        g = keep_hue(raw, least, most)
         back = lambda x: [round(float(v), 3) for v in np.clip(x, 0, 1) ** (1 / 2.2)]  # noqa: E731
         was = np.median([now.get(k) or [common] * 3 for k in here], axis=0)
         out[name] = {"gain": [round(float(v), 3) for v in g * was], "photo": back(a), "built": back(b), "after": back(b * g), "n_px": int(m.sum())}

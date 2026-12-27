@@ -102,6 +102,7 @@ class GrassCoverConfiguration(PipelineStageConfiguration):
         max_radius_m: float = 25.0,
         min_observed_grass_fraction: float = 0.15,
         min_cell_greenness: float = 0.02,
+        green_terrain_greenness: float = 0.08,
         full_density_greenness: float = 0.15,
         density_floor_fraction: float = 0.15,
         min_exemplar_greenness: float = 0.05,
@@ -196,6 +197,8 @@ class GrassCoverConfiguration(PipelineStageConfiguration):
         # dry/golden grass sits near zero, sand runs about -0.12 and snow lower, so
         # it removes only what is definitively not vegetation. -inf disables it.
         self.min_cell_greenness = float(min_cell_greenness)
+        # TERRAIN cells at least this green count as vegetation (grass_area_mask); inf turns it off.
+        self.green_terrain_greenness = float(green_terrain_greenness)
         # Greenness at which a cell earns the FULL instance_spacing_m density, with a
         # linear ramp down to density_floor_fraction at min_cell_greenness above.
         # 0.15 is where the Rainier meadow's own thick vegetation sits -- only 6% of
@@ -342,6 +345,7 @@ class GrassCoverStage(PipelineStage):
             grid_size_meters=grid_size_meters,
             panorama_rgb=np.asarray(panorama.rgb()) if panorama is not None else None,
             min_cell_greenness=cfg.min_cell_greenness,
+            green_terrain_greenness=cfg.green_terrain_greenness,
             stats=area_stats,
             photo_box=self._photo_box(context),
             near_prior_radius_m=cfg.near_prior_radius_m,
@@ -381,6 +385,9 @@ class GrassCoverStage(PipelineStage):
                               f"cell(s) within {reach:.0f} m")
         except Exception as exc:  # noqa: BLE001
             self.log_warning(f"Grass on the stand not added ({type(exc).__name__}: {exc})")
+        if area_stats.get("green_terrain_cells"):
+            self.log_info(f"Grass on green terrain: {area_stats['green_terrain_cells']} sampled cell(s) typed as terrain "
+                          f"read at least {cfg.green_terrain_greenness:+.2f} excess-green and count as vegetation")
         area_m2 = area_square_meters(mask, grid_size_meters)
         self.log_info(
             f"Grass area: {area_m2:.0f} m2 within {cfg.max_radius_m:.0f} m "

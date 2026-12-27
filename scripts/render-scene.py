@@ -2353,7 +2353,8 @@ class SceneBuilder:
                     # invented the surface. Its detail under 0.6 m becomes the region
                     # tiles' (the photographed ground's own texture), its layout stays.
                     from pipeline.terrain.near_ground import plate_detail_from_tiles
-                    tile_img, self._plate_pbr_override = plate_detail_from_tiles(splat, tile_img, tf, half=tf * plate_half)
+                    tile_img, self._plate_pbr_override = plate_detail_from_tiles(splat, tile_img, tf, half=tf * plate_half,
+                                                                                  ground_rgb=ground_rgb)
                     self.log(f"  terrain: plate detail under 0.6 m taken from the region tiles (stone-scale contrast "
                              f"{c[1][0]:.2f} against the photograph's {c[1][1]:.2f})")
                     c = contrast(tile_img)

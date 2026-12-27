@@ -125,6 +125,10 @@ def test_grade():
     assert np.allclose(got["trees"]["gain"], [2.0, 3.0, 0.6], atol=0.01) and "stone" not in got
     photo[:, :25] = 0.5                                                  # most of what is under the trees is grey, not leaves
     assert "trees" not in grade.gains(photo, p, {"trees": (["tree"], True, (0.4, 4.0))}, {})
+    # A slab standing where the photograph has sky: red far down, blue far up -- another thing's colour, left alone.
+    photo[:], built[:] = np.array([0.2, 0.45, 0.8]) ** (1 / 2.2), np.array([0.6, 0.5, 0.25]) ** (1 / 2.2)
+    skipped = {}
+    assert "stone" not in grade.gains(photo, p, {"stone": (["tree"], False, (0.4, 2.0))}, {}, skipped=skipped) and "stone" in skipped
 
 
 def test_bend():
