@@ -1663,6 +1663,16 @@ class TerrainTextureGenerationStage(PipelineStage):
         raw = context.input_depth(ContextKey.PANORAMA_REGION_TYPE_MAP_RAW_TERRAIN)
         if raw is None:
             return None
+        # The raw reading keeps the water Panorama Regions dried because the Scene Plan saw none in the photograph
+        # (a painting's wet street read 87% water): that water is no evidence of anything here.
+        try:
+            from pipeline.scene_plan import ScenePlan
+            plan = ScenePlan.from_context(context)
+            if (plan is not None and str(plan.get("water.kind") or "").lower() == "none"
+                    and plan.evidence("water") == "visible"):
+                return None
+        except Exception:  # noqa: BLE001
+            pass
         r = np.asarray(raw.depth)
         if r.shape != (height, width):
             r = np.asarray(PIL.Image.fromarray(np.rint(r).astype(np.uint8)).resize((width, height), PIL.Image.NEAREST))
@@ -1734,6 +1744,11 @@ class TerrainTextureGenerationStage(PipelineStage):
             water_shown=self._removal_water(context, panorama.width, panorama.height, removal_only=False),
             cone=macro_cone,
         )
+        if not np.asarray(valid).any():
+            # Nothing was a sound projection: the fill has nothing to spread and the canvas is zeros, which the
+            # renderers would paint as black wherever they fall back to the macro colour.
+            self.log_info("Macro colour map: no texel is a sound projection of the photograph; no macro map")
+            return None, None
         self.log_info(
             f"Macro colour map: {valid.mean():.1%} of texels are a sound projection of the photograph "
             f"(pixel shows a surface{' inside the photographed cone' if macro_cone is not None else ''}, depth agrees, "
