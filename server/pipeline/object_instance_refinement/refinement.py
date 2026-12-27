@@ -38,6 +38,8 @@ class ObjectInstanceRefinementConfiguration(PipelineStageConfiguration):
         coalesce_box_iou_threshold: float = 0.20,
         coalesce_containment_threshold: float = 0.65,
         coalesce_touch_dilation_px: int = 15,
+        coalesce_max_growth: float = 2.5,
+        coalesce_growth_classes: list[str] | None = None,
         # split (vegetation) tuning -- VEGETATION_CATEGORIES
         split_min_component_px: int = 400,
         split_min_component_fraction: float = 0.05,
@@ -73,6 +75,12 @@ class ObjectInstanceRefinementConfiguration(PipelineStageConfiguration):
         self.coalesce_box_iou_threshold = coalesce_box_iou_threshold
         self.coalesce_containment_threshold = coalesce_containment_threshold
         self.coalesce_touch_dilation_px = coalesce_touch_dilation_px
+        # A merge whose box is more than this many times the largest member's is two things
+        # that touch (a sea stack against the cliff behind it), not one thing in pieces.
+        self.coalesce_max_growth = float(coalesce_max_growth)
+        # Natural masses only: a building row or a quay wall really is one thing in many
+        # side-by-side boxes, and its union is many times any piece.
+        self.coalesce_growth_classes = frozenset(coalesce_growth_classes if coalesce_growth_classes is not None else ["rock"])
         self.split_min_component_px = split_min_component_px
         self.split_min_component_fraction = split_min_component_fraction
         self.split_outlier_area_multiplier = split_outlier_area_multiplier
@@ -216,6 +224,9 @@ class ObjectInstanceRefinementStage(PipelineStage):
         by_class: dict[str, list[int]] = {}
         for idx, entry in working.items():
             cls = entry["metadata"].get("class")
+            # The review recovered it as a thing of its own, boxed apart from what was detected.
+            if entry["metadata"].get("source") == "inventory_review":
+                continue
             if cls in COALESCE_CATEGORIES and entry["box"] is not None:
                 by_class.setdefault(cls, []).append(idx)
 
@@ -242,6 +253,12 @@ class ObjectInstanceRefinementStage(PipelineStage):
                 crop_x, crop_y = int(union_box[0]), int(union_box[1])
                 crop_w, crop_h = int(round(union_box[2])), int(round(union_box[3]))
                 if crop_w <= 0 or crop_h <= 0:
+                    continue
+                largest = max(float(working[i]["box"][2]) * float(working[i]["box"][3]) for i in member_idxs)
+                if (cls in self.config.coalesce_growth_classes and largest > 0
+                        and crop_w * crop_h > self.config.coalesce_max_growth * largest):
+                    self.log_info(f"Coalesce {cls} {sorted(member_idxs)}: not merged (the union's box is "
+                                  f"{crop_w * crop_h / largest:.1f}x the largest member's)")
                     continue
 
                 merged_metadata = {

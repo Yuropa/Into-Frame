@@ -51,7 +51,7 @@ from pipeline.scene_plan.scene_plan import photo_sha256
 _ROOT = Path(__file__).resolve().parents[3]
 MARKER = "inventory_review"
 TOOL_NAME = "inventory_review"
-SCHEMA_VERSION = 3   # 2: the `terrain` decision; 3: `part_of` on a drop, the kept box grows over its parts
+SCHEMA_VERSION = 4   # 2: the `terrain` decision; 3: `part_of` on a drop, the kept box grows over its parts; 4: `landform` on a missing item
 CATEGORIES = sorted(OBJECT_CATEGORIES)
 
 REVIEW_SCHEMA: dict[str, Any] = {
@@ -80,6 +80,8 @@ REVIEW_SCHEMA: dict[str, Any] = {
                 "photo_box": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4,
                               "description": "[x, y, w, h] as fractions of the photograph, the region the missing thing occupies"},
                 "why": {"type": "string"},
+                "landform": {"type": "boolean", "description": "true when it is a landform the ground should carry "
+                                                               "(the `terrain` rule), not a standing object"},
             }}},
         "summary": {"type": "string", "description": "two sentences on the inventory's quality and what you changed"},
     },
@@ -111,6 +113,8 @@ it. Do not relabel over a correct class to add detail; use `name` for detail.
 Then list what the plan or the photograph shows that no box covers: a bridge, a boat, a building row, a monument.
 Each `missing` item gets the category it would be built as and its region in the photograph as fractions [x, y, w, h].
 Only things a 3D scene would stand as objects; not sky, water, ground, haze.
+A landform you notice (the `terrain` rule: a cliff, headland, shelf, or rock the frame edge cuts) is not missing:
+the ground carries it. If you list one anyway, set `landform` true.
 
 Categories: """ + ", ".join(CATEGORIES) + "."
 
@@ -121,7 +125,7 @@ class InventoryReviewConfiguration(PipelineStageConfiguration):
                  retries: int = 1, max_tokens: int = 16000, base_url: str | None = None, key_service: str = "anthropic",
                  key_user: str = "3dcodeverse", min_box_px: int = 10, max_boxes: int = 80, apply: bool = True,
                  required: bool = False, recover_missing: bool = True, recover_classes: list[str] | None = None,
-                 recover_min_px: int = 12, photo_detect_sr_factor: float = 2.0, graph_todo: bool = True,
+                 recover_min_px: int = 12, unseen_rock_terrain_deg: float = 8.0, photo_detect_sr_factor: float = 2.0, graph_todo: bool = True,
                  recover_structure_classes: list[str] | None = None,
                  erase_classes: list[str] | None = None, grow_over_parts: bool = True, grow_reach: float = 0.5,
                  grow_max_area: float = 6.0, **kwargs):
@@ -154,6 +158,9 @@ class InventoryReviewConfiguration(PipelineStageConfiguration):
             recover_structure_classes if recover_structure_classes is not None
             else ["landmark", "monument", "tower", "lighthouse", "gazebo"]))
         self.recover_min_px = int(recover_min_px)
+        # A rock seen only past the photograph's edge (no photo_box) at least this tall, or
+        # twice this wide, in panorama degrees, is left in the terrain (_unseen_landforms). 0: off.
+        self.unseen_rock_terrain_deg = float(unseen_rock_terrain_deg)
         self.photo_detect_sr_factor = float(photo_detect_sr_factor)
         self.model = str(model)
         self.cache_dir = Path(cache_dir) if cache_dir else _ROOT / "cache" / "inventory_review"
@@ -169,6 +176,30 @@ class InventoryReviewConfiguration(PipelineStageConfiguration):
         self.max_boxes = int(max_boxes)
         self.apply = bool(apply)
         self.required = bool(required)
+
+
+# The review's own terrain rule (REVIEW_PROMPT, `terrain`), applied to its missing items too:
+# a rock mass the photograph's edge cuts through, or one it names as a landform, stays in the
+# ground. A Shark Fin review listed a frame-edge "headland sea cliff" as a missing rock; recovered,
+# it merged with the sea stack beside it into one 177 m object that placement then dropped.
+LANDFORM_WORDS = re.compile(r"\b(cliffs?|bluffs?|headlands?|hillsides?|hills?|banks?|dunes?|shelf|shelves|outcrops?|"
+                            r"ridges?|escarpments?|landforms?|terrain|mountains?|slopes?)\b", re.I)
+LANDFORM_CLASSES = frozenset({"rock"})
+EDGE_FRAC = 0.01
+
+
+def _missing_landform(m: dict, cls: str, box: tuple[float, float, float, float]) -> str:
+    """Why a missing item is ground rather than an object ('' when it is an object)."""
+    if cls not in LANDFORM_CLASSES:
+        return ""
+    if m.get("landform") is True:
+        return "the reviewer marked it a landform"
+    fx, fy, fw, fh = box
+    if fx <= EDGE_FRAC or fx + fw >= 1.0 - EDGE_FRAC:
+        return "the photograph's edge cuts through it"
+    if LANDFORM_WORDS.search(str(m.get("name") or "")):
+        return "named as a landform"
+    return ""
 
 
 def reviewable(meta: dict, min_px: int) -> bool:
@@ -312,6 +343,8 @@ class InventoryReviewStage(PipelineStage):
         self.advance_progress(task)
 
         applied = self._apply(context, rows, record) if cfg.apply else []
+        if cfg.apply and cfg.unseen_rock_terrain_deg > 0:
+            applied += self._unseen_landforms(context, count, cfg.unseen_rock_terrain_deg)
         grown: list[dict] = []
         if cfg.apply and cfg.grow_over_parts:
             try:
@@ -629,6 +662,10 @@ class InventoryReviewStage(PipelineStage):
                         self.log_info(f"  missing {m.get('name')!r} ({cls}): not recovered ({why_not})")
                     continue
             fx, fy, fw, fh = (float(v) for v in m["photo_box"])
+            landform = _missing_landform(m, cls, (fx, fy, fw, fh))
+            if landform:
+                self.log_info(f"  missing {m.get('name')!r} ({cls}): left to the terrain ({landform})")
+                continue
             x0, y0 = max(0.0, fx) * W, max(0.0, fy) * H
             x1, y1 = min(1.0, fx + fw) * W, min(1.0, fy + fh) * H
             if min(x1 - x0, y1 - y0) < cfg.recover_min_px:
@@ -727,6 +764,34 @@ class InventoryReviewStage(PipelineStage):
             self.log_info(f"Inventory Review: {len(erased)} detection(s) erased from the scene: "
                           + ", ".join(f"crop_{e['idx']} {e['class']} {str(e['name'])!r}" for e in erased))
         return erased
+
+    def _unseen_landforms(self, context: PipelineContext, count: int, min_deg: float) -> list[str]:
+        """A large rock found only in the panorama's invented part (no photo_box, so never
+        shown to the reviewer) is the review's `terrain` case by its own rule: a rock mass
+        the photograph's edge cuts through. Demoted like a terrain decision, it stays in the
+        ground's picture and relief. A Shark Fin cliff past the frame's edge was detected
+        in the outpainting, merged into a small reef beside it and stood as a 46 m card."""
+        pano = context.input_panorama(ContextKey.PANORAMA)
+        if pano is None:
+            return []
+        ph = float(pano.height)
+        out = []
+        for idx in range(count):
+            m = context.input_object(f"metadata_{idx}")
+            if not m or m.get("photo_box") or m.get("class") not in LANDFORM_CLASSES or not m.get("box"):
+                continue
+            h_deg = float(m["box"][3]) * 180.0 / ph
+            w_deg = float(m["box"][2]) * 180.0 / ph
+            if max(h_deg, w_deg / 2.0) < min_deg:
+                continue
+            why = f"only in the panorama past the photograph, {w_deg:.0f} x {h_deg:.0f} deg: ground, not an object"
+            context.add_object(f"metadata_{idx}", {
+                **m, "class": "indeterminate", "confidence": 0.0, "low_confidence": True, "label_source": "review",
+                "vetoed_class": m.get("class"), "veto_reason": f"review: landform, left in the terrain; {why}",
+                "review": {"decision": "terrain", "why": why, "name": m.get("name")},
+            })
+            out.append(f"terrain crop_{idx} ({m.get('class')} {str(m.get('name'))!r}): {why}")
+        return out
 
     def _apply(self, context: PipelineContext, rows, record: dict) -> list[str]:
         by_idx = {i: m for i, m in rows}
