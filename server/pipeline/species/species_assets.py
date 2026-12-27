@@ -44,6 +44,7 @@ from pipeline.species.card import species_card
 from scene.mesh import Mesh
 
 _TREE_FORMS = ("conifer", "broadleaf", "weeping")
+_LEAFLESS = re.compile(r"\b(leafless|bare(?:-branched)?|without leaves|no leaves|leaf-?off|defoliated)\b")
 ROOT = Path(__file__).resolve().parents[3]
 BUILDER = Path(__file__).resolve().parent / "blender_species.py"
 MARKER = "species_assets_complete"
@@ -700,6 +701,17 @@ class SpeciesAssetsStage(PipelineStage):
                               f"bloom {pal['bloom'][:2]} ({src})")
                 next_bucket += 1
 
+        # A tree the plan says the picture shows bare keeps its reconstructed mesh: the builder only makes
+        # crowns in leaf, and a leafy plane over a painting's bare winter avenue was the first thing that showed.
+        leafless = []
+        for entry in entries:
+            sp = matches[entry["id"]][0]
+            text = " ".join(str(sp.get(k, "")) for k in ("phrase", "look", "because")).lower()   # what was seen, not the species habit ("leafless in winter")
+            if entry.get("form") in _TREE_FORMS and _LEAFLESS.search(text):
+                leafless.append(entry["id"])
+        if leafless:
+            self.log_info(f"  {', '.join(leafless)}: the plan's tree is bare; the reconstructed mesh stays")
+            entries = [e for e in entries if e["id"] not in leafless]
         if self.config.atlas and entries:
             from pipeline.species.atlas import SpeciesAtlas
             from util.device_utils import DeviceStrategy, preferred_device
