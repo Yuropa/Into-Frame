@@ -41,6 +41,10 @@ def _add_dir(tar: tarfile.TarFile, src_dir: Path, arcname: str, filter_fn) -> No
     """Walk src_dir into tar, stripping PNG internal compression so xz compresses pixels directly."""
     tar.addfile(filter_fn(tar.gettarinfo(str(src_dir), arcname=arcname)))
     for path in sorted(src_dir.rglob("*")):
+        # Links and sockets are not build files (Blender's HOME under a work dir leaves a link
+        # into /tmp that is gone by the time the archive is written).
+        if path.is_symlink() or not (path.is_dir() or path.is_file()):
+            continue
         name = f"{arcname}/{path.relative_to(src_dir)}"
         tarinfo = filter_fn(tar.gettarinfo(str(path), arcname=name))
         if tarinfo is None:
