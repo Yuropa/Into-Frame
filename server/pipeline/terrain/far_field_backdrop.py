@@ -844,7 +844,12 @@ class FarFieldBackdropStage(PipelineStage):
             # pulled in to the ground: the built structures moved to the shell
             # whole (a far bank's quays) otherwise hang a wall 20-30 m below the
             # water at 350 m, which the skirt in front of it cannot join.
-            grounded = far_grid & np.isfinite(t_hit) & (t_hit < horiz)
+            # ...only where that plane is met past the grid's edge: inside it the ground is the
+            # terrain itself, and the plane at the edge's height is no ground at all. On a slope
+            # (Iceland's hillside path) the edge downhill of a far ridge stands near the camera's
+            # height, the plane met rays a few degrees down 20-100 m out, and every vertex of the
+            # ridge under the horizon was pulled in there and dropped: upright slots of sky.
+            grounded = far_grid & np.isfinite(t_hit) & (t_hit < horiz) & beyond
             horiz = np.where(grounded, t_hit, horiz)
             shell = shell & ~(grounded & (horiz < cfg.skirt_start_fraction * grid_half))
             rg = horiz / np.cos(LAT)
