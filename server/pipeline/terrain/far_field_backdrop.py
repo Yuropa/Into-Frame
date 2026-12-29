@@ -873,6 +873,18 @@ class FarFieldBackdropStage(PipelineStage):
                 skirt &= ~tl[np.ix_(rows, cols_w)]
             if cfg.skirt_min_depth_fraction > 0:
                 near_content = skirt & np.isfinite(d_grid) & (d_grid < cfg.skirt_min_depth_fraction * t)
+                # ...and only where the built terrain covers that pixel: near content the terrain
+                # does not stand in front of is shown by nothing else. On a slope (Iceland) the depth
+                # model read the valley floor at 160-190 m, the terrain there runs lower than that
+                # reading so the ray passes over it, and the skirt it was left off was the only
+                # surface on that ray: a stair-step of sky ran along the downhill seam.
+                cover = self._terrain_cover(context, H, W)
+                if cover is not None:
+                    # a vertex is left off only when the terrain covers its whole cell neighbourhood:
+                    # one on the terrain's silhouette carries the quads that reach past it
+                    from scipy.ndimage import minimum_filter as _minf
+                    near_content &= _minf(cover[np.ix_(np.minimum(rows, H - 1), cols_w)].astype(np.uint8),
+                                          size=3, mode=("nearest", "wrap")).astype(bool)
                 if near_content.any():
                     self.log_info(
                         f"Far-field backdrop: {int(near_content.sum())} skirt vertex(es) measured nearer than "
@@ -1563,6 +1575,26 @@ class FarFieldBackdropStage(PipelineStage):
         take = removed & np.isfinite(behind)
         out[take] = np.maximum(depth[take], behind[take])
         return out
+
+    def _terrain_cover(self, context: PipelineContext, H: int, W: int) -> np.ndarray | None:
+        """(H, W) bool: panorama pixels the built terrain mesh's faces cover as seen from the
+        panorama's centre, drawn at half resolution. None without a terrain mesh."""
+        mesh = context.input_mesh(ContextKey.TERRAIN_MESH)
+        if mesh is None or len(mesh.mesh.faces) == 0:
+            return None
+        from PIL import ImageDraw
+        v = np.asarray(mesh.mesh.vertices, dtype=np.float64)
+        f = np.asarray(mesh.mesh.faces, dtype=np.int64)
+        w2, h2 = max(1, W // 2), max(1, H // 2)
+        lon = np.arctan2(v[:, 0], v[:, 2])
+        lat = np.arctan2(v[:, 1], np.hypot(v[:, 0], v[:, 2]).clip(1e-6))
+        uf = ((lon / (2.0 * np.pi) + 0.5) * w2)[f]
+        rf = ((0.5 - lat / np.pi) * h2)[f]
+        img = PILImage.new("L", (w2, h2), 0)
+        draw = ImageDraw.Draw(img)
+        for k in np.flatnonzero((uf.max(axis=1) - uf.min(axis=1)) <= w2 / 2):   # faces across the seam skipped
+            draw.polygon(list(zip(uf[k].tolist(), rf[k].tolist())), fill=255)
+        return np.asarray(img.resize((W, H), PILImage.NEAREST)) > 0
 
     @staticmethod
     def _crest_across(kept: np.ndarray, removed: np.ndarray) -> np.ndarray:
