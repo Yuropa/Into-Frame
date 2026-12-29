@@ -3,8 +3,8 @@
  "name": "Iceland",
  "slug": "iceland",
  "run": "3a2f6724-2ec9-1784-87cf-2968aca8c5cc",
- "round": "sg4",
- "built": "2026-12-03T01:09:46+00:00",
+ "round": "r11",
+ "built": "2026-12-29T23:28:28+00:00",
  "camera": {
   "position": [
    -0.0125,
@@ -23,7 +23,7 @@
   ],
   "fovYDeg": 67.056,
   "aspect": 1.3333,
-  "eyeHeightM": 2.072,
+  "eyeHeightM": 2.323,
   "walkRadiusM": 3.0
  },
  "sky": {
@@ -45,12 +45,12 @@
  "waterCone": null,
  "models": {
   "category_mesh_rock_0": "models/category_mesh_rock_0.glb",
-  "category_mesh_rock_1": "models/category_mesh_rock_1.glb"
+  "graph_card_rock_rock_outcrop_beside_trail": "models/graph_card_rock_rock_outcrop_beside_trail.glb"
  },
  "instances": "instances.json",
  "grass": {
   "file": "grass.bin",
-  "count": 39003,
+  "count": 25000,
   "bladesNear": 14,
   "bladesFar": 3,
   "bladeWidthM": 0.007,
@@ -90,20 +90,41 @@
   ],
   "sunColor": [
    1.0,
-   0.9882,
-   0.9765
+   0.9725,
+   0.8941
   ],
-  "sunIntensity": 1.6,
+  "sunIntensity": 2.732,
   "ambient": [
-   1.80011,
-   1.77538,
-   1.43181
+   1.89062,
+   1.87204,
+   1.56971
   ],
-  "exposure": 1.0
+  "exposure": 1.0,
+  "grade": [
+   [
+    1.05412,
+    -0.0671,
+    -0.12968
+   ],
+   [
+    -0.0671,
+    1.06863,
+    0.01988
+   ],
+   [
+    -0.12968,
+    0.01988,
+    1.44606
+   ]
+  ]
  },
- "bytes": 43735530,
+ "bytes": 43216751,
  "physics": {
   "file": "physics.json",
   "version": 2
+ },
+ "sounds": {
+  "file": "sounds.json",
+  "version": 1
  }
 }
