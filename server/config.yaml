@@ -2998,6 +2998,28 @@ stages:
     far_screen: 0.1          # copies smaller than this share of the view's height draw a far version (fewer triangles; object_modelling/lod.py)
     far_ratio: 0.25          # of the triangles
 
+  - name: Backdrop Backfill
+    stage: BackdropBackfillStage
+    enabled: true
+    # What was taken out of the panorama for a model that was never placed, put back (pipeline/terrain/
+    # backdrop_backfill.py). The scene as built is drawn round the viewer with and without its backdrop; every
+    # direction where the panorama had a removed tree, building or rock and nothing now stands, and every hole in
+    # the far backdrop itself, is given back to it as a patch just in front, wearing the panorama as generated.
+    # People and boats stay out; a modelled thing keeps its outline's rim off. Any scene; one where nothing is
+    # uncovered is left as it is. Two sweeps of renders (GPU, about two minutes), no money.
+    views: 8                 # square views round the viewer
+    fov_deg: 90.0
+    width: 768
+    eq_width: 2048           # the panorama grid the patch is decided on
+    stride_px: 4             # of the patch's own grid, on eq_width
+    radius_fraction: 0.95    # of the backdrop's distance in that direction (never past the far field's start)
+    min_region_px: 150       # smaller uncovered specks stay as they are
+    keep_out_classes: [person, boat, ship]
+    stand_in_fraction: 0.25  # a removed thing whose model covers this share of its cut-out is stood in for
+    rim_px: 0                # ...and keeps off what lies this close to the model (on eq_width); 0: off (round San
+                             # Francisco's trees the painted tree's rim is what joins the model to the backdrop)
+    hole_depth_fraction: 0.8 # a hole the ground and formations rim is filled only this share of the far field's start out
+
   - name: Scene Review
     stage: SceneReviewStage
     enabled: false

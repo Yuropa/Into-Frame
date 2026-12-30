@@ -3096,6 +3096,8 @@ def main() -> int:
                     help="debug: the near-ground plate at the material's own disc and colour (no hand-over, no harmonising)")
     ap.add_argument("--orbit", type=int, default=0, help="render N frames of a full turn about the capture camera and encode orbit.mp4")
     ap.add_argument("--fps", type=int, default=24, help="frame rate of orbit.mp4 / animate.mp4")
+    ap.add_argument("--fov", type=float, default=0.0,
+                    help="square frames this many degrees across both ways, in place of the photograph's lens (a sweep round the viewer)")
     ap.add_argument("--walk-fov", type=float, default=45.0,
                     help="--orbit: vertical field of view (degrees) for a turn about the camera when the photograph's own is "
                          "under 30 (a telephoto photograph would turn as a telescope); 0 keeps the photograph's")
@@ -3212,8 +3214,12 @@ def main() -> int:
     width = int(args.width)
     height = int(round(width * aspect))
     cx, cy = width / 2.0, height / 2.0
+    if args.fov > 0:
+        height = width
+        cx, cy = width / 2.0, height / 2.0
+        fx = fy = width / (2.0 * math.tan(math.radians(args.fov) / 2.0))
     vfov = 2.0 * math.atan(height / (2.0 * fy))
-    if args.orbit and args.walk_fov > 0 and math.degrees(vfov) < 30.0:
+    if args.orbit and args.walk_fov > 0 and args.fov <= 0 and math.degrees(vfov) < 30.0:
         # Looking round from where a long lens stood: the photograph's own field of view is a
         # telescope. The turn is drawn at a walking field of view (the web viewer does the same).
         k_fov = math.tan(vfov / 2.0) / math.tan(math.radians(args.walk_fov) / 2.0)

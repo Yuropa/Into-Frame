@@ -80,6 +80,7 @@ from pipeline.motion_classification.scene_animation import SceneAnimationStage
 from pipeline.object_modelling.object_modelling import ObjectModellingStage
 from pipeline.scene_continuity.scene_continuity import SceneContinuityStage
 from pipeline.far_bank.far_bank import FarBankStage
+from pipeline.terrain.backdrop_backfill import BackdropBackfillStage
 from pipeline.scene_review.scene_review import SceneReviewStage
 from pipeline.ground_objects.ground_objects import GroundObjectsStage
 from pipeline.scene_graph.scene_graph_stage import SceneGraphStage
@@ -424,6 +425,7 @@ STAGE_REGISTRY: dict[str, type[PipelineStage]] = {
     "ObjectModellingStage": ObjectModellingStage,
     "SceneContinuityStage": SceneContinuityStage,
     "FarBankStage": FarBankStage,
+    "BackdropBackfillStage": BackdropBackfillStage,
     "SceneReviewStage": SceneReviewStage,
     "GroundObjectsStage": GroundObjectsStage,
     "SceneGraphStage": SceneGraphStage,
