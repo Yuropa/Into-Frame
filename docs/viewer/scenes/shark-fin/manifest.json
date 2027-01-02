@@ -3,8 +3,8 @@
  "name": "Shark Fin",
  "slug": "shark-fin",
  "run": "46158b35-a9ff-28fe-b8fc-968492bc78d1",
- "round": "loop0",
- "built": "2026-12-03T03:44:33+00:00",
+ "round": "r11",
+ "built": "2026-12-30T05:24:31+00:00",
  "camera": {
   "position": [
    -0.0056,
@@ -12,18 +12,18 @@
    0.0004
   ],
   "forward": [
-   0.000144,
-   -1.1e-05,
-   1.0
+   0.000138,
+   -0.066355,
+   0.997796
   ],
   "up": [
-   7.7e-05,
-   1.0,
-   1.1e-05
+   8.6e-05,
+   0.997796,
+   0.066355
   ],
   "fovYDeg": 63.74,
   "aspect": 1.5,
-  "eyeHeightM": 1.911,
+  "eyeHeightM": 1.794,
   "walkRadiusM": 3.0
  },
  "sky": {
@@ -52,8 +52,11 @@
   ]
  },
  "models": {
-  "crop_delit_87": "models/crop_delit_87.glb",
-  "category_mesh_rock_1": "models/category_mesh_rock_1.glb"
+  "graph_card_environment_left_headland_cliff": "models/graph_card_environment_left_headland_cliff.glb",
+  "graph_card_environment_right_foreground_cliff": "models/graph_card_environment_right_foreground_cliff.glb",
+  "category_mesh_rock_0": "models/category_mesh_rock_0.glb",
+  "graph_card_beach_sandy_beach": "models/graph_card_beach_sandy_beach.glb",
+  "crop_delit_18": "models/crop_delit_18.glb"
  },
  "instances": "instances.json",
  "grass": null,
@@ -83,26 +86,47 @@
  },
  "light": {
   "sunDir": [
-   -0.430474,
-   0.130101,
-   0.893177
+   -0.982773,
+   0.03162,
+   0.182091
   ],
   "sunColor": [
    1.0,
-   0.2549,
-   0.0118
+   0.2392,
+   0.0078
   ],
-  "sunIntensity": 1.038,
+  "sunIntensity": 0.91,
   "ambient": [
-   1.06673,
-   0.95711,
-   1.07082
+   1.25894,
+   1.17406,
+   1.0401
   ],
-  "exposure": 1.0
+  "exposure": 1.0,
+  "grade": [
+   [
+    0.92408,
+    -0.01982,
+    -0.04967
+   ],
+   [
+    -0.01982,
+    0.95021,
+    0.17706
+   ],
+   [
+    -0.04967,
+    0.17706,
+    1.11527
+   ]
+  ]
  },
- "bytes": 35828344,
+ "bytes": 38541776,
  "physics": {
   "file": "physics.json",
   "version": 2
+ },
+ "sounds": {
+  "file": "sounds.json",
+  "version": 1
  }
 }
